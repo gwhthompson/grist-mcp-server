@@ -106,6 +106,67 @@ Never return MCPToolResponse from executeInternal - causes double-wrapping.
 
 ---
 
+## Code Simplicity: Anti-Slop Rules
+
+### Decision Rules: When NOT to Write Code
+
+1. **3-line test**: If the abstraction saves <3 lines per call site, inline it
+2. **Single-caller test**: If only one place uses it, inline it there
+3. **Abstraction ladder**: Each layer must justify 3+ callers OR significant complexity reduction
+
+### Anti-Patterns to Avoid
+
+| Pattern | Problem | Fix |
+|---------|---------|-----|
+| Duplicate accessor helpers | `getLimit(p)` and `getOffset(p)` doing the same thing | Single generic or inline `p.limit ?? DEFAULT` |
+| Try-catch nesting | Multiple try-catches for validation steps | Single boundary try-catch, let errors propagate |
+| Thin service wrappers | 1-2 line methods that just call client | Use client directly |
+| Config objects for 2 params | `interface Options { a: string; b: number }` | Named parameters |
+| Helper for single transform | `formatX()` used once | Inline the transform |
+
+### Good Patterns to Replicate
+
+| Pattern | Example | Why |
+|---------|---------|-----|
+| Branded types | `src/schemas/common.ts:107-138` | Compile-time safety, zero runtime cost |
+| Fluent builders | `src/tools/utils/next-steps.ts:25-114` | Replaces if-spaghetti with chainable methods |
+| Specialized factories | `src/tools/factory/define-tool.ts:100-150` | Not mega-factories; better type inference |
+| Discriminated unions | `src/tools/manage-records.ts:50-126` | Type-safe action handling |
+
+### Pre-Commit Checklist
+
+Before adding any abstraction, answer these:
+
+1. **Who else will use this?** If answer is "maybe someone", delete it
+2. **Does this hide complexity or just move it?** Moving isn't simplifying
+3. **Can I delete this and inline at call sites?** If yes, do that
+4. **Am I adding this "for consistency"?** Consistency isn't a feature
+5. **Would a new contributor understand this?** If it needs a comment explaining why it exists, reconsider
+6. **Is this solving a problem I have or one I imagine?** Only solve real problems
+
+### Error Message Format
+
+Error messages must be actionable:
+
+```
+✗ "Invalid column type"
+✓ "Column 'Status' has type 'Choice' but received number. Use string value like 'Active' or 'Pending'"
+```
+
+Include: what failed, why, and how to fix it.
+
+### Code Smell Quick Reference
+
+| Smell | Symptom | Action |
+|-------|---------|--------|
+| Premature abstraction | <3 call sites | Inline and wait |
+| Config explosion | Options interface growing | Split into separate functions |
+| Layer for layer's sake | Service that just calls another service | Remove the layer |
+| "Flexible" code | Lots of optional params/flags | Make separate focused functions |
+| Comment explaining existence | "This helper is used because..." | Delete helper, inline code |
+
+---
+
 ## Agent Usage
 
 | Task | Action |

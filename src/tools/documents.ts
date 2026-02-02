@@ -37,7 +37,7 @@ export const CREATE_DOCUMENT_TOOL = defineStandardTool<
 >({
   name: 'grist_create_document',
   title: 'Create Document',
-  description: 'Create a new document or fork an existing one',
+  description: 'Create a new Grist document or fork (copy) an existing one',
   purpose: 'Create new Grist documents or copy existing ones',
   category: 'documents',
   inputSchema: CreateDocumentSchema,

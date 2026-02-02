@@ -81,7 +81,7 @@ export const GET_WORKSPACES_TOOL = definePaginatedTool<
 >({
   name: 'grist_get_workspaces',
   title: 'Get Workspaces',
-  description: 'List accessible workspaces',
+  description: 'List and search Grist workspaces to find available documents',
   purpose: 'List and filter workspaces',
   category: 'discovery',
   inputSchema: GetWorkspacesSchema,
@@ -261,7 +261,7 @@ export const GET_DOCUMENTS_TOOL = definePaginatedTool<typeof GetDocumentsSchema,
   {
     name: 'grist_get_documents',
     title: 'Get Documents',
-    description: 'Find documents by ID, name, or workspace',
+    description: 'Find Grist documents (spreadsheets) by ID, name, or workspace',
     purpose: 'Find documents by ID, name, or workspace',
     category: 'discovery',
     inputSchema: GetDocumentsSchema,
@@ -479,7 +479,7 @@ async function formatTables(
 export const GET_TABLES_TOOL = defineStandardTool<typeof GetTablesSchema, GetTablesOutput>({
   name: 'grist_get_tables',
   title: 'Get Grist Table Structure',
-  description: 'Get table and column schema',
+  description: 'Get table structure and column schema for a Grist document',
   purpose: 'Get table structure and schema',
   category: 'discovery',
   inputSchema: GetTablesSchema,

@@ -147,7 +147,7 @@ function checkParameterizedQueryError(error: unknown, parameters?: unknown[]): v
 export const QUERY_SQL_TOOL = defineStandardTool<typeof QuerySQLSchema, SqlResponseData>({
   name: 'grist_query_sql',
   title: 'Query Grist with SQL',
-  description: 'Execute SQL for JOINs, aggregations, and complex queries',
+  description: 'Execute SQL queries for JOINs, aggregations, and complex filters on Grist data',
   purpose: 'Run SQL queries with JOINs and aggregations',
   category: 'reading',
   inputSchema: QuerySQLSchema,
@@ -355,7 +355,7 @@ export const GET_RECORDS_TOOL = defineStandardTool<typeof GetRecordsSchema, GetR
   {
     name: 'grist_get_records',
     title: 'Get Grist Records',
-    description: 'Fetch records with optional filters',
+    description: 'Fetch table records (rows) with filters. No SQL needed',
     purpose: 'Fetch records with filters',
     category: 'reading',
     inputSchema: GetRecordsSchema,

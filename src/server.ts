@@ -18,24 +18,17 @@ import { SchemaCache } from './services/schema-cache.js'
  */
 const SERVER_INSTRUCTIONS = `## Grist MCP Server
 
-11 tools for Grist relational spreadsheets. Use grist_help for full documentation.
+Grist is an open-source relational spreadsheet platform. Use these tools when the user wants to work with Grist documents, spreadsheets, tables, records, or data.
 
 ### Workflow
-1. grist_get_workspaces → grist_get_documents → grist_get_tables (follow order)
+1. grist_get_workspaces → grist_get_documents → grist_get_tables (discovery order)
 2. grist_query_sql for JOINs/aggregations, grist_get_records for simple filters
 3. grist_manage_records (CRUD), grist_manage_schema (tables/columns), grist_manage_pages (UI)
 
-### Parameters
-- response_format: json (programmatic), markdown (display), concise (IDs only)
-- detail_level: summary (basic), detailed (+permissions/timestamps), full_schema (+types)
-- docId: 22-char Base58 (excludes 0OIl)
-- tableId: Uppercase start, Python identifier
-- colId: Python identifier, no gristHelper_ prefix
-
-### Batching
-- Use operations arrays for related changes (max 500 records, 10 operations)
-- Summary tables: "Source_summary_GroupBy1_GroupBy2"
-- Partial failures persist completed ops - check operationIndex to resume`
+### Constraints
+- docId: 22-char Base58 identifier (excludes 0OIl)
+- Batch operations: max 500 records, 10 operations per call
+- response_format: json | markdown | concise`
 
 /**
  * Configuration for creating a Grist MCP server.

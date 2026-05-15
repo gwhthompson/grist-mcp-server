@@ -9,13 +9,41 @@ GRIST_REPO="https://raw.githubusercontent.com/gristlabs/grist-core/${GRIST_TAG}"
 VENDOR_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/src/vendor/grist-core"
 
 # Parallel arrays — bash 3.2 compatible (macOS ships bash 3.2 at /bin/bash).
-FILES=(objtypes.ts GristData.ts useractions.py formula_prompt.py)
-UPSTREAM_PATHS=(app/plugin/objtypes.ts app/plugin/GristData.ts sandbox/grist/useractions.py sandbox/grist/formula_prompt.py)
+FILES=(
+  objtypes.ts
+  GristData.ts
+  useractions.py
+  formula_prompt.py
+  DocActions.ts
+  gristTypes.ts
+  schema.ts
+  ApiError.ts
+  roles.ts
+  Triggers.ts
+  DocApiTypes.ts
+  TableOperations.ts
+  TableOperationsImpl.ts
+)
+UPSTREAM_PATHS=(
+  app/plugin/objtypes.ts
+  app/plugin/GristData.ts
+  sandbox/grist/useractions.py
+  sandbox/grist/formula_prompt.py
+  app/common/DocActions.ts
+  app/common/gristTypes.ts
+  app/common/schema.ts
+  app/common/ApiError.ts
+  app/common/roles.ts
+  app/common/Triggers.ts
+  app/plugin/DocApiTypes.ts
+  app/plugin/TableOperations.ts
+  app/plugin/TableOperationsImpl.ts
+)
 
 tmpdir=$(mktemp -d)
 trap 'rm -rf "$tmpdir"' EXIT
 
-# Fetch all four files in parallel; record PIDs so we can attribute failures.
+# Fetch all files in parallel; record PIDs so we can attribute failures.
 pids=()
 for i in "${!FILES[@]}"; do
   curl -fsSL -o "$tmpdir/${FILES[$i]}" "${GRIST_REPO}/${UPSTREAM_PATHS[$i]}" &
@@ -31,10 +59,11 @@ for i in "${!pids[@]}"; do
 done
 [ "$fetch_failed" -eq 1 ] && exit 2
 
-# Diff each file. Documented exemptions (see UPSTREAM.md):
+# Diff each file. Documented exemptions for objtypes.ts only (see UPSTREAM.md):
 # - VENDORED header comment (single line)
 # - import { CellValue, GristObjCode } from "..."  (path differs: "app/plugin/GristData" vs "./GristData.js")
 # - lodash isPlainObject import removed; inline equivalent added
+# All other vendored files are byte-identical to upstream (no modifications).
 drift=0
 for i in "${!FILES[@]}"; do
   file="${FILES[$i]}"

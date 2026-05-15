@@ -20,5 +20,19 @@
     "incremental": true
   },
   "include": ["src/**/*"],
-  "exclude": ["node_modules", "dist", "tests", "src/vendor/grist-core/objtypes.ts"]
+  "exclude": [
+    "node_modules",
+    "dist",
+    "tests",
+    "src/vendor/grist-core/objtypes.ts",
+    "src/vendor/grist-core/DocActions.ts",
+    "src/vendor/grist-core/gristTypes.ts",
+    "src/vendor/grist-core/schema.ts",
+    "src/vendor/grist-core/ApiError.ts",
+    "src/vendor/grist-core/roles.ts",
+    "src/vendor/grist-core/Triggers.ts",
+    "src/vendor/grist-core/DocApiTypes.ts",
+    "src/vendor/grist-core/TableOperations.ts",
+    "src/vendor/grist-core/TableOperationsImpl.ts"
+  ]
 }

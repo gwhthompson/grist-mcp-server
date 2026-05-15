@@ -35,7 +35,7 @@ describe('grist_help - New API', () => {
         workflow: string
         tip: string
       }
-      expect(discovery.tools.length).toBe(12)
+      expect(discovery.tools.length).toBe(13)
       expect(discovery.workflow).toContain('workspaces')
       expect(discovery.tip).toContain('grist_help')
     })

@@ -122,6 +122,7 @@ curl -X POST https://your-worker.workers.dev/mcp \
 | `grist_manage_records` | All record CRUD operations (add/update/delete/upsert) |
 | `grist_manage_schema` | Schema operations: tables, columns, summaries |
 | `grist_manage_pages` | Page layout and management |
+| `grist_bulk_update_where` | Write-side composition primitive: filter + update in one call |
 | `grist_create_document` | Create new Grist documents or copy existing ones |
 | `grist_manage_webhooks` | Create and manage webhooks for real-time event notifications |
 | `grist_help` | Discover tools and get detailed documentation with JSON schemas |

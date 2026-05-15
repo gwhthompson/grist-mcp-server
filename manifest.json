@@ -3,7 +3,7 @@
   "name": "grist-mcp-server",
   "version": "2.0.38",
   "display_name": "Grist Database Integration",
-  "description": "12 tools for managing Grist documents with AI",
+  "description": "13 tools for managing Grist documents with AI",
   "long_description": "Read and write tables, records, pages, and widgets. Works with Grist Cloud or self-hosted instances.",
   "author": {
     "name": "George Thompson"
@@ -120,6 +120,10 @@
     {
       "name": "grist_manage_pages",
       "description": "Page layout and management"
+    },
+    {
+      "name": "grist_bulk_update_where",
+      "description": "Write-side composition primitive: filter + update in one call"
     },
     {
       "name": "grist_create_document",

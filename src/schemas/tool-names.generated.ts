@@ -15,6 +15,7 @@ export const TOOL_NAMES = [
   'grist_manage_records',
   'grist_manage_schema',
   'grist_manage_pages',
+  'grist_bulk_update_where',
   'grist_create_document',
   'grist_manage_webhooks',
   'grist_help'

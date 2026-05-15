@@ -14,6 +14,7 @@
  */
 
 import type { z } from 'zod'
+import { BULK_UPDATE_WHERE_TOOL } from '../tools/bulk-update-where.js'
 import { DISCOVERY_TOOLS } from '../tools/discovery.js'
 import { DOCUMENT_TOOLS } from '../tools/documents.js'
 import { GET_SCHEMA_TOOL } from '../tools/get-schema.js'
@@ -78,6 +79,8 @@ export const ALL_TOOLS: ReadonlyArray<ToolDefinition> = [
   ...READING_TOOLS,
   // Management tools - batch operations (consolidated from 13 granular tools)
   ...CONSOLIDATED_TOOLS,
+  // Server-side write composition: filter + update in one call
+  BULK_UPDATE_WHERE_TOOL,
   // Utility tools
   ...DOCUMENT_TOOLS,
   ...WEBHOOK_TOOLS,

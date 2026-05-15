@@ -372,7 +372,10 @@ async function executeConfigureWidget(
     const metadata = await fetchWidgetTableMetadata(client, docId, [sectionId])
     const tableMetadata = metadata.get(sectionId)
     if (!tableMetadata) {
-      throw new Error(`Could not find table for widget "${op.widget}"`)
+      throw new Error(
+        `Could not find table for widget "${op.widget}". ` +
+          `Use get_layout to see available widgets and their section IDs.`
+      )
     }
 
     const resolvedSortSpec = await resolveSortSpec(client, docId, tableMetadata.tableId, op.sortBy)

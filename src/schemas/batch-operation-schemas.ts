@@ -136,11 +136,18 @@ export type GenericBatchResponse = BaseBatchResponse<GenericOperationResult>
 
 /**
  * Records-specific operation result with affected count and IDs.
+ *
+ * `createdRecordIds` and `updatedRecordIds` populated for upserts on Grist v1.7.13+
+ * so callers can distinguish inserts from updates without a follow-up query.
+ * Both are flat lists; for the per-input-record breakdown see Grist's raw
+ * `BulkAddOrUpdateRecordResult.recordIds` (a number[][]).
  */
 export interface RecordOperationResult extends BaseOperationResult {
   tableId: string
   recordsAffected: number
   recordIds?: number[]
+  createdRecordIds?: number[]
+  updatedRecordIds?: number[]
   filtersUsed?: Record<string, unknown>
 }
 

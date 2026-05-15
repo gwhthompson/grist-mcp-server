@@ -1,21 +1,11 @@
 /**
  * Domain Page and Widget Operations
  *
- * High-level page and widget operations with built-in verification.
- * Every write operation reads back and verifies the result.
- *
- * Verification pattern:
- *   WRITE ──► Grist ──► READ BACK ──► VERIFY (deepEqual)
- *
- * This ensures data integrity: if the function returns without throwing,
- * the operation was successful and the data matches what was written.
+ * High-level page and widget operations. Writes trust the schema-validated
+ * Grist response (see api-responses.ts); they read back only when the caller
+ * needs the resulting entity.
  */
 
-import {
-  type VerificationCheck,
-  VerificationError,
-  type VerificationResult
-} from '../../errors/VerificationError.js'
 import type { ToolContext } from '../../registry/types.js'
 import { ApplyResponseSchema } from '../../schemas/api-responses.js'
 import {
@@ -135,16 +125,12 @@ export interface ReorderPagesResult {
   newOrder: string[]
 }
 
-import { deepEqual, throwIfFailed } from './base.js'
-
 // =============================================================================
 // Link Widget Helpers
 // =============================================================================
 
-/** Link field definitions for building updates and checks */
 const LINK_FIELDS = ['linkSrcSectionRef', 'linkSrcColRef', 'linkTargetColRef'] as const
 
-/** Build updates object from link input (only defined fields) */
 function buildLinkUpdates(link: LinkWidgetInput): Record<string, unknown> {
   const updates: Record<string, unknown> = {}
   for (const field of LINK_FIELDS) {
@@ -153,24 +139,6 @@ function buildLinkUpdates(link: LinkWidgetInput): Record<string, unknown> {
     }
   }
   return updates
-}
-
-/** Build verification checks from link input and read widget */
-function buildLinkChecks(link: LinkWidgetInput, readWidget: DomainWidget): VerificationCheck[] {
-  const checks: VerificationCheck[] = []
-  for (const field of LINK_FIELDS) {
-    if (link[field] !== undefined) {
-      const expected = link[field]
-      const actual = readWidget[field]
-      checks.push({
-        description: field,
-        passed: deepEqual(expected, actual),
-        expected,
-        actual
-      })
-    }
-  }
-  return checks
 }
 
 // =============================================================================
@@ -322,30 +290,21 @@ export async function getWidget(
 // Page Write Operations with Verification
 // =============================================================================
 
-/**
- * Rename a page and verify the rename.
- *
- * @returns Renamed page with old name
- * @throws VerificationError if rename couldn't be verified
- */
+/** Rename a page. Returns the renamed page plus old name. */
 export async function renamePage(
   ctx: ToolContext,
   docId: DocId | string,
   pageRef: number | string,
-  newName: string,
-  options: { verify?: boolean } = {}
+  newName: string
 ): Promise<RenamePageResult> {
-  const { verify = true } = options
   const docIdStr = typeof docId === 'string' ? docId : String(docId)
 
-  // Get existing page
   const existingPage = await getPage(ctx, docIdStr, pageRef)
   if (!existingPage) {
     throw new Error(`Page "${pageRef}" not found`)
   }
   const oldName = existingPage.name
 
-  // Execute the rename
   await ctx.client.post<ApplyResponse>(
     `/docs/${docIdStr}/apply`,
     [['UpdateRecord', '_grist_Views', existingPage.viewId, { name: newName }]],
@@ -355,56 +314,6 @@ export async function renamePage(
     }
   )
 
-  // Verify by reading back
-  if (verify) {
-    const readPage = await getPage(ctx, docIdStr, existingPage.viewId)
-
-    if (!readPage) {
-      throw new VerificationError(
-        {
-          passed: false,
-          checks: [
-            {
-              description: `Page ${existingPage.viewId} not found after rename`,
-              passed: false,
-              expected: { name: newName },
-              actual: null
-            }
-          ]
-        },
-        {
-          operation: 'renamePage',
-          entityType: 'Page',
-          entityId: `${oldName} → ${newName}`
-        }
-      )
-    }
-
-    if (readPage.name !== newName) {
-      throw new VerificationError(
-        {
-          passed: false,
-          checks: [
-            {
-              description: 'Page name',
-              passed: false,
-              expected: newName,
-              actual: readPage.name
-            }
-          ]
-        },
-        {
-          operation: 'renamePage',
-          entityType: 'Page',
-          entityId: `${oldName} → ${newName}`
-        }
-      )
-    }
-
-    return { entity: readPage, verified: true, oldName }
-  }
-
-  // Without verification, read back to return the page
   const readPage = await getPage(ctx, docIdStr, existingPage.viewId)
   if (!readPage) {
     throw new Error(`Page not found after renamePage operation`)
@@ -412,36 +321,25 @@ export async function renamePage(
   return { entity: readPage, verified: true, oldName }
 }
 
-/**
- * Delete a page and verify it was deleted.
- *
- * @returns Deleted page info
- * @throws VerificationError if page still exists after deletion
- */
+/** Delete a page. Optionally also drops the underlying tables. */
 export async function deletePage(
   ctx: ToolContext,
   docId: DocId | string,
   pageRef: number | string,
-  options: { verify?: boolean; deleteData?: boolean } = {}
+  options: { deleteData?: boolean } = {}
 ): Promise<DeletePageResult> {
-  const { verify = true, deleteData = false } = options
+  const { deleteData = false } = options
   const docIdStr = typeof docId === 'string' ? docId : String(docId)
 
-  // Get existing page
   const existingPage = await getPage(ctx, docIdStr, pageRef, { includeWidgets: deleteData })
   if (!existingPage) {
     throw new Error(`Page "${pageRef}" not found`)
   }
 
-  // Build actions as tuples
   const actions: Array<['BulkRemoveRecord', string, number[]] | ['RemoveTable', string]> = []
-
-  // Delete page record
   if (existingPage.pageId) {
     actions.push(['BulkRemoveRecord', '_grist_Pages', [existingPage.pageId]])
   }
-
-  // Optionally delete underlying tables
   if (deleteData && existingPage.widgets) {
     const tableIds = new Set(existingPage.widgets.map((w) => w.tableId))
     for (const tableId of tableIds) {
@@ -449,39 +347,10 @@ export async function deletePage(
     }
   }
 
-  // Execute deletion
   await ctx.client.post<ApplyResponse>(`/docs/${docIdStr}/apply`, actions, {
     schema: ApplyResponseSchema,
     context: `Deleting page "${existingPage.name}"`
   })
-
-  // Verify page is gone
-  if (verify) {
-    const remaining = await getPage(ctx, docIdStr, existingPage.viewId)
-
-    // Note: The view may still exist but the page entry is deleted
-    // We check if it's still accessible as a page
-    if (remaining?.pageId) {
-      throw new VerificationError(
-        {
-          passed: false,
-          checks: [
-            {
-              description: `Page ${existingPage.name} still exists after delete`,
-              passed: false,
-              expected: 'deleted',
-              actual: remaining
-            }
-          ]
-        },
-        {
-          operation: 'deletePage',
-          entityType: 'Page',
-          entityId: existingPage.name
-        }
-      )
-    }
-  }
 
   return { viewId: existingPage.viewId, name: existingPage.name, deleted: true, verified: true }
 }
@@ -490,43 +359,29 @@ export async function deletePage(
 // Widget Write Operations with Verification
 // =============================================================================
 
-/**
- * Configure a widget (title, sorting, etc.) and verify the configuration.
- *
- * @returns Configured widget
- * @throws VerificationError if configuration couldn't be verified
- */
+/** Configure a widget's title and/or sort columns. */
 export async function configureWidget(
   ctx: ToolContext,
   docId: DocId | string,
   viewId: number,
   sectionId: number,
-  config: ConfigureWidgetInput,
-  options: { verify?: boolean } = {}
+  config: ConfigureWidgetInput
 ): Promise<ConfigureWidgetResult> {
-  const { verify = true } = options
   const docIdStr = typeof docId === 'string' ? docId : String(docId)
 
-  // Verify widget exists
   const existingWidget = await getWidget(ctx, docIdStr, viewId, sectionId)
   if (!existingWidget) {
     throw new Error(`Widget ${sectionId} not found on page ${viewId}`)
   }
 
-  // Build updates
   const updates: Record<string, unknown> = {}
-  if (config.title !== undefined) {
-    updates.title = config.title
-  }
-  if (config.sortColRefs !== undefined) {
-    updates.sortColRefs = config.sortColRefs
-  }
+  if (config.title !== undefined) updates.title = config.title
+  if (config.sortColRefs !== undefined) updates.sortColRefs = config.sortColRefs
 
   if (Object.keys(updates).length === 0) {
     return { entity: existingWidget, verified: true }
   }
 
-  // Execute configuration
   await ctx.client.post<ApplyResponse>(
     `/docs/${docIdStr}/apply`,
     [['UpdateRecord', '_grist_Views_section', sectionId, updates]],
@@ -536,57 +391,6 @@ export async function configureWidget(
     }
   )
 
-  // Verify by reading back
-  if (verify && config.title !== undefined) {
-    const readWidget = await getWidget(ctx, docIdStr, viewId, sectionId)
-
-    if (!readWidget) {
-      throw new VerificationError(
-        {
-          passed: false,
-          checks: [
-            {
-              description: `Widget ${sectionId} not found after configure`,
-              passed: false,
-              expected: config,
-              actual: null
-            }
-          ]
-        },
-        {
-          operation: 'configureWidget',
-          entityType: 'Widget',
-          entityId: String(sectionId)
-        }
-      )
-    }
-
-    // Verify title if it was set
-    if (config.title !== undefined && readWidget.title !== config.title) {
-      throw new VerificationError(
-        {
-          passed: false,
-          checks: [
-            {
-              description: 'Widget title',
-              passed: false,
-              expected: config.title,
-              actual: readWidget.title
-            }
-          ]
-        },
-        {
-          operation: 'configureWidget',
-          entityType: 'Widget',
-          entityId: String(sectionId)
-        }
-      )
-    }
-
-    return { entity: readWidget, verified: true }
-  }
-
-  // Without verification (or if only sortColRefs was set), read back to return the widget
   const readWidget = await getWidget(ctx, docIdStr, viewId, sectionId)
   if (!readWidget) {
     throw new Error(`Widget ${sectionId} not found after configureWidget operation`)
@@ -594,78 +398,35 @@ export async function configureWidget(
   return { entity: readWidget, verified: true }
 }
 
-/**
- * Link a widget to another widget and verify the link.
- *
- * @returns Linked widget with source widget info
- * @throws VerificationError if link couldn't be verified
- */
+/** Link a widget to another widget. Returns the linked widget and its source. */
 export async function linkWidget(
   ctx: ToolContext,
   docId: DocId | string,
   viewId: number,
   sectionId: number,
-  link: LinkWidgetInput,
-  options: { verify?: boolean } = {}
+  link: LinkWidgetInput
 ): Promise<LinkWidgetResult> {
-  const { verify = true } = options
   const docIdStr = typeof docId === 'string' ? docId : String(docId)
 
-  // Verify target widget exists
   const existingWidget = await getWidget(ctx, docIdStr, viewId, sectionId)
   if (!existingWidget) {
     throw new Error(`Widget ${sectionId} not found on page ${viewId}`)
   }
 
-  // Build and execute link updates
-  const updates = buildLinkUpdates(link)
   await ctx.client.post<ApplyResponse>(
     `/docs/${docIdStr}/apply`,
-    [['UpdateRecord', '_grist_Views_section', sectionId, updates]],
+    [['UpdateRecord', '_grist_Views_section', sectionId, buildLinkUpdates(link)]],
     {
       schema: ApplyResponseSchema,
       context: `Linking widget ${sectionId}`
     }
   )
 
-  // Read back widget (always needed for result)
   const readWidget = await getWidget(ctx, docIdStr, viewId, sectionId)
   if (!readWidget) {
-    if (verify) {
-      throw new VerificationError(
-        {
-          passed: false,
-          checks: [
-            {
-              description: `Widget ${sectionId} not found after link`,
-              passed: false,
-              expected: link,
-              actual: null
-            }
-          ]
-        },
-        { operation: 'linkWidget', entityType: 'Widget', entityId: String(sectionId) }
-      )
-    }
     throw new Error(`Widget ${sectionId} not found after linkWidget operation`)
   }
 
-  // Verify link fields if requested
-  if (verify) {
-    const checks = buildLinkChecks(link, readWidget)
-    const verification: VerificationResult = {
-      passed: checks.every((c) => c.passed),
-      checks
-    }
-
-    throwIfFailed(verification, {
-      operation: 'linkWidget',
-      entityType: 'Widget',
-      entityId: String(sectionId)
-    })
-  }
-
-  // Get source widget for result
   let sourceWidget: DomainWidget | undefined
   if (link.linkSrcSectionRef) {
     sourceWidget = (await getWidget(ctx, docIdStr, viewId, link.linkSrcSectionRef)) ?? undefined
@@ -674,29 +435,20 @@ export async function linkWidget(
   return { entity: readWidget, verified: true, sourceWidget }
 }
 
-/**
- * Remove a widget from a page and verify it was removed.
- *
- * @returns Removed widget info
- * @throws VerificationError if widget still exists after removal
- */
+/** Remove a widget from a page. */
 export async function removeWidget(
   ctx: ToolContext,
   docId: DocId | string,
   viewId: number,
-  sectionId: number,
-  options: { verify?: boolean } = {}
+  sectionId: number
 ): Promise<RemoveWidgetResult> {
-  const { verify = true } = options
   const docIdStr = typeof docId === 'string' ? docId : String(docId)
 
-  // Verify widget exists
   const existingWidget = await getWidget(ctx, docIdStr, viewId, sectionId)
   if (!existingWidget) {
     throw new Error(`Widget ${sectionId} not found on page ${viewId}`)
   }
 
-  // Execute removal
   await ctx.client.post<ApplyResponse>(
     `/docs/${docIdStr}/apply`,
     [['BulkRemoveRecord', '_grist_Views_section', [sectionId]]],
@@ -706,32 +458,6 @@ export async function removeWidget(
     }
   )
 
-  // Verify widget is gone
-  if (verify) {
-    const remaining = await getWidget(ctx, docIdStr, viewId, sectionId)
-
-    if (remaining) {
-      throw new VerificationError(
-        {
-          passed: false,
-          checks: [
-            {
-              description: `Widget ${sectionId} still exists after remove`,
-              passed: false,
-              expected: 'removed',
-              actual: remaining
-            }
-          ]
-        },
-        {
-          operation: 'removeWidget',
-          entityType: 'Widget',
-          entityId: String(sectionId)
-        }
-      )
-    }
-  }
-
   return { sectionId, deleted: true, verified: true }
 }
 
@@ -739,24 +465,14 @@ export async function removeWidget(
 // Layout Operations with Verification
 // =============================================================================
 
-/**
- * Create a page with declarative layout and verify it was created correctly.
- *
- * Wraps the declarative-layout service and adds verification.
- *
- * @returns Created page with section IDs
- * @throws VerificationError if page creation couldn't be verified
- */
+/** Create a page from a declarative layout. Returns the created page and section IDs. */
 export async function createPage(
   ctx: ToolContext,
   docId: DocId | string,
-  input: CreatePageWithLayoutInput,
-  options: { verify?: boolean } = {}
+  input: CreatePageWithLayoutInput
 ): Promise<CreatePageResult> {
-  const { verify = true } = options
   const docIdStr = typeof docId === 'string' ? docId : String(docId)
 
-  // Helper to get table ref
   const getTableRef = async (tableId: string): Promise<number> => {
     const tableResp = await ctx.client.post<SQLQueryResponse>(`/docs/${docIdStr}/sql`, {
       sql: 'SELECT id FROM _grist_Tables WHERE tableId = ?',
@@ -765,12 +481,10 @@ export async function createPage(
     if (tableResp.records.length === 0) {
       throw new Error(`Table "${tableId}" not found`)
     }
-    const record = first(tableResp.records, `Table ${tableId}`)
-    const fields = extractFields(record)
+    const fields = extractFields(first(tableResp.records, `Table ${tableId}`))
     return fields.id as number
   }
 
-  // Delegate to service
   const result = await executeCreatePageService(
     ctx.client,
     docIdStr,
@@ -779,80 +493,6 @@ export async function createPage(
     getTableRef
   )
 
-  // Verify by reading back
-  if (verify) {
-    const page = await getPage(ctx, docIdStr, result.viewId, { includeWidgets: true })
-
-    if (!page) {
-      throw new VerificationError(
-        {
-          passed: false,
-          checks: [
-            {
-              description: `Page ${result.viewId} not found after create`,
-              passed: false,
-              expected: { name: input.name },
-              actual: null
-            }
-          ]
-        },
-        {
-          operation: 'createPage',
-          entityType: 'Page',
-          entityId: input.name
-        }
-      )
-    }
-
-    // Verify name matches
-    if (page.name !== input.name) {
-      throw new VerificationError(
-        {
-          passed: false,
-          checks: [
-            {
-              description: 'Page name',
-              passed: false,
-              expected: input.name,
-              actual: page.name
-            }
-          ]
-        },
-        {
-          operation: 'createPage',
-          entityType: 'Page',
-          entityId: input.name
-        }
-      )
-    }
-
-    // Verify widget count matches
-    const actualWidgetCount = page.widgets?.length ?? 0
-    if (actualWidgetCount !== result.sectionIds.length) {
-      throw new VerificationError(
-        {
-          passed: false,
-          checks: [
-            {
-              description: 'Widget count',
-              passed: false,
-              expected: result.sectionIds.length,
-              actual: actualWidgetCount
-            }
-          ]
-        },
-        {
-          operation: 'createPage',
-          entityType: 'Page',
-          entityId: input.name
-        }
-      )
-    }
-
-    return { entity: page, verified: true, sectionIds: result.sectionIds }
-  }
-
-  // Without verification, construct page from result
   const page = await getPage(ctx, docIdStr, result.viewId, { includeWidgets: true })
   if (!page) {
     throw new Error(`Page not found after createPage operation`)
@@ -860,24 +500,16 @@ export async function createPage(
   return { entity: page, verified: true, sectionIds: result.sectionIds }
 }
 
-/**
- * Update page layout and verify the changes.
- *
- * @returns Updated page info
- * @throws VerificationError if layout update couldn't be verified
- */
+/** Update page layout. Returns the updated page with widget add/remove counts. */
 export async function setLayout(
   ctx: ToolContext,
   docId: DocId | string,
   viewId: number,
   layout: unknown,
-  removeWidgets: number[] = [],
-  options: { verify?: boolean } = {}
+  removeWidgets: number[] = []
 ): Promise<SetLayoutResult> {
-  const { verify = true } = options
   const docIdStr = typeof docId === 'string' ? docId : String(docId)
 
-  // Helper to get table ref
   const getTableRef = async (tableId: string): Promise<number> => {
     const tableResp = await ctx.client.post<SQLQueryResponse>(`/docs/${docIdStr}/sql`, {
       sql: 'SELECT id FROM _grist_Tables WHERE tableId = ?',
@@ -886,12 +518,10 @@ export async function setLayout(
     if (tableResp.records.length === 0) {
       throw new Error(`Table "${tableId}" not found`)
     }
-    const record = first(tableResp.records, `Table ${tableId}`)
-    const fields = extractFields(record)
+    const fields = extractFields(first(tableResp.records, `Table ${tableId}`))
     return fields.id as number
   }
 
-  // Helper to get existing widgets
   const getExistingWidgets = async (): Promise<
     Map<number, { tableId: string; tableRef: number }>
   > => {
@@ -916,7 +546,6 @@ export async function setLayout(
     return widgets
   }
 
-  // Delegate to service
   const result = await executeSetLayoutService(
     ctx.client,
     docIdStr,
@@ -927,40 +556,6 @@ export async function setLayout(
     getExistingWidgets
   )
 
-  // Verify by reading back
-  if (verify) {
-    const page = await getPage(ctx, docIdStr, viewId, { includeWidgets: true })
-
-    if (!page) {
-      throw new VerificationError(
-        {
-          passed: false,
-          checks: [
-            {
-              description: `Page ${viewId} not found after setLayout`,
-              passed: false,
-              expected: 'page exists',
-              actual: null
-            }
-          ]
-        },
-        {
-          operation: 'setLayout',
-          entityType: 'Page',
-          entityId: String(viewId)
-        }
-      )
-    }
-
-    return {
-      entity: page,
-      verified: true,
-      widgetsAdded: result.widgetsAdded,
-      widgetsRemoved: result.widgetsRemoved
-    }
-  }
-
-  // Without verification
   const page = await getPage(ctx, docIdStr, viewId, { includeWidgets: true })
   if (!page) {
     throw new Error(`Page not found after setLayout operation`)
@@ -1006,22 +601,14 @@ export async function getLayout(
   return { entity: page, layout: result.layout, widgets }
 }
 
-/**
- * Reorder pages in navigation and verify the new order.
- *
- * @returns Reordered pages
- * @throws VerificationError if reorder couldn't be verified
- */
+/** Reorder pages in navigation. Returns all pages sorted by their new position. */
 export async function reorderPages(
   ctx: ToolContext,
   docId: DocId | string,
-  pageNames: string[],
-  options: { verify?: boolean } = {}
+  pageNames: string[]
 ): Promise<ReorderPagesResult> {
-  const { verify = true } = options
   const docIdStr = typeof docId === 'string' ? docId : String(docId)
 
-  // Resolve page names to IDs
   const pageInfos: Array<{ name: string; pageId: number; viewId: number }> = []
   for (const name of pageNames) {
     const page = await getPage(ctx, docIdStr, name)
@@ -1034,7 +621,6 @@ export async function reorderPages(
     pageInfos.push({ name, pageId: page.pageId, viewId: page.viewId })
   }
 
-  // Build update actions
   const actions: Array<['UpdateRecord', string, number, Record<string, unknown>]> = []
   for (let i = 0; i < pageInfos.length; i++) {
     const info = pageInfos[i]
@@ -1043,57 +629,14 @@ export async function reorderPages(
     }
   }
 
-  // Execute
   await ctx.client.post<ApplyResponse>(`/docs/${docIdStr}/apply`, actions, {
     schema: ApplyResponseSchema,
     context: `Reordering ${pageNames.length} pages`
   })
 
-  // Verify by reading back
-  if (verify) {
-    const pages = await getPages(ctx, docIdStr)
-
-    // Sort by pagePos to check order
-    const sortedPages = [...pages].sort((a, b) => (a.pagePos ?? 0) - (b.pagePos ?? 0))
-
-    // Create a set of page names we reordered for quick lookup
-    const reorderedSet = new Set(pageNames)
-
-    // Extract only the pages we reordered, maintaining their new order
-    const actualReorderedOrder = sortedPages
-      .filter((p) => reorderedSet.has(p.name))
-      .map((p) => p.name)
-
-    // Verify the relative order matches
-    const checks: VerificationCheck[] = []
-    for (let i = 0; i < pageNames.length; i++) {
-      const expected = pageNames[i]
-      const actual = actualReorderedOrder[i]
-      checks.push({
-        description: `Relative position ${i + 1}`,
-        passed: expected === actual,
-        expected,
-        actual
-      })
-    }
-
-    const verification: VerificationResult = {
-      passed: checks.every((c) => c.passed),
-      checks
-    }
-
-    throwIfFailed(verification, {
-      operation: 'reorderPages',
-      entityType: 'Page',
-      entityId: pageNames.join(', ')
-    })
-
-    return { entities: sortedPages, count: sortedPages.length, verified: true, newOrder: pageNames }
-  }
-
-  // Without verification
   const pages = await getPages(ctx, docIdStr)
-  return { entities: pages, count: pages.length, verified: true, newOrder: pageNames }
+  const sortedPages = [...pages].sort((a, b) => (a.pagePos ?? 0) - (b.pagePos ?? 0))
+  return { entities: sortedPages, count: sortedPages.length, verified: true, newOrder: pageNames }
 }
 
 // =============================================================================

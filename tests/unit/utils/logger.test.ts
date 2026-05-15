@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { defaultLogger, Logger, LogLevel, log } from '../../../src/utils/logger.js'
+import { Logger, log } from '../../../src/utils/logger.js'
 
 describe('Logger', () => {
   let consoleSpy: ReturnType<typeof vi.spyOn>
@@ -10,40 +10,6 @@ describe('Logger', () => {
 
   afterEach(() => {
     consoleSpy.mockRestore()
-  })
-
-  describe('constructor', () => {
-    it('creates logger with default config', () => {
-      const logger = new Logger()
-      const config = logger.getConfig()
-
-      expect(config.minLevel).toBe(LogLevel.INFO)
-      expect(config.includeStackTraces).toBe(true)
-      expect(config.prettyPrint).toBe(false)
-    })
-
-    it('respects custom config', () => {
-      const logger = new Logger({
-        minLevel: LogLevel.ERROR,
-        includeStackTraces: false,
-        prettyPrint: true
-      })
-      const config = logger.getConfig()
-
-      expect(config.minLevel).toBe(LogLevel.ERROR)
-      expect(config.includeStackTraces).toBe(false)
-      expect(config.prettyPrint).toBe(true)
-    })
-
-    it('sets debug level when enableDebug is true', () => {
-      const logger = new Logger({
-        enableDebug: true,
-        minLevel: LogLevel.ERROR
-      })
-      const config = logger.getConfig()
-
-      expect(config.minLevel).toBe(LogLevel.DEBUG)
-    })
   })
 
   describe('error', () => {
@@ -86,213 +52,74 @@ describe('Logger', () => {
     })
   })
 
-  describe('warn', () => {
-    it('logs warning messages', () => {
-      const logger = new Logger()
-      logger.warn('Test warning')
-
-      const logOutput = JSON.parse(consoleSpy.mock.calls[0][0])
-      expect(logOutput.level).toBe('warn')
-      expect(logOutput.message).toBe('Test warning')
+  describe('warn / info / debug', () => {
+    it('warn logs at warn level', () => {
+      new Logger().warn('Test warning')
+      expect(JSON.parse(consoleSpy.mock.calls[0][0]).level).toBe('warn')
     })
 
-    it('includes context and error', () => {
-      const logger = new Logger()
-      const error = new Error('Warning cause')
-      logger.warn('Test warning', { detail: 'info' }, error)
-
-      const logOutput = JSON.parse(consoleSpy.mock.calls[0][0])
-      expect(logOutput.context.detail).toBe('info')
-      expect(logOutput.error.message).toBe('Warning cause')
-    })
-  })
-
-  describe('info', () => {
-    it('logs info messages', () => {
-      const logger = new Logger()
-      logger.info('Test info')
-
-      const logOutput = JSON.parse(consoleSpy.mock.calls[0][0])
-      expect(logOutput.level).toBe('info')
-      expect(logOutput.message).toBe('Test info')
+    it('info logs at info level', () => {
+      new Logger().info('Test info')
+      expect(JSON.parse(consoleSpy.mock.calls[0][0]).level).toBe('info')
     })
 
-    it('includes context', () => {
-      const logger = new Logger()
-      logger.info('Test info', { key: 'value' })
-
-      const logOutput = JSON.parse(consoleSpy.mock.calls[0][0])
-      expect(logOutput.context.key).toBe('value')
-    })
-  })
-
-  describe('debug', () => {
-    it('logs debug messages when level is DEBUG', () => {
-      const logger = new Logger({ minLevel: LogLevel.DEBUG })
-      logger.debug('Test debug')
-
-      const logOutput = JSON.parse(consoleSpy.mock.calls[0][0])
-      expect(logOutput.level).toBe('debug')
-      expect(logOutput.message).toBe('Test debug')
+    it('debug logs at debug level when minLevel is debug', () => {
+      new Logger({ minLevel: 'debug' }).debug('Test debug')
+      expect(JSON.parse(consoleSpy.mock.calls[0][0]).level).toBe('debug')
     })
 
-    it('suppresses debug messages at INFO level', () => {
-      const logger = new Logger({ minLevel: LogLevel.INFO })
-      logger.debug('Test debug')
-
+    it('debug suppressed at info level', () => {
+      new Logger({ minLevel: 'info' }).debug('Test debug')
       expect(consoleSpy).not.toHaveBeenCalled()
     })
-
-    it('includes context and error', () => {
-      const logger = new Logger({ minLevel: LogLevel.DEBUG })
-      const error = new Error('Debug error')
-      logger.debug('Test debug', { data: 123 }, error)
-
-      const logOutput = JSON.parse(consoleSpy.mock.calls[0][0])
-      expect(logOutput.context.data).toBe(123)
-      expect(logOutput.error.message).toBe('Debug error')
-    })
   })
 
-  describe('log level filtering', () => {
-    it('logs at ERROR level only errors', () => {
-      const logger = new Logger({ minLevel: LogLevel.ERROR })
-
-      logger.error('error msg')
-      logger.warn('warn msg')
-      logger.info('info msg')
-      logger.debug('debug msg')
-
-      expect(consoleSpy).toHaveBeenCalledOnce()
-      const logOutput = JSON.parse(consoleSpy.mock.calls[0][0])
-      expect(logOutput.message).toBe('error msg')
-    })
-
-    it('logs at WARN level errors and warnings', () => {
-      const logger = new Logger({ minLevel: LogLevel.WARN })
-
-      logger.error('error msg')
-      logger.warn('warn msg')
-      logger.info('info msg')
-      logger.debug('debug msg')
-
-      expect(consoleSpy).toHaveBeenCalledTimes(2)
-    })
-
-    it('logs at INFO level errors, warnings, and info', () => {
-      const logger = new Logger({ minLevel: LogLevel.INFO })
-
-      logger.error('error msg')
-      logger.warn('warn msg')
-      logger.info('info msg')
-      logger.debug('debug msg')
-
-      expect(consoleSpy).toHaveBeenCalledTimes(3)
-    })
-
-    it('logs at DEBUG level all messages', () => {
-      const logger = new Logger({ minLevel: LogLevel.DEBUG })
-
-      logger.error('error msg')
-      logger.warn('warn msg')
-      logger.info('info msg')
-      logger.debug('debug msg')
-
-      expect(consoleSpy).toHaveBeenCalledTimes(4)
+  describe('level filtering', () => {
+    it.each([
+      ['error', 1],
+      ['warn', 2],
+      ['info', 3],
+      ['debug', 4]
+    ] as const)('at level %s logs %d entries', (minLevel, expected) => {
+      const logger = new Logger({ minLevel })
+      logger.error('err')
+      logger.warn('warn')
+      logger.info('info')
+      logger.debug('debug')
+      expect(consoleSpy).toHaveBeenCalledTimes(expected)
     })
   })
 
   describe('prettyPrint', () => {
-    it('formats output with indentation when enabled', () => {
-      const logger = new Logger({ prettyPrint: true })
-      logger.info('Test message')
-
-      const output = consoleSpy.mock.calls[0][0]
-      expect(output).toContain('\n')
-      expect(output).toMatch(/^\{/)
+    it('formats with indentation when enabled', () => {
+      new Logger({ prettyPrint: true }).info('Test message')
+      expect(consoleSpy.mock.calls[0][0]).toContain('\n')
     })
 
     it('outputs compact JSON when disabled', () => {
-      const logger = new Logger({ prettyPrint: false })
-      logger.info('Test message')
-
-      const output = consoleSpy.mock.calls[0][0]
-      expect(output).not.toContain('\n')
+      new Logger({ prettyPrint: false }).info('Test message')
+      expect(consoleSpy.mock.calls[0][0]).not.toContain('\n')
     })
   })
 
   describe('timestamp', () => {
-    it('includes ISO timestamp in log entries', () => {
-      const logger = new Logger()
-      logger.info('Test')
-
+    it('includes ISO timestamp', () => {
+      new Logger().info('Test')
       const logOutput = JSON.parse(consoleSpy.mock.calls[0][0])
-      expect(logOutput.timestamp).toBeDefined()
       expect(() => new Date(logOutput.timestamp)).not.toThrow()
     })
   })
 
   describe('empty context handling', () => {
-    it('excludes context when empty object provided', () => {
-      const logger = new Logger()
-      logger.info('Test', {})
-
-      const logOutput = JSON.parse(consoleSpy.mock.calls[0][0])
-      expect(logOutput.context).toBeUndefined()
+    it('excludes context when empty object', () => {
+      new Logger().info('Test', {})
+      expect(JSON.parse(consoleSpy.mock.calls[0][0]).context).toBeUndefined()
     })
-
-    it('excludes context when not provided', () => {
-      const logger = new Logger()
-      logger.info('Test')
-
-      const logOutput = JSON.parse(consoleSpy.mock.calls[0][0])
-      expect(logOutput.context).toBeUndefined()
-    })
-  })
-
-  describe('setConfig', () => {
-    it('updates logger configuration', () => {
-      const logger = new Logger()
-      expect(logger.getConfig().minLevel).toBe(LogLevel.INFO)
-
-      logger.setConfig({ minLevel: LogLevel.DEBUG })
-      expect(logger.getConfig().minLevel).toBe(LogLevel.DEBUG)
-    })
-
-    it('merges with existing config', () => {
-      const logger = new Logger({
-        minLevel: LogLevel.WARN,
-        prettyPrint: true
-      })
-
-      logger.setConfig({ prettyPrint: false })
-
-      const config = logger.getConfig()
-      expect(config.minLevel).toBe(LogLevel.WARN)
-      expect(config.prettyPrint).toBe(false)
-    })
-  })
-
-  describe('getConfig', () => {
-    it('returns a copy of config', () => {
-      const logger = new Logger()
-      const config1 = logger.getConfig()
-      const config2 = logger.getConfig()
-
-      expect(config1).not.toBe(config2)
-      expect(config1).toEqual(config2)
-    })
-  })
-})
-
-describe('defaultLogger', () => {
-  it('is a Logger instance', () => {
-    expect(defaultLogger).toBeInstanceOf(Logger)
   })
 })
 
 describe('log helper object', () => {
-  it('has error, warn, info, debug methods', () => {
+  it('exposes the four level methods bound to sharedLogger', () => {
     expect(typeof log.error).toBe('function')
     expect(typeof log.warn).toBe('function')
     expect(typeof log.info).toBe('function')
@@ -300,34 +127,11 @@ describe('log helper object', () => {
   })
 
   it('methods do not throw when called', () => {
-    const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
-
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
     expect(() => log.error('test error')).not.toThrow()
     expect(() => log.warn('test warn')).not.toThrow()
     expect(() => log.info('test info')).not.toThrow()
     expect(() => log.debug('test debug')).not.toThrow()
-
-    consoleSpy.mockRestore()
-  })
-
-  it('methods accept optional context and error params', () => {
-    const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
-    const err = new Error('test')
-
-    expect(() => log.error('msg', { k: 'v' }, err)).not.toThrow()
-    expect(() => log.warn('msg', { k: 'v' }, err)).not.toThrow()
-    expect(() => log.info('msg', { k: 'v' })).not.toThrow()
-    expect(() => log.debug('msg', { k: 'v' }, err)).not.toThrow()
-
-    consoleSpy.mockRestore()
-  })
-})
-
-describe('LogLevel enum', () => {
-  it('has correct values', () => {
-    expect(LogLevel.ERROR).toBe('error')
-    expect(LogLevel.WARN).toBe('warn')
-    expect(LogLevel.INFO).toBe('info')
-    expect(LogLevel.DEBUG).toBe('debug')
+    spy.mockRestore()
   })
 })

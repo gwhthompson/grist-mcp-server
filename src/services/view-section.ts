@@ -9,10 +9,10 @@ import type { SectionId, ViewId } from '../types/advanced.js'
 import type { SQLQueryResponse } from '../types.js'
 import { first } from '../utils/array-helpers.js'
 import { extractFields } from '../utils/grist-field-extractor.js'
-import type { GristClient } from './grist-client.js'
+import type { IGristClient } from './grist-client.js'
 
 export class ViewSectionService {
-  constructor(private readonly client: GristClient) {}
+  constructor(private readonly client: IGristClient) {}
 
   async getViewSection(docId: string, sectionId: SectionId): Promise<ViewSectionRecord> {
     const response = await this.client.post<SQLQueryResponse>(`/docs/${docId}/sql`, {

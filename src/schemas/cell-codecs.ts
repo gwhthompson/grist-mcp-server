@@ -2,33 +2,33 @@ import { z } from 'zod'
 import type { CellValue } from '../types.js'
 
 /**
- * DateCodec: ISO date string ↔ Unix timestamp
- * - decode (parse): "2024-01-15" → 1705276800 (user → API)
- * - encode: 1705276800 → "2024-01-15" (API → user)
+ * Grist v1.7.13+ wire-format codecs.
+ *
+ * **Writes:** Grist accepts ISO date/datetime strings natively for Date and
+ * DateTime columns — no client-side encoding needed. The only mandatory
+ * encoding is for list-valued columns (ChoiceList, RefList, Attachments)
+ * whose body validator requires the `["L", ...items]` GristObjCode tuple
+ * form. (`?stringParsers=1` would let us send CSV strings instead, but that
+ * is lossy for items containing commas.)
+ *
+ * **Reads:** Default `cellFormat` returns bare timestamps for dates and the
+ * `["L", ...]` tuple for lists; we strip the "L" prefix and convert date
+ * timestamps to ISO strings for consumer convenience. `cellFormat=typed`
+ * adds extra type tags (`["d", ts]`, `["D", ts, tz]`) — not useful for our
+ * decode path.
  */
-export const DateCodec = z.codec(z.iso.date(), z.number(), {
-  decode: (iso) => Math.floor(Date.parse(iso) / 1000),
-  encode: (ts) => {
-    const isoStr = new Date(ts * 1000).toISOString()
-    return isoStr.substring(0, 10) // "YYYY-MM-DD"
-  }
-})
 
-/**
- * DateTimeCodec: ISO datetime string ↔ Unix timestamp
- * - decode (parse): "2024-01-15T10:30:00Z" → 1705318200 (user → API)
- * - encode: 1705318200 → "2024-01-15T10:30:00.000Z" (API → user)
- */
-export const DateTimeCodec = z.codec(z.iso.datetime({ offset: true, local: true }), z.number(), {
-  decode: (iso) => Math.floor(Date.parse(iso) / 1000),
-  encode: (ts) => new Date(ts * 1000).toISOString()
-})
+/** Decode a Unix timestamp into an ISO date string ("YYYY-MM-DD"). */
+function timestampToIsoDate(ts: number): string {
+  return new Date(ts * 1000).toISOString().substring(0, 10)
+}
 
-/**
- * StringListCodec: string array ↔ ["L", ...strings]
- * - decode (parse): ["A", "B"] → ["L", "A", "B"] (user → API)
- * - encode: ["L", "A", "B"] → ["A", "B"] (API → user)
- */
+/** Decode a Unix timestamp into a full ISO datetime ("YYYY-MM-DDTHH:MM:SS.sssZ"). */
+function timestampToIsoDateTime(ts: number): string {
+  return new Date(ts * 1000).toISOString()
+}
+
+/** ChoiceList ↔ ["L", ...strings] */
 export const StringListCodec = z.codec(
   z.array(z.string()),
   z.tuple([z.literal('L')]).rest(z.string()),
@@ -38,11 +38,7 @@ export const StringListCodec = z.codec(
   }
 )
 
-/**
- * NumberListCodec: number array ↔ ["L", ...numbers]
- * - decode (parse): [1, 2, 3] → ["L", 1, 2, 3] (user → API)
- * - encode: ["L", 1, 2, 3] → [1, 2, 3] (API → user)
- */
+/** RefList / Attachments ↔ ["L", ...numbers] */
 export const NumberListCodec = z.codec(
   z.array(z.number()),
   z.tuple([z.literal('L')]).rest(z.number()),
@@ -52,56 +48,44 @@ export const NumberListCodec = z.codec(
   }
 )
 
-/** Map column base type → codec for types that need transformation */
-export const COLUMN_CODECS = {
-  Date: DateCodec,
-  DateTime: DateTimeCodec,
+const LIST_CODECS = {
   ChoiceList: StringListCodec,
   RefList: NumberListCodec,
   Attachments: NumberListCodec
 } as const
 
 /**
- * Transform user value → API format using codec for column type.
- * Uses codec.parse() which validates input then transforms via decode.
+ * Encode a user value for the Grist wire. Lists must use the `["L", ...]`
+ * GristObjCode form; everything else passes through (including ISO date
+ * strings — Grist parses them server-side).
  */
 export function encodeForApi(value: unknown, columnType: string): CellValue {
   if (value === null || value === undefined) return null
 
-  const baseType = columnType.split(':')[0]
-  const codec = COLUMN_CODECS[baseType as keyof typeof COLUMN_CODECS]
-
+  const baseType = columnType.split(':')[0] as keyof typeof LIST_CODECS
+  const codec = LIST_CODECS[baseType]
   if (codec) {
     const result = codec.safeParse(value)
     if (result.success) return result.data as CellValue
-    // Fall through if value doesn't match codec input (e.g., already a timestamp)
   }
 
-  // DateTime also accepts date-only strings
-  if (baseType === 'DateTime' && typeof value === 'string') {
-    const dateResult = DateCodec.safeParse(value)
-    if (dateResult.success) return dateResult.data
-  }
-
-  return value as CellValue // Pass through Text, Numeric, Int, Bool, Ref, Choice
+  return value as CellValue
 }
 
 /**
- * Transform API value → user format using z.encode().
- * Uses codec's encode function to reverse the transformation.
+ * Decode an API value into a user-friendly form: ISO strings for dates,
+ * plain arrays for lists. Anything else passes through.
  */
 export function decodeFromApi(value: unknown, columnType: string): unknown {
   if (value === null || value === undefined) return value
 
   const baseType = columnType.split(':')[0]
 
-  // Timestamps for Date/DateTime → ISO strings
   if (typeof value === 'number') {
-    if (baseType === 'Date') return z.encode(DateCodec, value)
-    if (baseType === 'DateTime') return z.encode(DateTimeCodec, value)
+    if (baseType === 'Date') return timestampToIsoDate(value)
+    if (baseType === 'DateTime') return timestampToIsoDateTime(value)
   }
 
-  // Lists: ["L", ...] → plain array
   if (Array.isArray(value) && value[0] === 'L') {
     if (baseType === 'ChoiceList') {
       return z.encode(StringListCodec, value as ['L', ...string[]])
@@ -109,16 +93,13 @@ export function decodeFromApi(value: unknown, columnType: string): unknown {
     if (baseType === 'RefList' || baseType === 'Attachments') {
       return z.encode(NumberListCodec, value as ['L', ...number[]])
     }
-    // Generic list: just strip the "L"
     return value.slice(1)
   }
 
   return value
 }
 
-/**
- * Transform all record fields for API submission.
- */
+/** Encode every field in a record for the wire. */
 export function encodeRecordForApi(
   fields: Record<string, unknown>,
   columnTypes: Map<string, string>
@@ -130,9 +111,7 @@ export function encodeRecordForApi(
   return result
 }
 
-/**
- * Decode all record fields from API response.
- */
+/** Decode every field in a record from the wire. */
 export function decodeRecordFromApi(
   fields: Record<string, unknown>,
   columnTypes: Map<string, string>

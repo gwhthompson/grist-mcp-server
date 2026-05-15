@@ -383,8 +383,24 @@ export interface RecordsResponse {
   records: GristRecord[]
 }
 
+/**
+ * Response from PUT /docs/{docId}/tables/{tableId}/records (BulkAddOrUpdateRecord).
+ *
+ * Shape matches `BulkAddOrUpdateRecordResult` in grist-core v1.7.13
+ * (`app/plugin/DocApiTypes.ts`). Minimum supported Grist version is 1.7.13.
+ *
+ * - recordIds[i] is the IDs of records the i-th input row's `require` matched.
+ *   Order matches the input record order. Inner array may be empty (no match
+ *   and `noadd`), single (most cases), or multiple (`onMany: "all"`).
+ * - addRecordIds is the flat list of IDs that were newly created. No ordering
+ *   guarantee, no mapping to input rows (each input creates at most one).
+ * - updateRecordIds[i] is the IDs of records the i-th input row updated.
+ *   No ordering guarantee within each inner array.
+ */
 export interface UpsertResponse {
-  records: number[]
+  recordIds: number[][]
+  addRecordIds: number[]
+  updateRecordIds: number[][]
 }
 
 export type WidgetType =

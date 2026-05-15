@@ -5,10 +5,47 @@ import { ApiError, type HttpMethod } from '../errors/ApiError.js'
 import { NotFoundError } from '../errors/NotFoundError.js'
 import { safeValidate, validateApiResponse } from '../schemas/api-responses.js'
 import type { ApiPath } from '../types/advanced.js'
-import { Logger, LogLevel } from '../utils/logger.js'
+import { Logger } from '../utils/logger.js'
 import { RateLimiter, type RateLimiterConfig } from '../utils/rate-limiter.js'
 import { ResponseCache, type ResponseCacheConfig } from '../utils/response-cache.js'
+import { getEnv } from '../utils/runtime.js'
 import { sanitizeMessage } from '../utils/sanitizer.js'
+
+/** Request options for API calls with optional Zod schema validation. */
+export interface RequestOptions<TResponse = unknown> {
+  schema?: z.ZodSchema<TResponse>
+  config?: AxiosRequestConfig
+  context?: string
+}
+
+/**
+ * Port interface for Grist HTTP operations. Concrete impl is `GristClient` below.
+ * Kept as an interface so callers can substitute test doubles without subclassing.
+ */
+export interface IGristClient {
+  get<TResponse>(
+    path: string,
+    params?: Record<string, unknown>,
+    options?: RequestOptions<TResponse>
+  ): Promise<TResponse>
+  post<TResponse, TRequest = unknown>(
+    path: string,
+    data: TRequest,
+    options?: RequestOptions<TResponse>
+  ): Promise<TResponse>
+  put<TResponse, TRequest = unknown>(
+    path: string,
+    data: TRequest,
+    options?: RequestOptions<TResponse>
+  ): Promise<TResponse>
+  patch<TResponse, TRequest = unknown>(
+    path: string,
+    data: TRequest,
+    options?: RequestOptions<TResponse>
+  ): Promise<TResponse>
+  delete<TResponse = void>(path: string, options?: RequestOptions<TResponse>): Promise<TResponse>
+  getBaseUrl(): string
+}
 
 interface RetryConfig {
   maxRetries: number
@@ -19,19 +56,11 @@ interface RetryConfig {
 
 type RequestBody = Record<string, unknown> | unknown[] | string | number | boolean | null
 
-// Top-level regex patterns for path extraction (performance optimization)
 const TABLES_PATH_REGEX = /\/tables\/([^/]+)/
 const DOCS_PATH_REGEX = /\/docs\/([^/]+)/
 const WORKSPACES_PATH_REGEX = /\/workspaces\/([^/]+)/
 const ORGS_PATH_REGEX = /\/orgs\/([^/]+)/
-// Regex for extracting key names from KeyError messages (e.g., "KeyError 'NonExistentColumn'")
 const KEY_ERROR_REGEX = /['`]([^'`]+)['`]/
-
-interface RequestOptions<TResponse = unknown> {
-  schema?: z.ZodSchema<TResponse>
-  config?: AxiosRequestConfig
-  context?: string
-}
 
 interface ValidatedResponse<TResponse> {
   data: TResponse
@@ -39,7 +68,7 @@ interface ValidatedResponse<TResponse> {
   raw?: unknown
 }
 
-export class GristClient {
+export class GristClient implements IGristClient {
   private client: AxiosInstance
   private baseUrl: string
   private retryConfig: RetryConfig
@@ -69,7 +98,7 @@ export class GristClient {
     this.cache = new ResponseCache(cacheConfig)
     this.cacheEnabled = enableCache
     this.logger = new Logger({
-      minLevel: process.env.NODE_ENV === 'development' ? LogLevel.DEBUG : LogLevel.INFO
+      minLevel: getEnv('NODE_ENV') === 'development' ? 'debug' : 'info'
     })
 
     this.client = axios.create({
@@ -436,7 +465,10 @@ export class GristClient {
           throw error
         }
 
-        const delayMs = this.calculateBackoffDelay(attempt)
+        const retryAfterMs = this.getRetryAfterMs(error)
+        const delayMs = retryAfterMs
+          ? Math.min(retryAfterMs, this.retryConfig.maxDelayMs)
+          : this.calculateBackoffDelay(attempt)
         lastError = error instanceof Error ? error : new Error(String(error))
         this.logRetryAttempt(attempt, context, delayMs, error)
         await this.sleep(delayMs)
@@ -464,22 +496,6 @@ export class GristClient {
       }
     }
 
-    // Fallback: check error message for network error patterns
-    if (error instanceof Error) {
-      const message = error.message.toLowerCase()
-      const networkPatterns = [
-        'socket hang up',
-        'stream has been aborted',
-        'aborted',
-        'network',
-        'econnreset',
-        'etimedout'
-      ]
-      if (networkPatterns.some((pattern) => message.includes(pattern))) {
-        return true
-      }
-    }
-
     return false
   }
 
@@ -488,6 +504,14 @@ export class GristClient {
       return error.response?.status?.toString() ?? 'unknown'
     }
     return 'unknown'
+  }
+
+  private getRetryAfterMs(error: unknown): number | undefined {
+    if (!axios.isAxiosError(error)) return undefined
+    const retryAfter = error.response?.headers?.['retry-after']
+    if (!retryAfter) return undefined
+    const seconds = Number.parseInt(retryAfter, 10)
+    return Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : undefined
   }
 
   private sleep(ms: number): Promise<void> {
@@ -743,4 +767,4 @@ export class GristClient {
   }
 }
 
-export type { RequestOptions, ValidatedResponse, HttpMethod, RequestBody }
+export type { ValidatedResponse, HttpMethod, RequestBody }

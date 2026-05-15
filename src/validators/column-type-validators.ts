@@ -79,8 +79,13 @@ export function validateCellValueForColumnType(
       break
 
     default:
-      // Graceful degradation: accept any value for unknown column types
-      // (e.g. Ref:TableName, RefList:TableName, Attachments, etc.)
+      // Handle parameterized types (Ref:TableName, RefList:TableName)
+      if (columnType.startsWith('Ref:')) {
+        validateRefColumn(value, colId)
+      } else if (columnType.startsWith('RefList:')) {
+        validateRefListColumn(value, colId)
+      }
+      // Other types (Attachments, etc.): accept any value
       break
   }
 }

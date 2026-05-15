@@ -12,11 +12,11 @@
 
 import { ApplyResponseSchema } from '../../schemas/api-responses.js'
 import type { ConditionalFormatOptions } from '../../schemas/conditional-rules.js'
+import type { IGristClient } from '../../services/grist-client.js'
 import type { ApplyResponse, SQLQueryResponse } from '../../types.js'
 import { first } from '../../utils/array-helpers.js'
 import { extractFields } from '../../utils/grist-field-extractor.js'
 import { validateRetValues } from '../../validators/apply-response.js'
-import type { GristClient } from '../grist-client.js'
 import {
   encodeGristList,
   parseGristJson,
@@ -178,7 +178,7 @@ export class RuleOwner {
    * Get the owner's reference ID (colRef, sectionRef, or fieldRef).
    */
   async getOwnerRef(
-    client: GristClient,
+    client: IGristClient,
     docId: string,
     params: OwnerLookupParams
   ): Promise<number> {
@@ -196,7 +196,7 @@ export class RuleOwner {
    * Get current rules and styles from the owner record.
    */
   async getRulesAndStyles(
-    client: GristClient,
+    client: IGristClient,
     docId: string,
     ownerRef: number
   ): Promise<RulesAndStyles> {
@@ -226,7 +226,7 @@ export class RuleOwner {
    * Update the owner's rules and styles.
    */
   async updateRulesAndStyles(
-    client: GristClient,
+    client: IGristClient,
     docId: string,
     ownerRef: number,
     update: RulesAndStylesUpdate
@@ -281,7 +281,7 @@ export class RuleOwner {
    * Mirrors `_maybe_add_suffix` from sandbox/grist/identifiers.py.
    */
   async predictNextHelperColId(
-    client: GristClient,
+    client: IGristClient,
     docId: string,
     tableId: string
   ): Promise<string> {
@@ -320,7 +320,7 @@ export class RuleOwner {
    * Get formulas from helper columns with polling for async creation.
    */
   async getHelperColumnFormulas(
-    client: GristClient,
+    client: IGristClient,
     docId: string,
     helperColRefs: readonly number[]
   ): Promise<string[]> {
@@ -368,7 +368,7 @@ export class RuleOwner {
   // ---------------------------------------------------------------------------
 
   private async getColumnOwnerRef(
-    client: GristClient,
+    client: IGristClient,
     docId: string,
     params: OwnerLookupParams
   ): Promise<number> {
@@ -392,7 +392,7 @@ export class RuleOwner {
   }
 
   private async getFieldOwnerRef(
-    client: GristClient,
+    client: IGristClient,
     docId: string,
     params: OwnerLookupParams
   ): Promise<number> {
@@ -447,7 +447,7 @@ export class RuleOwner {
   }
 
   private async getRowOwnerRef(
-    client: GristClient,
+    client: IGristClient,
     docId: string,
     params: OwnerLookupParams
   ): Promise<number> {
@@ -496,11 +496,11 @@ export function createRuleOwner(scope: RuleScope): RuleOwner {
  * Orchestrates CRUD operations using RuleOwner for scope-specific behavior.
  */
 export class ConditionalFormattingService {
-  private readonly client: GristClient
+  private readonly client: IGristClient
   private readonly ruleOwner: RuleOwner
   private readonly scope: RuleScope
 
-  constructor(client: GristClient, scope: RuleScope) {
+  constructor(client: IGristClient, scope: RuleScope) {
     this.client = client
     this.scope = scope
     this.ruleOwner = new RuleOwner(scope)

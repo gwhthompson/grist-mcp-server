@@ -1,4 +1,4 @@
-import type { GristClient } from './grist-client.js'
+import type { IGristClient } from './grist-client.js'
 
 /** Regex to extract foreign table from Ref/RefList type (e.g., "Ref:People" → "People") */
 const REF_FOREIGN_TABLE_REGEX = /^(?:Ref|RefList):(.+)$/
@@ -27,7 +27,7 @@ export interface ColumnsApiResponse {
  * @throws {Error} if column not found or API request fails
  */
 export async function resolveVisibleCol(
-  client: GristClient,
+  client: IGristClient,
   docId: string,
   foreignTableId: string,
   visibleCol: string | number
@@ -87,7 +87,7 @@ export function isReferenceType(columnType: string): boolean {
  * @throws {Error} if column ID not found or API request fails
  */
 export async function getColumnNameFromId(
-  client: GristClient,
+  client: IGristClient,
   docId: string,
   tableId: string,
   numericColId: number
@@ -126,7 +126,7 @@ export async function getColumnNameFromId(
  * @throws {Error} if column not found or API request fails
  */
 export async function getColumnRef(
-  client: GristClient,
+  client: IGristClient,
   docId: string,
   tableId: string,
   colId: string

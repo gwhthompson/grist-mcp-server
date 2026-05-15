@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { PYTHON_KEYWORDS } from '../constants/python-keywords.js'
 
 // Register shared schemas with meaningful IDs for JSON Schema refs
 // This replaces opaque names like __schema0 with docId, tableId, etc.
@@ -64,45 +65,6 @@ export type PaginationInput = z.infer<typeof PaginationSchema>
 // Specialized variants for different contexts
 export const PagesPaginationSchema = createPaginationSchema({ maxLimit: 100, defaultLimit: 50 })
 export const RecordsPaginationSchema = createPaginationSchema({ maxLimit: 1000 })
-
-// Grist uses Python for formulas
-const PYTHON_KEYWORDS = new Set([
-  'False',
-  'None',
-  'True',
-  'and',
-  'as',
-  'assert',
-  'async',
-  'await',
-  'break',
-  'class',
-  'continue',
-  'def',
-  'del',
-  'elif',
-  'else',
-  'except',
-  'finally',
-  'for',
-  'from',
-  'global',
-  'if',
-  'import',
-  'in',
-  'is',
-  'lambda',
-  'nonlocal',
-  'not',
-  'or',
-  'pass',
-  'raise',
-  'return',
-  'try',
-  'while',
-  'with',
-  'yield'
-])
 
 export const DocIdSchema = z
   .string()

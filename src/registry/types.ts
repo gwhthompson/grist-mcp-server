@@ -1,7 +1,7 @@
 import type { ToolAnnotations as MCPToolAnnotations } from '@modelcontextprotocol/sdk/types.js'
 import type { z } from 'zod'
-import type { GristClient } from '../services/grist-client.js'
-import type { SchemaCache } from '../services/schema-cache.js'
+import type { IGristClient } from '../services/grist-client.js'
+import type { ISchemaCache } from '../services/schema-cache.js'
 import type { MCPToolResponse } from '../types.js'
 
 /**
@@ -9,10 +9,10 @@ import type { MCPToolResponse } from '../types.js'
  * Replaces the old pattern of tools calling getSchemaCache(client).
  */
 export interface ToolContext {
-  /** Grist API client */
-  readonly client: GristClient
-  /** Schema cache for column metadata */
-  readonly schemaCache: SchemaCache
+  /** Grist API client (port interface) */
+  readonly client: IGristClient
+  /** Schema cache for column metadata (port interface) */
+  readonly schemaCache: ISchemaCache
 }
 
 /**

@@ -179,6 +179,31 @@ jobs:
           fail_ci_if_error: false
 
   # ========================================
+  # Unit Tests on Bun (runtime compatibility)
+  # ========================================
+  test-unit-bun:
+    name: Unit Tests (Bun)
+    runs-on: ubuntu-latest
+    needs: lint-and-typecheck
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.x
+
+      - name: Install dependencies (Bun)
+        run: bun install --no-save
+
+      - name: Run unit tests on Bun
+        run: bun run test:unit
+
+  # ========================================
   # Integration Tests (Docker via Vitest globalSetup)
   # ========================================
   test-integration:

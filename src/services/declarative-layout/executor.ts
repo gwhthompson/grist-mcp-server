@@ -9,8 +9,8 @@
  */
 
 import { toGristWidgetType } from '../../schemas/pages-widgets.js'
+import type { IGristClient } from '../../services/grist-client.js'
 import type { ApplyResponse, LayoutSpec } from '../../types.js'
-import type { GristClient } from '../grist-client.js'
 import {
   buildChartConfigAction,
   buildCreateViewSectionAction,
@@ -62,7 +62,7 @@ export interface GetLayoutResult {
  * Consolidates duplicated logic from executeCreatePage and executeSetLayout.
  */
 async function configureNewWidget(
-  client: GristClient,
+  client: IGristClient,
   docId: string,
   sectionRef: number,
   widget: NewPane
@@ -113,7 +113,7 @@ interface CreateWidgetsResult {
  * Shared between executeCreatePage and executeSetLayout.
  */
 async function createWidgetsFromLayout(
-  client: GristClient,
+  client: IGristClient,
   docId: string,
   viewId: number | null,
   newWidgets: NewPane[],
@@ -167,7 +167,7 @@ async function createWidgetsFromLayout(
  * Execute create_page operation with declarative layout.
  */
 export async function executeCreatePage(
-  client: GristClient,
+  client: IGristClient,
   docId: string,
   pageName: string,
   layout: LayoutNode,
@@ -253,7 +253,7 @@ function validateLayoutReferences(
  * Execute set_layout operation on an existing page.
  */
 export async function executeSetLayout(
-  client: GristClient,
+  client: IGristClient,
   docId: string,
   viewId: number,
   layout: LayoutNode,
@@ -328,7 +328,7 @@ export async function executeSetLayout(
  * Execute get_layout operation.
  */
 export async function executeGetLayout(
-  client: GristClient,
+  client: IGristClient,
   docId: string,
   viewId: number
 ): Promise<GetLayoutResult> {

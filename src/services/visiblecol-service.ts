@@ -17,7 +17,7 @@ import { validateRetValues } from '../validators/apply-response.js'
 import { buildSetDisplayFormulaAction, buildUpdateColumnMetadataAction } from './action-builder.js'
 import { serializeUserAction } from './action-serializer.js'
 import { extractForeignTable, getColumnNameFromId } from './column-resolver.js'
-import type { GristClient } from './grist-client.js'
+import type { IGristClient } from './grist-client.js'
 
 /**
  * Parameters for setting up visibleCol on a reference column.
@@ -51,7 +51,7 @@ export interface VisibleColSetupResult {
  * 2. SetDisplayFormula to show the referenced column value
  */
 export class VisibleColService {
-  constructor(private readonly client: GristClient) {}
+  constructor(private readonly client: IGristClient) {}
 
   /**
    * Set up visibleCol for a single column.

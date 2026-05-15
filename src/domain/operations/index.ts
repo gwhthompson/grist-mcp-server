@@ -5,15 +5,7 @@
  */
 
 export type { ColumnTypeMap } from './base.js'
-// Base utilities
-export {
-  buildColumnTypeMap,
-  deepEqual,
-  normalizeValue,
-  throwIfFailed,
-  verifyDeleted,
-  verifyEntities
-} from './base.js'
+export { buildColumnTypeMap } from './base.js'
 export type {
   ConfigureWidgetInput,
   ConfigureWidgetResult,
@@ -59,8 +51,7 @@ export {
   deleteRecords,
   getRecord,
   getRecords,
-  updateRecords,
-  verifyRecords
+  updateRecords
 } from './records.js'
 export type {
   AddColumnInput,

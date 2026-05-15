@@ -6,7 +6,7 @@
  */
 
 import { ValidationError } from '../../errors/ValidationError.js'
-import type { GristClient } from '../grist-client.js'
+import type { IGristClient } from '../../services/grist-client.js'
 import { resolveColumnNameToColRef } from '../widget-resolver.js'
 import type { Link, WidgetId } from './schema.js'
 import {
@@ -55,7 +55,7 @@ export interface WidgetInfo {
  * @returns Resolved link with colRef values
  */
 export async function resolveLink(
-  client: GristClient,
+  client: IGristClient,
   docId: string,
   targetSectionId: number,
   targetTableId: string,
@@ -169,7 +169,7 @@ function resolveWidgetId(widgetId: WidgetId, registry: WidgetRegistry): number {
  * Example: Products table filtered by selected Category
  */
 async function resolveChildOfLink(
-  client: GristClient,
+  client: IGristClient,
   docId: string,
   sourceSectionId: number,
   sourceInfo: WidgetInfo,
@@ -204,7 +204,7 @@ async function resolveChildOfLink(
  * Example: Invoices and Payments both filtered by matching Customer
  */
 async function resolveMatchedByLink(
-  client: GristClient,
+  client: IGristClient,
   docId: string,
   sourceSectionId: number,
   sourceInfo: WidgetInfo,
@@ -286,7 +286,7 @@ function resolveBreakdownOfLink(sourceSectionId: number, sourceInfo: WidgetInfo)
  * Example: Project's TeamMembers (RefList) → show those Employees
  */
 async function resolveListedInLink(
-  client: GristClient,
+  client: IGristClient,
   docId: string,
   sourceSectionId: number,
   sourceInfo: WidgetInfo,
@@ -347,7 +347,7 @@ function resolveSyncedWithLink(
  * Example: Select an Order → cursor moves to the Order's Customer record
  */
 async function resolveReferencedByLink(
-  client: GristClient,
+  client: IGristClient,
   docId: string,
   sourceSectionId: number,
   sourceInfo: WidgetInfo,
@@ -382,7 +382,7 @@ async function resolveReferencedByLink(
  * Validate that a column is a Ref type pointing to the expected table.
  */
 async function validateRefColumn(
-  client: GristClient,
+  client: IGristClient,
   docId: string,
   colRef: number,
   expectedTargetTable: string,
@@ -434,7 +434,7 @@ async function validateRefColumn(
  * Validate that a column is a RefList type.
  */
 async function validateRefListColumn(
-  client: GristClient,
+  client: IGristClient,
   docId: string,
   colRef: number,
   context: string

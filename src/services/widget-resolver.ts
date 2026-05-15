@@ -11,7 +11,7 @@ import { ValidationError } from '../errors/ValidationError.js'
 import type { SQLQueryResponse } from '../types.js'
 import { first } from '../utils/array-helpers.js'
 import { extractFields } from '../utils/grist-field-extractor.js'
-import type { GristClient } from './grist-client.js'
+import type { IGristClient } from './grist-client.js'
 
 /**
  * Type guard utilities for safely extracting typed values from Grist API responses
@@ -103,7 +103,7 @@ export interface WidgetInfo {
  * ```
  */
 export async function resolvePageNameToViewId(
-  client: GristClient,
+  client: IGristClient,
   docId: string,
   pageName: string | number
 ): Promise<number> {
@@ -186,7 +186,7 @@ export async function resolvePageNameToViewId(
  * ```
  */
 export async function resolveWidgetNameToSectionId(
-  client: GristClient,
+  client: IGristClient,
   docId: string,
   viewId: number,
   widgetName: string | number
@@ -284,7 +284,7 @@ export async function resolveWidgetNameToSectionId(
  * @param docId - Document ID
  * @returns Array of page information
  */
-export async function getAllPages(client: GristClient, docId: string): Promise<PageInfo[]> {
+export async function getAllPages(client: IGristClient, docId: string): Promise<PageInfo[]> {
   try {
     // Only return views that have a _grist_Pages entry (visible pages)
     // Views without _grist_Pages entries are "hidden" (e.g., summary tables with keepPage: false)
@@ -326,7 +326,7 @@ export async function getAllPages(client: GristClient, docId: string): Promise<P
  * @throws {ValidationError} if page name is not found
  */
 export async function getPageByName(
-  client: GristClient,
+  client: IGristClient,
   docId: string,
   pageName: string
 ): Promise<{ id: number; viewRef: number; pagePos: number }> {
@@ -385,7 +385,7 @@ export async function getPageByName(
  * @returns Array of widget information
  */
 export async function getAllWidgetsOnPage(
-  client: GristClient,
+  client: IGristClient,
   docId: string,
   viewId: number
 ): Promise<WidgetInfo[]> {
@@ -444,7 +444,7 @@ export async function getAllWidgetsOnPage(
  * @throws {ValidationError} if column name is not found
  */
 export async function resolveColumnNameToColRef(
-  client: GristClient,
+  client: IGristClient,
   docId: string,
   tableId: string,
   columnName: string | number

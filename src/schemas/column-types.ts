@@ -246,17 +246,6 @@ const TYPE_SPECIFIC_KEYS = new Set([
   'height'
 ])
 
-// Core column properties (not widgetOptions)
-const CORE_COLUMN_KEYS = new Set([
-  'colId',
-  'type',
-  'refTable',
-  'label',
-  'isFormula',
-  'formula',
-  'visibleCol'
-])
-
 /**
  * Extract widget options from a column definition.
  * Combines type-specific options with nested style properties.
@@ -321,15 +310,15 @@ export function extractCoreColumnProps(column: ColumnDefinition): {
   formula?: string
   visibleCol?: string | number
 } {
-  const core: Record<string, unknown> = {}
-
-  for (const [key, value] of Object.entries(column)) {
-    if (CORE_COLUMN_KEYS.has(key) && value !== undefined) {
-      core[key] = value
-    }
+  return {
+    colId: column.colId,
+    type: column.type,
+    ...(column.refTable !== undefined && { refTable: column.refTable }),
+    ...(column.label !== undefined && { label: column.label }),
+    ...(column.isFormula !== undefined && { isFormula: column.isFormula }),
+    ...(column.formula !== undefined && { formula: column.formula }),
+    ...(column.visibleCol !== undefined && { visibleCol: column.visibleCol })
   }
-
-  return core as ReturnType<typeof extractCoreColumnProps>
 }
 
 /**

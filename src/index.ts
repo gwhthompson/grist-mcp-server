@@ -7,12 +7,7 @@ import { z } from 'zod'
 import packageJson from '../package.json' with { type: 'json' }
 import { DEFAULT_BASE_URL, STRICT_MODE } from './constants.js'
 import { ALL_TOOLS, type ToolDefinition } from './registry/tool-definitions.js'
-import {
-  consoleLoggingStrategy,
-  getToolStatsByCategory,
-  registerToolsBatch,
-  validateToolNames
-} from './registry/tool-registry.js'
+import { registerToolsBatch, validateToolNames } from './registry/tool-registry.js'
 import type { ToolContext } from './registry/types.js'
 import { createGristMcpServer, type ServerConfig, type ServerInstance } from './server.js'
 
@@ -46,36 +41,29 @@ async function connectServer(server: McpServer): Promise<void> {
   await server.connect(transport)
 }
 
-async function registerTools(server: McpServer, context: ToolContext): Promise<void> {
-  const validation = validateToolNames(ALL_TOOLS)
-  if (!validation.valid) {
+function registerTools(server: McpServer, context: ToolContext): void {
+  const duplicates = validateToolNames(ALL_TOOLS)
+  if (duplicates.length > 0) {
     throw new Error(
-      `Tool registration failed: Duplicate tool names detected:\n` +
-        validation.duplicates.map((name) => `  - ${name}`).join('\n')
+      `Tool registration failed: duplicate names:\n${duplicates.map((n) => `  - ${n}`).join('\n')}`
     )
   }
-  const _stats = getToolStatsByCategory(ALL_TOOLS)
-  const totalTools = ALL_TOOLS.length
 
-  console.error(`Registering ${totalTools} Grist tools...`)
-  console.error('')
-  const summary = await registerToolsBatch(server, context, ALL_TOOLS, consoleLoggingStrategy)
+  console.error(`Registering ${ALL_TOOLS.length} Grist tools...`)
+  const summary = registerToolsBatch(server, context, ALL_TOOLS)
+
   if (summary.failed > 0) {
-    const failedTools = summary.results
+    const failed = summary.results
       .filter((r) => !r.success)
       .map((r) => `  - ${r.toolName}: ${r.error?.message}`)
       .join('\n')
-
-    console.error('')
-    console.error('WARNING: Some tools failed to register:')
-    console.error(failedTools)
-    console.error('')
+    console.error(`\nWARNING: ${summary.failed} tools failed to register:\n${failed}\n`)
   }
-  if (summary.successful === totalTools) {
-    console.error('✓ All tools registered successfully!')
-  } else {
-    console.error(`⚠ Registered ${summary.successful}/${totalTools} tools`)
-  }
+  console.error(
+    summary.successful === ALL_TOOLS.length
+      ? '✓ All tools registered successfully'
+      : `⚠ Registered ${summary.successful}/${ALL_TOOLS.length} tools`
+  )
 }
 
 function logStartupInfo(config: ServerConfig): void {
@@ -145,6 +133,19 @@ function generateMinimalSchema(tool: ToolDefinition): object {
 }
 
 /**
+ * Generate JSON Schema from a tool's output schema for the tools/list response.
+ * Returns undefined if no output schema is defined.
+ */
+function generateOutputSchema(tool: ToolDefinition): object | undefined {
+  if (!tool.outputSchema) return undefined
+  return z.toJSONSchema(tool.outputSchema, {
+    reused: 'inline',
+    io: 'output',
+    target: 'draft-7'
+  })
+}
+
+/**
  * Override tools/list with minimal typed schemas for progressive disclosure.
  *
  * This reduces upfront token usage by ~90% (from ~52KB to ~5KB).
@@ -152,6 +153,8 @@ function generateMinimalSchema(tool: ToolDefinition): object {
  *
  * Minimal schemas include top-level property types to guide LLMs
  * (e.g., operations: array) without full discriminated union details.
+ *
+ * Output schemas are included per MCP spec (2025-11-25) for client-side validation.
  */
 function overrideToolsList(server: McpServer): void {
   // Access the underlying Server instance to override the handler
@@ -161,18 +164,22 @@ function overrideToolsList(server: McpServer): void {
 
   internalServer.setRequestHandler(ListToolsRequestSchema, () => {
     return {
-      tools: ALL_TOOLS.map((tool) => ({
-        name: tool.name,
-        title: tool.title,
-        description: buildRichDescription(tool),
-        inputSchema: generateMinimalSchema(tool),
-        annotations: {
-          readOnlyHint: tool.annotations.readOnlyHint,
-          destructiveHint: tool.annotations.destructiveHint,
-          idempotentHint: tool.annotations.idempotentHint,
-          openWorldHint: tool.annotations.openWorldHint
+      tools: ALL_TOOLS.map((tool) => {
+        const outputSchema = generateOutputSchema(tool)
+        return {
+          name: tool.name,
+          title: tool.title,
+          description: buildRichDescription(tool),
+          inputSchema: generateMinimalSchema(tool),
+          ...(outputSchema && { outputSchema }),
+          annotations: {
+            readOnlyHint: tool.annotations.readOnlyHint,
+            destructiveHint: tool.annotations.destructiveHint,
+            idempotentHint: tool.annotations.idempotentHint,
+            openWorldHint: tool.annotations.openWorldHint
+          }
         }
-      }))
+      })
     }
   })
 }
@@ -187,7 +194,7 @@ async function main(): Promise<void> {
   // Create server with all dependencies via factory
   serverInstance = await createGristMcpServer(config)
 
-  await registerTools(serverInstance.server, serverInstance.context)
+  registerTools(serverInstance.server, serverInstance.context)
 
   // Override tools/list with minimal schemas for progressive disclosure
   // Full schemas are available via grist_help({tools: "tool_name"})

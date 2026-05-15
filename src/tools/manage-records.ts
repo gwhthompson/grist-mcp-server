@@ -18,7 +18,7 @@ import {
   updateRecords as domainUpdateRecords
 } from '../domain/operations/records.js'
 import type { ToolContext, ToolDefinition } from '../registry/types.js'
-import { CellValueSchema } from '../schemas/api-responses.js'
+import { CellValueSchema, UpsertResponseSchema } from '../schemas/api-responses.js'
 import type {
   RecordOperationResult,
   RecordsBatchResponse
@@ -35,7 +35,6 @@ import {
 import { normalizeRecordOperation } from '../schemas/normalization.js'
 import { toDocId, toTableId } from '../types/advanced.js'
 import type { UpsertResponse } from '../types.js'
-import { log } from '../utils/logger.js'
 import {
   validateRecords,
   validateRecordsDataIntegrity,
@@ -271,7 +270,10 @@ async function executeDelete(
       }
     }
   } else {
-    throw new Error('Either rowIds or filters must be provided for delete')
+    throw new Error(
+      'Delete requires either rowIds or filters. ' +
+        'Use rowIds:[1,2,3] for specific records, or filters:{Status:"Inactive"} for bulk delete.'
+    )
   }
 
   // Use domain operation - handles API call and verification (records gone)
@@ -321,38 +323,41 @@ async function executeUpsert(
     fields: record.fields ? encodeRecordForApi(record.fields, columnTypes) : undefined
   }))
 
-  const queryParams: Record<string, string> = {}
+  // Build query string for upsert options using URLSearchParams for safe encoding
+  const params = new URLSearchParams()
   if (op.onMany && op.onMany !== 'first') {
-    queryParams.onmany = op.onMany
+    params.set('onmany', op.onMany)
   }
   if (op.allowEmptyRequire) {
-    queryParams.allow_empty_require = 'true'
+    params.set('allow_empty_require', 'true')
   }
   if (!op.add) {
-    queryParams.noadd = 'true'
+    params.set('noadd', 'true')
   }
   if (!op.update) {
-    queryParams.noupdate = 'true'
+    params.set('noupdate', 'true')
   }
 
-  const response = await client.put<UpsertResponse | null>(
-    `/docs/${docId}/tables/${tableId}/records`,
+  const queryString = params.size > 0 ? `?${params.toString()}` : ''
+  const response = await client.put<UpsertResponse>(
+    `/docs/${docId}/tables/${tableId}/records${queryString}`,
     { records: transformedRecords },
-    { config: { params: queryParams } }
+    { schema: UpsertResponseSchema, context: `BulkAddOrUpdateRecord on ${tableId}` }
   )
 
-  let recordIds: number[] = []
-  if (response?.records) {
-    recordIds = response.records
-  } else {
-    recordIds = await findAffectedRecordIds(client, docId, tableId, op.records)
-  }
+  // recordIds is number[][] per-input-record (Grist v1.7.13). updateRecordIds is
+  // also nested. Flatten and dedupe for the MCP response (callers get a flat
+  // list of touched rows). addRecordIds is already flat.
+  const matchedIds = Array.from(new Set(response.recordIds.flat()))
+  const updatedIds = Array.from(new Set(response.updateRecordIds.flat()))
 
   return {
     action: 'upsert',
     success: true,
-    recordsAffected: op.records.length,
-    recordIds: recordIds
+    recordsAffected: matchedIds.length,
+    recordIds: matchedIds,
+    createdRecordIds: response.addRecordIds,
+    updatedRecordIds: updatedIds
   }
 }
 
@@ -375,49 +380,6 @@ async function findMatchingRecordIds(
   return (response.records || []).map((r) => r.id)
 }
 
-async function findAffectedRecordIds(
-  client: ToolContext['client'],
-  docId: string,
-  tableId: string,
-  records: Array<{ require?: Record<string, unknown>; fields?: Record<string, unknown> }>
-): Promise<number[]> {
-  const allIds = new Set<number>()
-
-  for (const record of records) {
-    if (!record.require || Object.keys(record.require).length === 0) {
-      continue
-    }
-
-    try {
-      const filter: Record<string, unknown[]> = {}
-      for (const [key, value] of Object.entries(record.require)) {
-        filter[key] = [value]
-      }
-
-      const response = await client.get<RecordsResponse>(
-        `/docs/${docId}/tables/${tableId}/records`,
-        {
-          filter: JSON.stringify(filter),
-          limit: 100
-        }
-      )
-
-      for (const rec of response.records || []) {
-        allIds.add(rec.id)
-      }
-    } catch (error) {
-      // Log and continue - batch operations should not fail due to single query error
-      log.debug(
-        'Record lookup query failed',
-        { docId, tableId, require: record.require },
-        error instanceof Error ? error : undefined
-      )
-    }
-  }
-
-  return Array.from(allIds)
-}
-
 // =============================================================================
 // Output Schema for MCP
 // =============================================================================
@@ -435,6 +397,14 @@ export const ManageRecordsOutputSchema = z.object({
       success: z.boolean(),
       recordsAffected: z.number(),
       recordIds: z.array(z.number()).optional(),
+      createdRecordIds: z
+        .array(z.number())
+        .optional()
+        .describe('Upsert only: row IDs that were newly created'),
+      updatedRecordIds: z
+        .array(z.number())
+        .optional()
+        .describe('Upsert only: row IDs that already existed and were updated'),
       error: z.string().optional(),
       filtersUsed: z.record(z.string(), z.unknown()).optional(),
       verified: z.boolean().optional()

@@ -1,6 +1,6 @@
 import { z } from 'zod'
 import { getCurrencyCodeError, isValidCurrency } from '../constants/iso-4217-currencies.js'
-import { log } from '../utils/shared-logger.js'
+import { log } from '../utils/logger.js'
 import { AlignmentSchema as BaseAlignmentSchema } from './common.js'
 import { HeaderStyleSchema, type WidgetStyle, WidgetStyleSchema } from './styles.js'
 

@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { log } from '../utils/shared-logger.js'
+import { log } from '../utils/logger.js'
 import { WidgetOptionsSchema, WidgetOptionsStringSchema } from './widget-options.js'
 
 // Known object codes for graceful handling of legacy/internal formats
@@ -197,7 +197,9 @@ export const UpsertRecordSchema = z.object({
 })
 
 export const UpsertResponseSchema = z.object({
-  records: z.array(z.number())
+  recordIds: z.array(z.array(z.number())),
+  addRecordIds: z.array(z.number()),
+  updateRecordIds: z.array(z.array(z.number()))
 })
 
 export const ColumnInfoSchema = z.object({

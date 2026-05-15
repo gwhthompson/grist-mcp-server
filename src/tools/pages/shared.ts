@@ -1,4 +1,4 @@
-import type { GristClient } from '../../services/grist-client.js'
+import type { IGristClient } from '../../services/grist-client.js'
 import type { SQLQueryResponse } from '../../types.js'
 
 /**
@@ -6,7 +6,7 @@ import type { SQLQueryResponse } from '../../types.js'
  * Returns a map of sectionId -> { tableRef, tableId }.
  */
 export async function fetchWidgetTableMetadata(
-  client: GristClient,
+  client: IGristClient,
   docId: string,
   sectionIds: number[]
 ): Promise<Map<number, { tableRef: number; tableId: string }>> {

@@ -476,7 +476,10 @@ async function executeCreateSummary(
   // Get source table ref
   const sourceTableRef = await schemaCache.getTableRef(toDocId(docId), op.sourceTable)
   if (sourceTableRef === null) {
-    throw new Error(`Source table "${op.sourceTable}" not found`)
+    throw new Error(
+      `Source table "${op.sourceTable}" not found. ` +
+        `Use grist_get_tables with docId to see available tables.`
+    )
   }
 
   // Resolve group-by column refs
@@ -581,7 +584,10 @@ async function resolveVisibleColInColumn(
 
   const foreignTable = col.refTable
   if (!foreignTable) {
-    throw new Error(`Column "${col.colId}" has visibleCol but no refTable specified`)
+    throw new Error(
+      `Column "${col.colId}" has visibleCol but no refTable specified. ` +
+        `Ref and RefList columns require refTable to resolve visibleCol.`
+    )
   }
 
   const numericId = await resolveVisibleCol(client, docId, foreignTable, col.visibleCol)
@@ -692,7 +698,10 @@ async function getColumnType(
 
   const column = columns.columns.find((c) => c.id === colId)
   if (!column) {
-    throw new Error(`Column "${colId}" not found in table "${tableId}"`)
+    const available = columns.columns.map((c) => c.id).join(', ')
+    throw new Error(
+      `Column "${colId}" not found in table "${tableId}". Available columns: ${available}`
+    )
   }
   return column.fields.type
 }

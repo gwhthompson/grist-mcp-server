@@ -1,14 +1,6 @@
 // TTL-based cache for read operations with automatic expiration
-import { sharedLogger } from './shared-logger.js'
-
-/**
- * Detect Cloudflare Workers runtime (stateless - timers don't make sense).
- * Workers create fresh instances per request, so cleanup timers are wasteful.
- */
-function isWorkersRuntime(): boolean {
-  // Workers don't have process.versions; Node.js does
-  return typeof process === 'undefined' || !('versions' in process)
-}
+import { sharedLogger } from './logger.js'
+import { isWorkersRuntime } from './runtime.js'
 
 interface CacheEntry<T> {
   value: T

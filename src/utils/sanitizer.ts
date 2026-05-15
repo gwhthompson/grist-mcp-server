@@ -1,5 +1,6 @@
 const SENSITIVE_PATTERNS: Array<{ pattern: RegExp; replacement: string }> = [
   { pattern: /Bearer\s+[A-Za-z0-9_-]{20,}/gi, replacement: 'Bearer ***' },
+  { pattern: /\/\/([^:@/\s]+):([^@/\s]+)@/g, replacement: '//***:***@' },
   { pattern: /x-boot-key:\s*[^\s]+/gi, replacement: 'x-boot-key: ***' },
   { pattern: /api[_-]?key[:\s=]+[A-Za-z0-9_-]{20,}/gi, replacement: 'api_key=***' },
   { pattern: /token[:\s=]+[A-Za-z0-9_-]{20,}/gi, replacement: 'token=***' },

@@ -24,6 +24,9 @@ import { nextSteps } from './utils/next-steps.js'
 
 const SQL_LIMIT_REGEX = /\bLIMIT\b/i
 const SQL_OFFSET_REGEX = /\bOFFSET\b/i
+const SQL_SELECT_START_REGEX = /^(SELECT|WITH)\b/i
+const SQL_LOAD_EXTENSION_REGEX = /\bload_extension\s*\(/i
+const WHITESPACE_SPLIT_REGEX = /\s+/
 
 // =============================================================================
 // Shared Types
@@ -123,6 +126,25 @@ function addPaginationToSql(sql: string, limit: number, offset: number): string 
   return paginatedSql
 }
 
+function validateSqlQuery(sql: string): void {
+  const trimmed = sql.trim()
+  if (!SQL_SELECT_START_REGEX.test(trimmed)) {
+    const firstWord = trimmed.split(WHITESPACE_SPLIT_REGEX)[0]?.toUpperCase() || ''
+    throw new Error(
+      `Only SELECT queries are allowed. Got '${firstWord}'. ` +
+        `Use grist_manage_records for INSERT/UPDATE/DELETE operations.`
+    )
+  }
+  if (trimmed.includes(';')) {
+    throw new Error('SQL must not contain semicolons. Only single SELECT statements are allowed.')
+  }
+  if (SQL_LOAD_EXTENSION_REGEX.test(trimmed)) {
+    throw new Error(
+      "SQL contains forbidden function 'load_extension'. This function is not allowed for security reasons."
+    )
+  }
+}
+
 function checkParameterizedQueryError(error: unknown, parameters?: unknown[]): void {
   if (!parameters || !Array.isArray(parameters) || parameters.length === 0) {
     return
@@ -155,6 +177,7 @@ export const QUERY_SQL_TOOL = defineStandardTool<typeof QuerySQLSchema, SqlRespo
   annotations: READ_ONLY_ANNOTATIONS,
 
   async execute(ctx, params) {
+    validateSqlQuery(params.sql)
     const sql = addPaginationToSql(params.sql, params.limit, params.offset)
 
     try {

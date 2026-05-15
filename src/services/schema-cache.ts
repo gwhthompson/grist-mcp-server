@@ -1,16 +1,9 @@
 import type { DocId, TableId } from '../types/advanced.js'
 import type { SQLQueryResponse } from '../types.js'
+import { isWorkersRuntime } from '../utils/runtime.js'
 import type { GristClient } from './grist-client.js'
 
-/**
- * Detect Cloudflare Workers runtime (stateless - timers don't make sense).
- * Workers create fresh instances per request, so cleanup timers are wasteful.
- */
-function isWorkersRuntime(): boolean {
-  // Workers don't have process.versions; Node.js does
-  return typeof process === 'undefined' || !('versions' in process)
-}
-
+/** Column metadata as returned by Grist API. */
 export interface ColumnMetadata {
   id: string
   fields: {
@@ -19,11 +12,41 @@ export interface ColumnMetadata {
     isFormula: boolean
     formula?: string
     recalcWhen?: number
-    /** Widget options as JSON string (e.g., contains choices for Choice columns) */
+    /** Widget options as JSON string (contains choices for Choice columns). */
     widgetOptions?: string
-    /** Numeric column reference for visibleCol lookups */
+    /** Numeric column reference for visibleCol lookups. */
     visibleCol?: number
   }
+}
+
+/** Section/widget metadata for link validation. */
+export interface SectionInfo {
+  sectionId: number
+  viewId: number
+  tableId: string
+  widgetType: string
+  title: string
+  summarySourceTable?: number
+  linkSrcSectionRef?: number
+  linkSrcColRef?: number
+  linkTargetColRef?: number
+}
+
+/**
+ * Port interface for schema cache operations. Concrete impl is `SchemaCache` below.
+ * Kept as an interface so callers can substitute test doubles without subclassing.
+ */
+export interface ISchemaCache {
+  getTableColumns(docId: DocId, tableId: TableId): Promise<ColumnMetadata[]>
+  getFreshColumns(docId: DocId, tableId: TableId): Promise<ColumnMetadata[]>
+  getRowIds(docId: DocId, tableId: TableId): Promise<Set<number>>
+  getTableRefs(docId: DocId): Promise<Map<string, number>>
+  getTableRef(docId: DocId, tableName: string): Promise<number | null>
+  getPageSections(docId: DocId, viewId: number): Promise<SectionInfo[]>
+  getSection(docId: DocId, viewId: number, sectionId: number): Promise<SectionInfo | undefined>
+  invalidateCache(docId: DocId, tableId: TableId): void
+  invalidateDocument(docId: DocId): void
+  clearAll(): void
 }
 
 /**
@@ -61,33 +84,7 @@ interface TableRefCacheEntry {
   timestamp: number
 }
 
-/**
- * Section/widget metadata for link validation.
- * Fetched fresh each time (not cached) - Grist query latency is
- * negligible compared to LLM round-trip time.
- */
-export interface SectionInfo {
-  /** Section ID (unique widget identifier) */
-  sectionId: number
-  /** Parent view ID (page) */
-  viewId: number
-  /** Table this widget displays */
-  tableId: string
-  /** Widget type: record, detail, chart, custom, form */
-  widgetType: string
-  /** Widget title (may be empty) */
-  title: string
-  /** For summary widgets: the source table ref */
-  summarySourceTable?: number
-  /** Link source section ID (if linked) */
-  linkSrcSectionRef?: number
-  /** Link source column ID (if linked) */
-  linkSrcColRef?: number
-  /** Link target column ID (if linked) */
-  linkTargetColRef?: number
-}
-
-export class SchemaCache {
+export class SchemaCache implements ISchemaCache {
   private cache: Map<string, CacheEntry> = new Map()
   private tableRefCache: Map<string, TableRefCacheEntry> = new Map()
   private readonly ttl: number

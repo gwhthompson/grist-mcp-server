@@ -1,11 +1,10 @@
 /**
  * Domain Record Operations
  *
- * High-level record operations with built-in verification.
- * Every write operation reads back and verifies the result.
+ * High-level record operations. Trust Grist's typed responses (Grist v1.7.13+);
+ * no post-write re-fetch + diff. If a write fails the response is an error.
  */
 
-import type { VerificationCheck, VerificationResult } from '../../errors/VerificationError.js'
 import type { ToolContext } from '../../registry/types.js'
 import { ApplyResponseSchema, type CellValue, decodeRecord } from '../../schemas/api-responses.js'
 import { decodeFromApi, encodeRecordForApi } from '../../schemas/cell-codecs.js'
@@ -19,6 +18,7 @@ import type { DocId, TableId } from '../../types/advanced.js'
 import { toDocId, toRowId, toTableId } from '../../types/advanced.js'
 import type { ApplyResponse } from '../../types.js'
 import { validateRetValues } from '../../validators/apply-response.js'
+import { buildColumnTypeMap } from './base.js'
 
 // =============================================================================
 // Domain Types (inlined from deleted domain/schemas/record.ts)
@@ -45,8 +45,6 @@ export interface DeleteRecordsResult {
   deletedIds: number[]
   count: number
 }
-
-import { buildColumnTypeMap, deepEqual, throwIfFailed, verifyDeleted } from './base.js'
 
 // =============================================================================
 // Read Operations
@@ -125,32 +123,25 @@ export async function getRecord(
 // =============================================================================
 
 /**
- * Add records to a table and verify they were created.
+ * Add records to a table.
  *
  * @returns Added records with their assigned IDs
- * @throws VerificationError if records couldn't be verified after creation
  */
 export async function addRecords(
   ctx: ToolContext,
   docId: DocId | string,
   tableId: TableId | string,
-  records: Array<Record<string, CellValue>>,
-  options: { verify?: boolean } = {}
+  records: Array<Record<string, CellValue>>
 ): Promise<AddRecordsResult> {
-  const { verify = true } = options
   const docIdStr = typeof docId === 'string' ? docId : String(docId)
   const tableIdStr = typeof tableId === 'string' ? tableId : String(tableId)
   const tableIdBranded = toTableId(tableIdStr)
   const docIdBranded = toDocId(docIdStr)
 
-  // Get column types for encoding
   const columns = await ctx.schemaCache.getFreshColumns(docIdBranded, tableIdBranded)
   const columnTypes = buildColumnTypeMap(columns)
 
-  // Encode records for API
   const encodedRecords = records.map((r) => encodeRecordForApi(r, columnTypes))
-
-  // Execute the write
   const action = buildBulkAddRecordAction(tableIdBranded, encodedRecords)
   const response = await ctx.client.post<ApplyResponse>(
     `/docs/${docIdStr}/apply`,
@@ -161,14 +152,12 @@ export async function addRecords(
     }
   )
 
-  // Extract row IDs from response
   const retValues = validateRetValues(response, { context: `BulkAddRecord on ${tableIdStr}` })
   const ids = retValues[0]
   if (!Array.isArray(ids)) {
     throw new Error(`Expected array of row IDs but got ${typeof ids}`)
   }
 
-  // Build domain records
   const writtenRecords: DomainRecord[] = records.map(
     (fields, i) =>
       ({
@@ -178,47 +167,27 @@ export async function addRecords(
       }) satisfies DomainRecord
   )
 
-  // Verify by reading back
-  if (verify) {
-    const readRecords = await getRecords(ctx, docIdStr, tableIdStr, ids as number[])
-    const verification = verifyRecords(writtenRecords, readRecords, columnTypes)
-    throwIfFailed(verification, {
-      operation: 'addRecords',
-      entityType: 'Record',
-      entityId: `${tableIdStr}:[${ids.join(',')}]`
-    })
-  }
-
   return {
     records: writtenRecords,
     count: writtenRecords.length
   }
 }
 
-/**
- * Update records in a table and verify the updates.
- *
- * @returns Updated records
- * @throws VerificationError if updates couldn't be verified
- */
+/** Update records in a table. Returns the updated records. */
 export async function updateRecords(
   ctx: ToolContext,
   docId: DocId | string,
   tableId: TableId | string,
-  updates: Array<{ id: number; fields: Record<string, CellValue> }>,
-  options: { verify?: boolean } = {}
+  updates: Array<{ id: number; fields: Record<string, CellValue> }>
 ): Promise<UpdateRecordsResult> {
-  const { verify = true } = options
   const docIdStr = typeof docId === 'string' ? docId : String(docId)
   const tableIdStr = typeof tableId === 'string' ? tableId : String(tableId)
   const tableIdBranded = toTableId(tableIdStr)
   const docIdBranded = toDocId(docIdStr)
 
-  // Get column types for encoding
   const columns = await ctx.schemaCache.getFreshColumns(docIdBranded, tableIdBranded)
   const columnTypes = buildColumnTypeMap(columns)
 
-  // Execute updates
   for (const update of updates) {
     const encodedFields = encodeRecordForApi(update.fields, columnTypes)
     const action = buildBulkUpdateRecordAction(tableIdBranded, [toRowId(update.id)], encodedFields)
@@ -229,55 +198,6 @@ export async function updateRecords(
   }
 
   const rowIds = updates.map((u) => u.id)
-
-  // Verify by reading back
-  if (verify) {
-    const readRecords = await getRecords(ctx, docIdStr, tableIdStr, rowIds)
-
-    // Build verification checks for the specific fields we updated
-    const checks: VerificationCheck[] = []
-
-    for (const update of updates) {
-      const readRecord = readRecords.find((r) => r.id === update.id)
-
-      if (!readRecord) {
-        checks.push({
-          description: `Record ${update.id} not found after update`,
-          passed: false,
-          expected: update,
-          actual: null
-        })
-        continue
-      }
-
-      // Verify only the fields we updated
-      for (const [field, expected] of Object.entries(update.fields)) {
-        const actual = readRecord.fields[field]
-        const colType = columnTypes.get(field)
-        const passed = deepEqual(expected, actual, colType)
-        checks.push({
-          description: `Record ${update.id}.${field}`,
-          passed,
-          field,
-          expected,
-          actual
-        })
-      }
-    }
-
-    const verification: VerificationResult = {
-      passed: checks.every((c) => c.passed),
-      checks
-    }
-
-    throwIfFailed(verification, {
-      operation: 'updateRecords',
-      entityType: 'Record',
-      entityId: `${tableIdStr}:[${rowIds.join(',')}]`
-    })
-  }
-
-  // Return full records after update
   const readRecords = await getRecords(ctx, docIdStr, tableIdStr, rowIds)
   return {
     records: readRecords,
@@ -286,103 +206,28 @@ export async function updateRecords(
 }
 
 /**
- * Delete records from a table and verify they were deleted.
+ * Delete records from a table.
  *
  * @returns Deleted row IDs
- * @throws VerificationError if records still exist after deletion
  */
 export async function deleteRecords(
   ctx: ToolContext,
   docId: DocId | string,
   tableId: TableId | string,
-  rowIds: number[],
-  options: { verify?: boolean } = {}
+  rowIds: number[]
 ): Promise<DeleteRecordsResult> {
-  const { verify = true } = options
   const docIdStr = typeof docId === 'string' ? docId : String(docId)
   const tableIdStr = typeof tableId === 'string' ? tableId : String(tableId)
   const tableIdBranded = toTableId(tableIdStr)
 
-  // Execute the delete
   const action = buildBulkRemoveRecordAction(tableIdBranded, rowIds.map(toRowId))
   await ctx.client.post<ApplyResponse>(`/docs/${docIdStr}/apply`, [serializeUserAction(action)], {
     schema: ApplyResponseSchema,
     context: `Deleting ${rowIds.length} records from ${tableIdStr}`
   })
 
-  // Verify by reading back - records should not exist
-  if (verify) {
-    const remaining = await getRecords(ctx, docIdStr, tableIdStr, rowIds)
-    const verification = verifyDeleted(rowIds, remaining, {
-      idField: 'id',
-      entityName: 'Record'
-    })
-    throwIfFailed(verification, {
-      operation: 'deleteRecords',
-      entityType: 'Record',
-      entityId: `${tableIdStr}:[${rowIds.join(',')}]`
-    })
-  }
-
   return {
     deletedIds: rowIds,
     count: rowIds.length
   }
 }
-
-// =============================================================================
-// Verification Helpers
-// =============================================================================
-
-/**
- * Verify that written records match read records.
- * Only compares fields that were written (subset comparison).
- * Uses codec round-trip normalization for type-aware comparison.
- *
- * @param columnTypes - Map of column ID to column type for normalization
- */
-export function verifyRecords(
-  written: DomainRecord[],
-  read: DomainRecord[],
-  columnTypes?: Map<string, string>
-): VerificationResult {
-  const startTime = Date.now()
-  const checks: VerificationCheck[] = []
-
-  for (const w of written) {
-    const r = read.find((rec) => rec.id === w.id)
-
-    if (!r) {
-      checks.push({
-        description: `Record ${w.id} not found`,
-        passed: false,
-        expected: w,
-        actual: null
-      })
-      continue
-    }
-
-    // Verify each field that was written
-    for (const [field, expected] of Object.entries(w.fields)) {
-      const actual = r.fields[field]
-      // Pass column type for codec-based normalization
-      const colType = columnTypes?.get(field)
-      const passed = deepEqual(expected, actual, colType)
-      checks.push({
-        description: `Record ${w.id}.${field}`,
-        passed,
-        field,
-        expected,
-        actual
-      })
-    }
-  }
-
-  return {
-    passed: checks.every((c) => c.passed),
-    checks,
-    duration: Date.now() - startTime
-  }
-}
-
-// Note: normalizeValue and deepEqual are now in base.ts for reuse across all entity operations

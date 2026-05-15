@@ -10,7 +10,7 @@
 import type { SQLQueryResponse } from '../types.js'
 import { first } from '../utils/array-helpers.js'
 import { extractFields } from '../utils/grist-field-extractor.js'
-import type { GristClient } from './grist-client.js'
+import type { IGristClient } from './grist-client.js'
 
 /**
  * Summary table information
@@ -40,7 +40,7 @@ export type TableInfo = SummaryTableInfo | RegularTableInfo
  * Check if a table is a summary table
  */
 export async function isSummaryTable(
-  client: GristClient,
+  client: IGristClient,
   docId: string,
   tableRef: number
 ): Promise<boolean> {
@@ -62,7 +62,7 @@ export async function isSummaryTable(
  * Get full table info including summary table detection
  */
 export async function getTableInfo(
-  client: GristClient,
+  client: IGristClient,
   docId: string,
   tableRef: number
 ): Promise<TableInfo> {
@@ -132,7 +132,7 @@ export async function getTableInfo(
  * This is used to validate that summary table linking is valid.
  */
 export async function getSharedGroupByColumns(
-  client: GristClient,
+  client: IGristClient,
   docId: string,
   sourceTableRef: number,
   targetTableRef: number
@@ -166,7 +166,7 @@ export async function getSharedGroupByColumns(
  * (source is less detailed, target is more detailed).
  */
 export async function canLinkSummaryTables(
-  client: GristClient,
+  client: IGristClient,
   docId: string,
   sourceTableRef: number,
   targetTableRef: number

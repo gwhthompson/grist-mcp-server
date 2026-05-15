@@ -455,7 +455,15 @@ describe('grist_manage_records', () => {
       const parsed = JSON.parse(text)
 
       expect(parsed.success).toBe(true)
-      // Note: upsert doesn't use domain verification yet
+      const opResult = parsed.results[0]
+      // Insert path: addRecordIds (surfaced as createdRecordIds) should contain
+      // exactly one positive row ID; updatedRecordIds should be empty.
+      expect(opResult.createdRecordIds).toHaveLength(1)
+      expect(opResult.createdRecordIds[0]).toBeGreaterThan(0)
+      expect(opResult.updatedRecordIds).toEqual([])
+      // recordIds should contain the newly-created ID
+      expect(opResult.recordIds).toEqual(opResult.createdRecordIds)
+      expect(opResult.recordsAffected).toBe(1)
     })
 
     it('updates existing record when key exists', async () => {
@@ -464,7 +472,7 @@ describe('grist_manage_records', () => {
       const uniqueEmail = `upsert-update-${Date.now()}@example.com`
 
       // First upsert to create
-      await ctx.client.callTool({
+      const createResult = await ctx.client.callTool({
         name: 'grist_manage_records',
         arguments: {
           docId: testDocId,
@@ -483,6 +491,9 @@ describe('grist_manage_records', () => {
           response_format: 'json'
         }
       })
+      const createdId = JSON.parse((createResult.content[0] as { text: string }).text).results[0]
+        .createdRecordIds[0]
+      expect(createdId).toBeGreaterThan(0)
 
       // Second upsert should update
       const result = await ctx.client.callTool({
@@ -511,7 +522,91 @@ describe('grist_manage_records', () => {
       const parsed = JSON.parse(text)
 
       expect(parsed.success).toBe(true)
-      // Note: upsert doesn't use domain verification yet
+      const opResult = parsed.results[0]
+      // Update path: createdRecordIds empty, updatedRecordIds contains the prior ID
+      expect(opResult.createdRecordIds).toEqual([])
+      expect(opResult.updatedRecordIds).toEqual([createdId])
+      expect(opResult.recordIds).toEqual([createdId])
+      expect(opResult.recordsAffected).toBe(1)
+    })
+
+    it('mixed batch: some insert, some update — disjoint sets', async () => {
+      if (!testDocId) return
+
+      const existingEmail = `upsert-mixed-existing-${Date.now()}@example.com`
+      const newEmail = `upsert-mixed-new-${Date.now()}@example.com`
+
+      // Seed one existing row
+      const seedResult = await ctx.client.callTool({
+        name: 'grist_manage_records',
+        arguments: {
+          docId: testDocId,
+          operations: [
+            {
+              action: 'upsert',
+              tableId: 'TestData',
+              records: [
+                {
+                  require: { Email: existingEmail },
+                  fields: { Name: 'Seed', Count: 0 }
+                }
+              ]
+            }
+          ],
+          response_format: 'json'
+        }
+      })
+      const existingId = JSON.parse((seedResult.content[0] as { text: string }).text).results[0]
+        .createdRecordIds[0]
+
+      // Mixed batch: one require matches (update), one doesn't (insert)
+      const result = await ctx.client.callTool({
+        name: 'grist_manage_records',
+        arguments: {
+          docId: testDocId,
+          operations: [
+            {
+              action: 'upsert',
+              tableId: 'TestData',
+              records: [
+                {
+                  require: { Email: existingEmail },
+                  fields: { Name: 'Updated', Count: 999 }
+                },
+                {
+                  require: { Email: newEmail },
+                  fields: { Name: 'Brand New', Count: 1 }
+                }
+              ]
+            }
+          ],
+          response_format: 'json'
+        }
+      })
+
+      expect(result.isError).toBeFalsy()
+      const opResult = JSON.parse((result.content[0] as { text: string }).text).results[0]
+
+      // createdRecordIds: exactly one new ID, not the existing
+      expect(opResult.createdRecordIds).toHaveLength(1)
+      expect(opResult.createdRecordIds[0]).not.toBe(existingId)
+      expect(opResult.createdRecordIds[0]).toBeGreaterThan(0)
+
+      // updatedRecordIds: exactly the existing ID
+      expect(opResult.updatedRecordIds).toEqual([existingId])
+
+      // Disjoint: no overlap between created and updated
+      const createdSet = new Set<number>(opResult.createdRecordIds)
+      for (const updatedId of opResult.updatedRecordIds) {
+        expect(createdSet.has(updatedId)).toBe(false)
+      }
+
+      // recordIds union: both created and updated
+      const expectedUnion = [...opResult.updatedRecordIds, ...opResult.createdRecordIds].sort()
+      expect([...opResult.recordIds].sort()).toEqual(expectedUnion)
+
+      // recordsAffected matches union size
+      expect(opResult.recordsAffected).toBe(2)
     })
   })
 

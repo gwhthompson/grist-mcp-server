@@ -229,7 +229,10 @@ async function handleCreate(
 
   const createdWebhook = response.webhooks[0]
   if (!createdWebhook) {
-    throw new Error('Webhook creation response missing webhook data')
+    throw new Error(
+      'Webhook creation failed: no webhook data in response. ' +
+        'Verify the URL is accessible and the tableId exists.'
+    )
   }
 
   return {

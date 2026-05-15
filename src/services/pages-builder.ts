@@ -11,7 +11,7 @@ import type {
   WidgetType
 } from '../types.js'
 import { extractFields } from '../utils/grist-field-extractor.js'
-import type { GristClient } from './grist-client.js'
+import type { IGristClient } from './grist-client.js'
 
 export interface WidgetConfig {
   table: string
@@ -140,7 +140,7 @@ export function buildChartConfigAction(
 }
 
 export async function buildColumnRefsMap(
-  client: GristClient,
+  client: IGristClient,
   docId: string,
   columnRefs: string[]
 ): Promise<Map<string, number>> {
@@ -532,7 +532,7 @@ export function buildVerticalSplitLayout(
 
 /** Fetch column ID to colRef mapping for a table */
 async function fetchColumnMappings(
-  client: GristClient,
+  client: IGristClient,
   docId: string,
   tableId: string
 ): Promise<Map<string, number>> {
@@ -558,7 +558,7 @@ async function fetchColumnMappings(
 
 /** Fetch existing section fields (colRef -> fieldId) */
 async function fetchSectionFields(
-  client: GristClient,
+  client: IGristClient,
   docId: string,
   sectionRef: number
 ): Promise<Map<number, number>> {
@@ -673,7 +673,7 @@ function buildChartFieldActions(
 
 /** Configures chart axes by setting exactly the specified columns as chart fields. */
 export async function configureChartAxes(
-  client: GristClient,
+  client: IGristClient,
   docId: string,
   sectionRef: number,
   tableId: string,

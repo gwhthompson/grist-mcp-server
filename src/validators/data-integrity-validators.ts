@@ -8,7 +8,7 @@
 
 import { DataIntegrityError } from '../errors/DataIntegrityError.js'
 import type { CellValue } from '../schemas/api-responses.js'
-import type { ColumnMetadata, SchemaCache } from '../services/schema-cache.js'
+import type { ColumnMetadata, ISchemaCache } from '../services/schema-cache.js'
 import { parseChoiceOptions } from '../services/schema-cache.js'
 import { type DocId, type TableId, toTableId } from '../types/advanced.js'
 import { validateRecordValues } from './column-type-validators.js'
@@ -37,7 +37,7 @@ export async function validateRefValue(
   refTableName: string,
   tableId: TableId,
   docId: DocId,
-  schemaCache: SchemaCache
+  schemaCache: ISchemaCache
 ): Promise<void> {
   // 0 means empty/no reference - always valid
   if (value === 0) return
@@ -66,7 +66,7 @@ export async function validateRefListValue(
   refTableName: string,
   tableId: TableId,
   docId: DocId,
-  schemaCache: SchemaCache
+  schemaCache: ISchemaCache
 ): Promise<void> {
   // Filter out 0 values (empty references)
   const nonZeroValues = values.filter((v) => v !== 0)
@@ -144,7 +144,7 @@ export async function validateRowIdsExist(
   rowIds: number[],
   tableId: TableId,
   docId: DocId,
-  schemaCache: SchemaCache
+  schemaCache: ISchemaCache
 ): Promise<void> {
   const validRowIds = await schemaCache.getRowIds(docId, tableId)
   const invalidRowIds = rowIds.filter((id) => !validRowIds.has(id))
@@ -184,7 +184,7 @@ function collectRefTables(columns: ColumnMetadata[]): Set<string> {
 async function prefetchRowIds(
   refTables: Set<string>,
   docId: DocId,
-  schemaCache: SchemaCache
+  schemaCache: ISchemaCache
 ): Promise<Map<string, Set<number>>> {
   const rowIdsByTable = new Map<string, Set<number>>()
 
@@ -398,7 +398,7 @@ export async function validateRecordDataIntegrity(
   columns: ColumnMetadata[],
   tableId: TableId,
   docId: DocId,
-  schemaCache: SchemaCache
+  schemaCache: ISchemaCache
 ): Promise<DataIntegrityValidationResult> {
   // For single record, collect Ref tables and pre-fetch
   const refTables = collectRefTables(columns)
@@ -419,7 +419,7 @@ export async function validateRecordsDataIntegrity(
   columns: ColumnMetadata[],
   tableId: TableId,
   docId: DocId,
-  schemaCache: SchemaCache
+  schemaCache: ISchemaCache
 ): Promise<void> {
   // Pre-fetch row IDs for all Ref tables ONCE (not per-record)
   const refTables = collectRefTables(columns)
@@ -446,7 +446,7 @@ export async function validateUpsertRecordsDataIntegrity(
   columns: ColumnMetadata[],
   tableId: TableId,
   docId: DocId,
-  schemaCache: SchemaCache
+  schemaCache: ISchemaCache
 ): Promise<void> {
   // Pre-fetch row IDs for all Ref tables ONCE (not per-record)
   const refTables = collectRefTables(columns)

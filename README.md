@@ -116,6 +116,7 @@ curl -X POST https://your-worker.workers.dev/mcp \
 | `grist_get_workspaces` | List and filter workspaces |
 | `grist_get_documents` | Find documents by ID, name, or workspace |
 | `grist_get_tables` | Get table structure and schema |
+| `grist_get_schema` | Typed Python schema view (fetchPythonCode + synthesized stubs) |
 | `grist_query_sql` | Run SQL queries with JOINs and aggregations |
 | `grist_get_records` | Fetch records with filters |
 | `grist_manage_records` | All record CRUD operations (add/update/delete/upsert) |

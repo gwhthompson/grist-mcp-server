@@ -9,6 +9,7 @@ export const TOOL_NAMES = [
   'grist_get_workspaces',
   'grist_get_documents',
   'grist_get_tables',
+  'grist_get_schema',
   'grist_query_sql',
   'grist_get_records',
   'grist_manage_records',

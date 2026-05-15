@@ -45,6 +45,7 @@ export interface IGristClient {
   ): Promise<TResponse>
   delete<TResponse = void>(path: string, options?: RequestOptions<TResponse>): Promise<TResponse>
   getBaseUrl(): string
+  getApiKey(): string
 }
 
 interface RetryConfig {
@@ -71,6 +72,7 @@ interface ValidatedResponse<TResponse> {
 export class GristClient implements IGristClient {
   private client: AxiosInstance
   private baseUrl: string
+  private apiKey: string
   private retryConfig: RetryConfig
   private rateLimiter: RateLimiter
   private cache: ResponseCache
@@ -86,6 +88,7 @@ export class GristClient implements IGristClient {
     enableCache = true
   ) {
     this.baseUrl = baseUrl
+    this.apiKey = apiKey
 
     this.retryConfig = {
       maxRetries: retryConfig?.maxRetries ?? 3,
@@ -704,6 +707,14 @@ export class GristClient implements IGristClient {
 
   getBaseUrl(): string {
     return this.baseUrl
+  }
+
+  /**
+   * Returns the API key, used for WebSocket auth (Grist accepts the same
+   * Bearer header on the WS upgrade request as on REST).
+   */
+  getApiKey(): string {
+    return this.apiKey
   }
 
   getAxiosInstance(): AxiosInstance {

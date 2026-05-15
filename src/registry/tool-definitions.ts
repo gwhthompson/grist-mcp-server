@@ -16,6 +16,7 @@
 import type { z } from 'zod'
 import { DISCOVERY_TOOLS } from '../tools/discovery.js'
 import { DOCUMENT_TOOLS } from '../tools/documents.js'
+import { GET_SCHEMA_TOOL } from '../tools/get-schema.js'
 import { HELP_TOOL } from '../tools/help.js'
 import { MANAGE_PAGES_TOOL } from '../tools/manage-pages.js'
 import { MANAGE_RECORDS_TOOL } from '../tools/manage-records.js'
@@ -71,6 +72,8 @@ export const CONSOLIDATED_TOOLS: ReadonlyArray<ToolDefinition> = [
 export const ALL_TOOLS: ReadonlyArray<ToolDefinition> = [
   // Discovery tools - entry points
   ...DISCOVERY_TOOLS,
+  // Typed schema view (WebSocket fetchPythonCode + synthesized .pyi stubs)
+  GET_SCHEMA_TOOL,
   // Reading tools - data retrieval
   ...READING_TOOLS,
   // Management tools - batch operations (consolidated from 13 granular tools)

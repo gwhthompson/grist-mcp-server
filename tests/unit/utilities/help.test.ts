@@ -12,10 +12,13 @@ import { HELP_SECTIONS, HELP_TOPICS, HelpSchema, TOOL_NAMES } from '../../../src
 
 describe('Help Tool - Schema Validation', () => {
   describe('TOOL_NAMES constant', () => {
-    it('should contain all 11 Grist tool names', () => {
-      // 11 tools (v2.0 consolidated architecture, auto-generated from ALL_TOOLS)
-      // Discovery: 3, Reading: 2, Management: 3, Utility: 3
-      expect(TOOL_NAMES.length).toBe(11)
+    it('should contain all 12 Grist tool names', () => {
+      // Discovery: 3, Schema view: 1, Reading: 2, Management: 3, Utility: 3
+      expect(TOOL_NAMES.length).toBe(12)
+    })
+
+    it('should contain grist_get_schema (WebSocket-backed typed schema view)', () => {
+      expect(TOOL_NAMES).toContain('grist_get_schema')
     })
 
     it('should contain all discovery tools', () => {

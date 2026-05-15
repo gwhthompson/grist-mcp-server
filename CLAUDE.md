@@ -3,10 +3,11 @@
 ## Commands
 
 ```bash
-npm run build       # Compile TypeScript (production target: Node)
-npm test            # Full test suite (Docker auto-managed)
-npm run check       # Format + lint with Biome
-npm run grist       # Docker management (see below)
+npm run build              # Compile TypeScript (production target: Node)
+npm test                   # Full test suite (Docker auto-managed)
+npm run check              # Format + lint with Biome
+npm run lint:strict-mode   # Audit tool input schemas for Anthropic strict-mode compatibility
+npm run grist              # Docker management (see below)
 ```
 
 **Bun is supported as a dev runtime.** `bun install`, `bun run test:unit`, `bun run dev` all work. CI matrix tests both Node 20+ and Bun 1.3.x. Production artifact stays Node-compatible (`dist/` via `tsc`) for npm/MCPB/Cloudflare Workers reach. `bun.lock` is committed alongside `package-lock.json`.

@@ -23,10 +23,12 @@ export const DetailLevelTableSchema = z
 // Base Visual Schemas (registered for named $refs, used by column-types and widget-options)
 // =============================================================================
 
+const HEX_COLOR_RE = /^#[0-9A-Fa-f]{6}$/
+
 export const HexColorSchema = z
   .string()
-  .regex(/^#[0-9A-Fa-f]{6}$/)
-  .describe('Hex color (#RRGGBB)')
+  .describe('Hex color in #RRGGBB form (exactly 7 characters, leading #).')
+  .refine((v) => HEX_COLOR_RE.test(v), { error: 'Must be #RRGGBB hex' })
   .meta({ id: 'HexColor' })
 
 export const AlignmentSchema = z.enum(['left', 'center', 'right'])
@@ -53,8 +55,18 @@ export function createPaginationSchema(options: { maxLimit?: number; defaultLimi
   const { maxLimit = 1000, defaultLimit = 100 } = options
 
   return z.strictObject({
-    offset: z.number().int().min(0).default(0),
-    limit: z.number().int().min(1).max(maxLimit).default(defaultLimit)
+    offset: z
+      .number()
+      .int()
+      .default(0)
+      .describe('Pagination offset; must be >= 0')
+      .refine((n) => n >= 0, { error: 'offset must be >= 0' }),
+    limit: z
+      .number()
+      .int()
+      .default(defaultLimit)
+      .describe(`Page size; must be between 1 and ${maxLimit}`)
+      .refine((n) => n >= 1 && n <= maxLimit, { error: `limit must be between 1 and ${maxLimit}` })
   })
 }
 
@@ -66,14 +78,13 @@ export type PaginationInput = z.infer<typeof PaginationSchema>
 export const PagesPaginationSchema = createPaginationSchema({ maxLimit: 100, defaultLimit: 50 })
 export const RecordsPaginationSchema = createPaginationSchema({ maxLimit: 1000 })
 
+const DOC_ID_RE = /^[1-9A-HJ-NP-Za-km-z]{22}$/
+
 export const DocIdSchema = z
   .string()
-  .length(22, {
-    error: 'Document ID must be exactly 22 characters (Base58 format)'
-  })
-  .regex(/^[1-9A-HJ-NP-Za-km-z]{22}$/, {
-    error:
-      'Document ID must be Base58 format (22 chars, excludes 0OIl which are visually ambiguous)'
+  .describe('Grist document ID: 22-char Base58 (excludes 0/O/I/l)')
+  .refine((v) => DOC_ID_RE.test(v), {
+    error: 'Document ID must be 22 Base58 characters (excludes 0OIl)'
   })
   .brand<'DocId'>()
   .meta({ id: 'DocId' })
@@ -81,17 +92,22 @@ export const DocIdSchema = z
 /** Branded DocId type - use DocIdSchema.parse() to create */
 export type DocId = z.infer<typeof DocIdSchema>
 
+const TABLE_ID_RE = /^[A-Z_][A-Za-z0-9_]*$/
+
 export const TableIdSchema = z
   .string()
-  .min(1, { error: 'Table ID cannot be empty' })
-  .max(64, { error: 'Table ID cannot exceed 64 characters (Python identifier limit)' })
-  .regex(/^[A-Z_][A-Za-z0-9_]*$/, {
+  .describe(
+    'Grist table ID: Python identifier starting with uppercase letter or underscore (1-64 chars). Cannot be a Python keyword.'
+  )
+  .refine((v) => v.length >= 1 && v.length <= 64, {
+    error: 'Table ID must be 1-64 characters'
+  })
+  .refine((v) => TABLE_ID_RE.test(v), {
     error:
       'Table ID must start with uppercase letter or underscore, followed by letters, numbers, or underscores'
   })
   .refine((id) => !PYTHON_KEYWORDS.has(id), {
-    error:
-      'Table ID cannot be a Python keyword (for, class, if, def, etc.) because Grist uses Python for formulas'
+    error: 'Table ID cannot be a Python keyword (Grist uses Python for formulas)'
   })
   .brand<'TableId'>()
   .meta({ id: 'TableId' })
@@ -99,22 +115,30 @@ export const TableIdSchema = z
 /** Branded TableId type - use TableIdSchema.parse() to create */
 export type TableId = z.infer<typeof TableIdSchema>
 
-export const WorkspaceIdSchema = z.coerce.number().int().positive()
+export const WorkspaceIdSchema = z.coerce
+  .number()
+  .int()
+  .describe('Positive workspace ID')
+  .refine((n) => n > 0, { error: 'workspaceId must be positive' })
+
+const COL_ID_RE = /^[A-Za-z_][A-Za-z0-9_]*$/
 
 export const ColIdSchema = z
   .string()
-  .min(1, { error: 'Column ID cannot be empty' })
-  .max(64, { error: 'Column ID cannot exceed 64 characters (Python identifier limit)' })
-  .regex(/^[A-Za-z_][A-Za-z0-9_]*$/, {
-    error:
-      'Column ID must be a valid Python identifier (start with letter or underscore, followed by letters, numbers, or underscores)'
+  .describe(
+    'Grist column ID: Python identifier, 1-64 chars. Cannot be a Python keyword or start with gristHelper_.'
+  )
+  .refine((v) => v.length >= 1 && v.length <= 64, {
+    error: 'Column ID must be 1-64 characters'
+  })
+  .refine((v) => COL_ID_RE.test(v), {
+    error: 'Column ID must be a valid Python identifier'
   })
   .refine((id) => !PYTHON_KEYWORDS.has(id), {
-    error:
-      'Column ID cannot be a Python keyword (for, class, if, def, etc.) because Grist uses Python for formulas'
+    error: 'Column ID cannot be a Python keyword (Grist uses Python for formulas)'
   })
   .refine((id) => !id.startsWith('gristHelper_'), {
-    error: 'Column ID cannot start with gristHelper_ (reserved prefix for Grist internal columns)'
+    error: 'Column ID cannot start with gristHelper_ (reserved prefix)'
   })
   .brand<'ColId'>()
   .meta({ id: 'ColId' })
@@ -126,7 +150,17 @@ export type ColId = z.infer<typeof ColIdSchema>
 // ColumnTypeLiteralSchema is registered as 'columnType' for JSON Schema $refs
 // Widget option schemas are defined in widget-options.ts
 
-export const RowIdsSchema = z.array(z.number().int().positive()).min(1).max(500)
+export const RowIdsSchema = z
+  .array(
+    z
+      .number()
+      .int()
+      .refine((n) => n > 0, { error: 'row id must be positive' })
+  )
+  .describe('Array of positive row IDs (1-500 elements)')
+  .refine((arr) => arr.length >= 1 && arr.length <= 500, {
+    error: 'rowIds must have between 1 and 500 elements'
+  })
 
 const FilterValueSchema = z.union([
   z.string(),

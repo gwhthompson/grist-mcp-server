@@ -29,6 +29,7 @@
     "check": "biome check --write .",
     "ci": "biome ci .",
     "lint": "biome check .",
+    "lint:strict-mode": "tsx scripts/lint-strict-mode-schemas.ts",
     "pack": "npx @anthropic-ai/mcpb@2.0.1 pack",
     "pack:validate": "npx @anthropic-ai/mcpb@2.0.1 validate .",
     "bundle:vite": "vite build",

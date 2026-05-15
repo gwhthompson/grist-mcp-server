@@ -1,0 +1,116 @@
+#!/usr/bin/env tsx
+/**
+ * CI lint for Anthropic strict-mode JSON Schema compatibility.
+ *
+ * When `strict: true` is set on a tool definition, the model is grammar-
+ * constrained to emit only valid tool inputs. The grammar uses a subset of
+ * JSON Schema; features outside that subset are rejected. This script walks
+ * every tool's input schema and flags unsupported keywords so we don't
+ * silently break strict-mode clients.
+ *
+ * Disallowed features (per Anthropic docs as of May 2026):
+ *   - oneOf (use anyOf with a discriminator)
+ *   - minimum / maximum / exclusiveMinimum / exclusiveMaximum / multipleOf
+ *   - minLength / maxLength
+ *   - minItems / maxItems
+ *   - pattern
+ *   - recursive $ref
+ *
+ * Where Zod produces these for natural reasons (e.g. `z.string().min(1)`),
+ * the constraint is restated in `.describe()` instead, and the schema-level
+ * constraint dropped.
+ */
+
+import { z } from 'zod'
+import { ALL_TOOLS } from '../src/registry/tool-definitions.js'
+
+const DISALLOWED_KEYWORDS = new Set([
+  'oneOf',
+  'minimum',
+  'maximum',
+  'exclusiveMinimum',
+  'exclusiveMaximum',
+  'multipleOf',
+  'minLength',
+  'maxLength',
+  'minItems',
+  'maxItems',
+  'pattern'
+])
+
+interface Violation {
+  tool: string
+  path: string
+  keyword: string
+  hint?: string
+}
+
+// JS safe-integer bounds — Zod 4 emits these on every z.number().int() as
+// type markers, not real constraints. Treat them as integer-type metadata.
+const SAFE_INT_MAX = Number.MAX_SAFE_INTEGER
+const SAFE_INT_MIN = Number.MIN_SAFE_INTEGER
+
+function isSafeIntegerMarker(parent: Record<string, unknown>, key: string): boolean {
+  const value = parent[key]
+  if (typeof value !== 'number') return false
+  if (parent.type !== 'integer') return false
+  return (
+    (key === 'minimum' && value === SAFE_INT_MIN) ||
+    (key === 'maximum' && value === SAFE_INT_MAX)
+  )
+}
+
+function walk(node: unknown, path: string, violations: Violation[], tool: string): void {
+  if (node === null || typeof node !== 'object') return
+  if (Array.isArray(node)) {
+    node.forEach((child, i) => walk(child, `${path}[${i}]`, violations, tool))
+    return
+  }
+
+  const obj = node as Record<string, unknown>
+  for (const key of Object.keys(obj)) {
+    if (DISALLOWED_KEYWORDS.has(key) && !isSafeIntegerMarker(obj, key)) {
+      violations.push({
+        tool,
+        path: `${path}.${key}`,
+        keyword: key,
+        hint:
+          key === 'oneOf'
+            ? 'Use anyOf + a discriminator literal instead.'
+            : 'Restate the constraint in .describe() and drop the schema-level keyword.'
+      })
+    }
+    walk(obj[key], `${path}.${key}`, violations, tool)
+  }
+}
+
+function main(): number {
+  const violations: Violation[] = []
+
+  for (const tool of ALL_TOOLS) {
+    const jsonSchema = z.toJSONSchema(tool.inputSchema, {
+      reused: 'inline',
+      io: 'input',
+      target: 'draft-7'
+    })
+    walk(jsonSchema, '', violations, tool.name)
+  }
+
+  if (violations.length === 0) {
+    console.log(`✓ All ${ALL_TOOLS.length} tool input schemas are strict-mode compatible.`)
+    return 0
+  }
+
+  console.error(`✗ Found ${violations.length} strict-mode violation(s):\n`)
+  for (const v of violations) {
+    console.error(`  ${v.tool}: ${v.keyword} at ${v.path}`)
+    if (v.hint) console.error(`    → ${v.hint}`)
+  }
+  console.error('')
+  console.error(
+    'See https://docs.claude.com/en/docs/build-with-claude/tool-use/strict-tool-use for details.'
+  )
+  return 1
+}
+
+process.exit(main())

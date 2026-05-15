@@ -32,10 +32,11 @@ import { paginate } from './utils/pagination.js'
 export const GetWorkspacesSchema = z.strictObject({
   name_contains: z
     .string()
-    .min(1, 'Search term must be at least 1 character')
-    .max(100, 'Search term cannot exceed 100 characters')
     .optional()
-    .describe('substring match'),
+    .describe('Substring match (1-100 chars)')
+    .refine((v) => v === undefined || (v.length >= 1 && v.length <= 100), {
+      error: 'name_contains must be 1-100 characters'
+    }),
   detail_level: DetailLevelWorkspaceSchema,
   response_format: ResponseFormatSchema,
   ...PaginationSchema.shape
@@ -166,10 +167,11 @@ export const GetDocumentsSchema = z.strictObject({
   docId: DocIdSchema.optional(),
   name_contains: z
     .string()
-    .min(1, 'Search term must be at least 1 character')
-    .max(100, 'Search term cannot exceed 100 characters')
     .optional()
-    .describe('substring match'),
+    .describe('Substring match (1-100 chars)')
+    .refine((v) => v === undefined || (v.length >= 1 && v.length <= 100), {
+      error: 'name_contains must be 1-100 characters'
+    }),
   workspaceId: WorkspaceIdSchema.optional().describe('filter to workspace'),
   detail_level: z
     .enum(['summary', 'detailed'])

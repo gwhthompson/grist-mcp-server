@@ -142,17 +142,10 @@ describe('DISCOVERY_TOOLS', () => {
     expect(tool?.category).toBe('discovery')
   })
 
-  it('includes grist_get_documents tool', () => {
-    const tool = DISCOVERY_TOOLS.find((t) => t.name === 'grist_get_documents')
-    expect(tool).toBeDefined()
-    expect(tool?.category).toBe('discovery')
-  })
-
-  it('includes grist_get_tables tool', () => {
-    const tool = DISCOVERY_TOOLS.find((t) => t.name === 'grist_get_tables')
-    expect(tool).toBeDefined()
-    expect(tool?.category).toBe('discovery')
-  })
+  // v4.0: grist_get_documents and grist_get_tables removed from DISCOVERY_TOOLS.
+  // get_documents nests inside get_workspaces response; get_tables folded into
+  // grist_get_schema. Their tool definitions remain as exports in discovery.ts
+  // (will be fully removed when that file is restructured) but are NOT registered.
 
   it('all tools have documentation', () => {
     for (const tool of DISCOVERY_TOOLS) {

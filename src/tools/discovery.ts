@@ -569,8 +569,8 @@ export function getTables(context: ToolContext, params: GetTablesInput) {
 // Tool Definitions Export
 // =============================================================================
 
-export const DISCOVERY_TOOLS: ReadonlyArray<ToolDefinition> = [
-  GET_WORKSPACES_TOOL,
-  GET_DOCUMENTS_TOOL,
-  GET_TABLES_TOOL
-] as const
+// v4.0: only grist_get_workspaces is in the surface (returns nested docs to absorb
+// grist_get_documents). GET_DOCUMENTS_TOOL and GET_TABLES_TOOL remain as exports
+// for callers that import them directly, but are NOT registered as MCP tools.
+// They will be fully removed when discovery.ts is restructured.
+export const DISCOVERY_TOOLS: ReadonlyArray<ToolDefinition> = [GET_WORKSPACES_TOOL] as const

@@ -7,18 +7,9 @@
  */
 export const TOOL_NAMES = [
   'grist_get_workspaces',
-  'grist_get_documents',
-  'grist_get_tables',
   'grist_get_schema',
-  'grist_query_sql',
-  'grist_get_records',
-  'grist_manage_records',
-  'grist_manage_schema',
-  'grist_manage_pages',
   'grist_bulk_update_where',
-  'grist_create_document',
-  'grist_manage_webhooks',
-  'grist_help'
+  'grist_create_document'
 ] as const
 
 export type ToolName = (typeof TOOL_NAMES)[number]

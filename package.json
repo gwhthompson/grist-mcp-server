@@ -2,7 +2,7 @@
   "name": "grist-mcp-server",
   "version": "2.0.38",
   "mcpName": "io.github.gwhthompson/grist-mcp-server",
-  "description": "13 tools for managing Grist documents with AI",
+  "description": "4 tools for managing Grist documents with AI",
   "repository": {
     "type": "git",
     "url": "https://github.com/gwhthompson/grist-mcp-server.git"

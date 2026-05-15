@@ -114,18 +114,9 @@ curl -X POST https://your-worker.workers.dev/mcp \
 | Tool | Purpose |
 |------|---------|
 | `grist_get_workspaces` | List and filter workspaces |
-| `grist_get_documents` | Find documents by ID, name, or workspace |
-| `grist_get_tables` | Get table structure and schema |
 | `grist_get_schema` | Typed Python schema view (fetchPythonCode + synthesized stubs) |
-| `grist_query_sql` | Run SQL queries with JOINs and aggregations |
-| `grist_get_records` | Fetch records with filters |
-| `grist_manage_records` | All record CRUD operations (add/update/delete/upsert) |
-| `grist_manage_schema` | Schema operations: tables, columns, summaries |
-| `grist_manage_pages` | Page layout and management |
 | `grist_bulk_update_where` | Write-side composition primitive: filter + update in one call |
 | `grist_create_document` | Create new Grist documents or copy existing ones |
-| `grist_manage_webhooks` | Create and manage webhooks for real-time event notifications |
-| `grist_help` | Discover tools and get detailed documentation with JSON schemas |
 <!-- TOOLS_TABLE_END -->
 
 ## Examples

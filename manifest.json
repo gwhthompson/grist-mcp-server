@@ -3,7 +3,7 @@
   "name": "grist-mcp-server",
   "version": "2.0.38",
   "display_name": "Grist Database Integration",
-  "description": "13 tools for managing Grist documents with AI",
+  "description": "4 tools for managing Grist documents with AI",
   "long_description": "Read and write tables, records, pages, and widgets. Works with Grist Cloud or self-hosted instances.",
   "author": {
     "name": "George Thompson"
@@ -90,36 +90,8 @@
       "description": "List and filter workspaces"
     },
     {
-      "name": "grist_get_documents",
-      "description": "Find documents by ID, name, or workspace"
-    },
-    {
-      "name": "grist_get_tables",
-      "description": "Get table structure and schema"
-    },
-    {
       "name": "grist_get_schema",
       "description": "Typed Python schema view (fetchPythonCode + synthesized stubs)"
-    },
-    {
-      "name": "grist_query_sql",
-      "description": "Run SQL queries with JOINs and aggregations"
-    },
-    {
-      "name": "grist_get_records",
-      "description": "Fetch records with filters"
-    },
-    {
-      "name": "grist_manage_records",
-      "description": "All record CRUD operations (add/update/delete/upsert)"
-    },
-    {
-      "name": "grist_manage_schema",
-      "description": "Schema operations: tables, columns, summaries"
-    },
-    {
-      "name": "grist_manage_pages",
-      "description": "Page layout and management"
     },
     {
       "name": "grist_bulk_update_where",
@@ -128,14 +100,6 @@
     {
       "name": "grist_create_document",
       "description": "Create new Grist documents or copy existing ones"
-    },
-    {
-      "name": "grist_manage_webhooks",
-      "description": "Create and manage webhooks for real-time event notifications"
-    },
-    {
-      "name": "grist_help",
-      "description": "Discover tools and get detailed documentation with JSON schemas"
     }
   ],
   "tools_generated": true

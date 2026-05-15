@@ -4,9 +4,6 @@ import {
   CellValueSchema,
   createPaginatedSchema,
   DocumentInfoSchema,
-  decodeCellValue,
-  decodeRecord,
-  decodeRecords,
   isValidApiResponse,
   RecordSchema,
   safeValidate,
@@ -14,114 +11,9 @@ import {
   WorkspaceInfoSchema
 } from '../../../src/schemas/api-responses.js'
 
-describe('decodeCellValue', () => {
-  it('returns primitive values unchanged', () => {
-    expect(decodeCellValue('hello')).toBe('hello')
-    expect(decodeCellValue(42)).toBe(42)
-    expect(decodeCellValue(true)).toBe(true)
-    expect(decodeCellValue(null)).toBeNull()
-    expect(decodeCellValue(undefined)).toBeUndefined()
-  })
-
-  it('strips L marker from lists', () => {
-    expect(decodeCellValue(['L', 'a', 'b', 'c'])).toEqual(['a', 'b', 'c'])
-    expect(decodeCellValue(['L', 1, 2, 3])).toEqual([1, 2, 3])
-    expect(decodeCellValue(['L'])).toEqual([])
-  })
-
-  it('handles legacy lowercase l lookup format', () => {
-    expect(decodeCellValue(['l', [1, 2, 3]])).toEqual([1, 2, 3])
-    expect(decodeCellValue(['l', 5])).toEqual([5])
-  })
-
-  it('handles r reference list format', () => {
-    expect(decodeCellValue(['r', 'Table1', [1, 2, 3]])).toEqual([1, 2, 3])
-  })
-
-  it('handles R single reference format', () => {
-    expect(decodeCellValue(['R', 'Table1', 5])).toBe(5)
-  })
-
-  it('handles O object/dict format', () => {
-    const obj = { key: 'value' }
-    expect(decodeCellValue(['O', obj])).toEqual(obj)
-  })
-
-  it('returns arrays without markers unchanged', () => {
-    expect(decodeCellValue([1, 2, 3])).toEqual([1, 2, 3])
-    expect(decodeCellValue(['a', 'b'])).toEqual(['a', 'b'])
-  })
-
-  it('handles empty arrays', () => {
-    expect(decodeCellValue([])).toEqual([])
-  })
-
-  it('handles known codes without warning', () => {
-    // Known codes that don't transform should pass through
-    expect(decodeCellValue(['D', '2023-01-01'])).toEqual(['D', '2023-01-01'])
-    expect(decodeCellValue(['E', 'error message'])).toEqual(['E', 'error message'])
-  })
-})
-
-describe('decodeRecord', () => {
-  it('decodes record fields', () => {
-    const record = {
-      id: 1,
-      fields: {
-        name: 'test',
-        tags: ['L', 'a', 'b']
-      }
-    }
-
-    const result = decodeRecord(record)
-
-    expect(result.id).toBe(1)
-    expect(result.fields.name).toBe('test')
-    expect(result.fields.tags).toEqual(['a', 'b'])
-  })
-
-  it('preserves errors if present', () => {
-    const record = {
-      id: 1,
-      fields: { name: 'test' },
-      errors: { formula: 'NameError' }
-    }
-
-    const result = decodeRecord(record)
-
-    expect(result.errors).toEqual({ formula: 'NameError' })
-  })
-
-  it('excludes errors if not present', () => {
-    const record = {
-      id: 1,
-      fields: { name: 'test' }
-    }
-
-    const result = decodeRecord(record)
-
-    expect(result).not.toHaveProperty('errors')
-  })
-})
-
-describe('decodeRecords', () => {
-  it('decodes multiple records', () => {
-    const records = [
-      { id: 1, fields: { tags: ['L', 'a'] } },
-      { id: 2, fields: { tags: ['L', 'b'] } }
-    ]
-
-    const result = decodeRecords(records)
-
-    expect(result).toHaveLength(2)
-    expect(result[0].fields.tags).toEqual(['a'])
-    expect(result[1].fields.tags).toEqual(['b'])
-  })
-
-  it('handles empty array', () => {
-    expect(decodeRecords([])).toEqual([])
-  })
-})
+// NOTE: decodeCellValue / decodeRecord / decodeRecords were merged into
+// `decodeFromApi` / `decodeRecordFromApi` in `cell-codecs.ts`. Their behavioural
+// tests now live in `tests/unit/schemas/cell-codecs.test.ts`.
 
 describe('createPaginatedSchema', () => {
   it('creates schema with items and pagination', () => {

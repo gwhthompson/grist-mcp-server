@@ -74,21 +74,64 @@ export function encodeForApi(value: unknown, columnType: string): CellValue {
 }
 
 /**
- * Decode an API value into a user-friendly form: ISO strings for dates,
- * plain arrays for lists. Anything else passes through.
+ * Decode an API value into a user-friendly form.
+ *
+ * Handles all wire-format markers (`L`, `l`, `R`, `r`, `O`) for structural
+ * decode. If `columnType` is provided, additionally converts bare numeric
+ * timestamps to ISO strings for `Date`/`DateTime` columns.
+ *
+ * When `columnType` is undefined, performs structural-only decode (no
+ * type-aware conversion). Used for SQL responses where per-cell column types
+ * aren't readily available.
+ *
+ * Markers handled (mirrors grist-core `app/plugin/objtypes.ts:decodeObject`
+ * plus legacy lookup/reference formats):
+ * - `L`: list — strips marker, returns plain array
+ * - `l`: legacy lookup — returns array of looked-up IDs
+ * - `R`: reference — returns the row ID number (last element)
+ * - `r`: legacy reference list — returns array of row IDs
+ * - `O`: dict — unwraps to the inner object
+ * - `E`/`P`/`U`/`V`/`S`/`C`/`D`/`d`: passed through unchanged (the caller
+ *   sees the raw tagged form for these — errors, pending values, etc.)
  */
-export function decodeFromApi(value: unknown, columnType: string): unknown {
+export function decodeFromApi(value: unknown, columnType?: string): unknown {
   if (value === null || value === undefined) return value
 
-  const baseType = columnType.split(':')[0]
-
-  if (typeof value === 'number') {
+  // Column-type-aware: bare timestamps → ISO strings for Date/DateTime
+  if (columnType !== undefined && typeof value === 'number') {
+    const baseType = columnType.split(':')[0]
     if (baseType === 'Date') return timestampToIsoDate(value)
     if (baseType === 'DateTime') return timestampToIsoDateTime(value)
   }
 
-  if (Array.isArray(value) && value[0] === GristObjCode.List) {
-    return value.slice(1)
+  // Structural: wire-format markers
+  if (Array.isArray(value) && value.length > 0) {
+    const marker = value[0]
+    if (marker === GristObjCode.List) {
+      return value.slice(1)
+    }
+    if (marker === GristObjCode.LookUp && value.length >= 2) {
+      return Array.isArray(value[1]) ? value[1] : [value[1]]
+    }
+    if (
+      marker === GristObjCode.Reference &&
+      value.length === 3 &&
+      typeof value[1] === 'string' &&
+      typeof value[2] === 'number'
+    ) {
+      return value[2]
+    }
+    if (
+      marker === GristObjCode.ReferenceList &&
+      value.length === 3 &&
+      typeof value[1] === 'string' &&
+      Array.isArray(value[2])
+    ) {
+      return value[2]
+    }
+    if (marker === GristObjCode.Dict && value.length === 2 && typeof value[1] === 'object') {
+      return value[1]
+    }
   }
 
   return value

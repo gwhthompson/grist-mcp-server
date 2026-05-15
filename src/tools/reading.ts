@@ -1,7 +1,6 @@
 import { z } from 'zod'
 import { ValidationError } from '../errors/index.js'
 import { READ_ONLY_ANNOTATIONS, type ToolContext, type ToolDefinition } from '../registry/types.js'
-import { decodeCellValue } from '../schemas/api-responses.js'
 import { decodeFromApi } from '../schemas/cell-codecs.js'
 import {
   ColumnSelectionSchema,
@@ -15,6 +14,7 @@ import { GetRecordsOutputSchema, QuerySqlOutputSchema } from '../schemas/output-
 import { truncateIfNeeded } from '../services/formatter.js'
 import { toDocId, toTableId } from '../types/advanced.js'
 import type { CellValue, RecordsResponse, SQLQueryResponse } from '../types.js'
+import { GristObjCode } from '../vendor/grist-core/GristData.js'
 import { defineStandardTool } from './factory/index.js'
 import { nextSteps } from './utils/next-steps.js'
 
@@ -190,7 +190,9 @@ export const QUERY_SQL_TOOL = defineStandardTool<typeof QuerySQLSchema, SqlRespo
       const records: Array<Record<string, CellValue>> = rawRecords.map((record) => {
         const decodedRecord: Record<string, CellValue> = {}
         for (const [key, value] of Object.entries(record)) {
-          decodedRecord[key] = decodeCellValue(value) as CellValue
+          // SQL responses have no per-column type context — structural-only decode
+          // (strips wire markers, leaves timestamps as numbers).
+          decodedRecord[key] = decodeFromApi(value) as CellValue
         }
         return decodedRecord
       })
@@ -311,14 +313,13 @@ function convertToGristFilters(
   }
 
   const gristFilters: Record<string, CellValue[]> = {}
-  const GRIST_MARKERS = ['L', 'D', 'E', 'P', 'C', 'S', 'Reference', 'ReferenceList']
 
   for (const [key, value] of Object.entries(filters)) {
     const arrayValue: CellValue[] =
       Array.isArray(value) &&
       value.length > 0 &&
       typeof value[0] === 'string' &&
-      GRIST_MARKERS.includes(value[0])
+      isWireTaggedArray(value[0])
         ? [value as CellValue]
         : Array.isArray(value)
           ? (value as CellValue[])
@@ -328,6 +329,25 @@ function convertToGristFilters(
   }
 
   return gristFilters
+}
+
+/**
+ * Wire-tagged-array detection for Grist filter values.
+ *
+ * A user-supplied filter value that's an array can mean two things:
+ *   1. A list of values to match (`{Status: ['Open', 'Pending']}`)
+ *   2. A single tagged wire-format value the user passed verbatim
+ *      (`['L', 'a', 'b']` for a ChoiceList; `['R', 'Contacts', 5]` for a Ref)
+ *
+ * If the first element is one of the canonical `GristObjCode` letters OR
+ * the human-readable type names `'Reference'`/`'ReferenceList'` (which some
+ * legacy callers and the doc-API filter UI emit), we treat the array as a
+ * single value, not a list of values to match.
+ */
+const WIRE_CODES = new Set<string>(Object.values(GristObjCode))
+const NAMED_REF_TYPES = new Set(['Reference', 'ReferenceList'])
+function isWireTaggedArray(marker: string): boolean {
+  return WIRE_CODES.has(marker) || NAMED_REF_TYPES.has(marker)
 }
 
 function collectErrorColumns(records: GristRecord[]): Set<string> {

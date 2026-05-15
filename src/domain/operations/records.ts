@@ -6,8 +6,8 @@
  */
 
 import type { ToolContext } from '../../registry/types.js'
-import { ApplyResponseSchema, type CellValue, decodeRecord } from '../../schemas/api-responses.js'
-import { decodeFromApi, encodeRecordForApi } from '../../schemas/cell-codecs.js'
+import { ApplyResponseSchema, type CellValue } from '../../schemas/api-responses.js'
+import { decodeRecordFromApi, encodeRecordForApi } from '../../schemas/cell-codecs.js'
 import {
   buildBulkAddRecordAction,
   buildBulkRemoveRecordAction,
@@ -87,21 +87,14 @@ export async function getRecords(
 
   return response.records
     .filter((r) => !ids || ids.includes(r.id))
-    .map((r) => {
-      // First decode list markers (L prefix)
-      const decoded = decodeRecord(r)
-      // Then decode with column types (timestamps → ISO strings)
-      const typedFields: Record<string, unknown> = {}
-      for (const [key, value] of Object.entries(decoded.fields)) {
-        const colType = columnTypes.get(key) || 'Text'
-        typedFields[key] = decodeFromApi(value, colType)
-      }
-      return {
-        tableId: tableIdStr,
-        id: decoded.id,
-        fields: typedFields
-      } satisfies DomainRecord
-    })
+    .map(
+      (r) =>
+        ({
+          tableId: tableIdStr,
+          id: r.id,
+          fields: decodeRecordFromApi(r.fields, columnTypes)
+        }) satisfies DomainRecord
+    )
 }
 
 /**

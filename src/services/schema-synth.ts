@@ -19,52 +19,14 @@
  * upstream patches.
  */
 
+import { pythonTypeForColumn as canonicalPythonType } from './python-emit/column-type.js'
 import type { ColumnMetadata } from './schema-cache.js'
 
-const GRIST_TYPE_TO_PYTHON: Record<string, string> = {
-  Text: 'str',
-  Numeric: 'float',
-  Int: 'int',
-  Bool: 'bool',
-  Date: 'datetime.date',
-  Any: 'Any'
-}
-
-function literalUnion(choices: string[]): string {
-  return `Literal[${choices.map((c) => JSON.stringify(c)).join(', ')}]`
-}
-
 function pythonTypeForColumn(column: ColumnMetadata): string {
-  const rawType = column.fields.type
-  const baseType = rawType.split(':')[0] ?? rawType
-  const choices = parseChoices(column.fields.widgetOptions)
-
-  switch (baseType) {
-    case 'Choice':
-      return choices && choices.length > 0 ? literalUnion(choices) : 'str'
-    case 'ChoiceList':
-      return choices && choices.length > 0 ? `list[${literalUnion(choices)}]` : 'list[str]'
-    case 'DateTime':
-      return 'datetime.datetime'
-    case 'Ref':
-      return rawType.slice('Ref:'.length) || 'int'
-    case 'RefList':
-      return `list[${rawType.slice('RefList:'.length) || 'int'}]`
-    case 'Attachments':
-      return 'list[int]'
-    default:
-      return GRIST_TYPE_TO_PYTHON[baseType] ?? 'Any'
-  }
-}
-
-function parseChoices(widgetOptions?: string): string[] | undefined {
-  if (!widgetOptions) return undefined
-  try {
-    const parsed = JSON.parse(widgetOptions) as { choices?: string[] }
-    return Array.isArray(parsed.choices) ? parsed.choices : undefined
-  } catch {
-    return undefined
-  }
+  return canonicalPythonType({
+    type: column.fields.type,
+    widgetOptions: column.fields.widgetOptions
+  })
 }
 
 export interface TableSchema {

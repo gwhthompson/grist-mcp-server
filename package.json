@@ -30,6 +30,7 @@
     "ci": "biome ci .",
     "lint": "biome check .",
     "lint:strict-mode": "tsx scripts/lint-strict-mode-schemas.ts",
+    "lint:vendor": "bash scripts/check-vendor-drift.sh",
     "pack": "npx @anthropic-ai/mcpb@2.0.1 pack",
     "pack:validate": "npx @anthropic-ai/mcpb@2.0.1 validate .",
     "bundle:vite": "vite build",

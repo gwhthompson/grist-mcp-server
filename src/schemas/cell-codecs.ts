@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import type { CellValue } from '../types.js'
+import { GristObjCode } from '../vendor/grist-core/GristData.js'
 
 /**
  * Grist v1.7.13+ wire-format codecs.
@@ -28,22 +29,22 @@ function timestampToIsoDateTime(ts: number): string {
   return new Date(ts * 1000).toISOString()
 }
 
-/** ChoiceList ↔ ["L", ...strings] */
+/** ChoiceList ↔ ["L", ...strings] wire form. */
 export const StringListCodec = z.codec(
   z.array(z.string()),
-  z.tuple([z.literal('L')]).rest(z.string()),
+  z.tuple([z.literal(GristObjCode.List)]).rest(z.string()),
   {
-    decode: (arr) => ['L', ...arr] as ['L', ...string[]],
+    decode: (arr) => [GristObjCode.List, ...arr] as [GristObjCode.List, ...string[]],
     encode: ([, ...items]) => items
   }
 )
 
-/** RefList / Attachments ↔ ["L", ...numbers] */
+/** RefList / Attachments ↔ ["L", ...numbers] wire form. */
 export const NumberListCodec = z.codec(
   z.array(z.number()),
-  z.tuple([z.literal('L')]).rest(z.number()),
+  z.tuple([z.literal(GristObjCode.List)]).rest(z.number()),
   {
-    decode: (arr) => ['L', ...arr] as ['L', ...number[]],
+    decode: (arr) => [GristObjCode.List, ...arr] as [GristObjCode.List, ...number[]],
     encode: ([, ...items]) => items
   }
 )
@@ -86,13 +87,7 @@ export function decodeFromApi(value: unknown, columnType: string): unknown {
     if (baseType === 'DateTime') return timestampToIsoDateTime(value)
   }
 
-  if (Array.isArray(value) && value[0] === 'L') {
-    if (baseType === 'ChoiceList') {
-      return z.encode(StringListCodec, value as ['L', ...string[]])
-    }
-    if (baseType === 'RefList' || baseType === 'Attachments') {
-      return z.encode(NumberListCodec, value as ['L', ...number[]])
-    }
+  if (Array.isArray(value) && value[0] === GristObjCode.List) {
     return value.slice(1)
   }
 

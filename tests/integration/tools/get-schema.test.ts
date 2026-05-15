@@ -101,10 +101,10 @@ describe('grist_get_schema', () => {
     expect(parsed.stubs).toContain('Name: str')
     expect(parsed.stubs).toContain('Age: int')
     expect(parsed.stubs).toContain('Born: datetime.date')
-    expect(parsed.stubs).toContain('Status: Literal["Active", "Inactive", "Pending"]')
+    expect(parsed.stubs).toContain("Status: Literal['Active', 'Inactive', 'Pending']")
     expect(parsed.stubs).toContain('Contact: Contacts')
-    // ChoiceList with parsed choices
-    expect(parsed.stubs).toContain('Tags: list[Literal["urgent", "shipped", "returned"]]')
+    // ChoiceList with parsed choices (single quotes match grist-core formula_prompt.py repr() output)
+    expect(parsed.stubs).toContain("Tags: list[Literal['urgent', 'shipped', 'returned']]")
     // lookupRecords / lookupOne signatures
     expect(parsed.stubs).toContain('lookupOne(')
     expect(parsed.stubs).toContain('lookupRecords(')

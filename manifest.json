@@ -3,7 +3,7 @@
   "name": "grist-mcp-server",
   "version": "2.0.38",
   "display_name": "Grist Database Integration",
-  "description": "4 tools for managing Grist documents with AI",
+  "description": "5 tools for managing Grist documents with AI",
   "long_description": "Discover workspaces and documents, inspect a typed Python schema view, create or copy documents, and apply bulk record updates by filter. Works with Grist Cloud or self-hosted instances; your Grist API key stays server-side and never enters the model sandbox.",
   "author": {
     "name": "George Thompson"
@@ -92,6 +92,10 @@
     {
       "name": "grist_get_schema",
       "description": "Typed Python schema view (fetchPythonCode + synthesized stubs)"
+    },
+    {
+      "name": "grist_query",
+      "description": "Typed filter/select/sort/paginate read of table records"
     },
     {
       "name": "grist_bulk_update_where",

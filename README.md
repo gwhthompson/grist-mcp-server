@@ -6,7 +6,7 @@
 [![License](https://img.shields.io/badge/license-Apache--2.0-green.svg)](LICENSE)
 [![MCP](https://img.shields.io/badge/MCP-1.0-purple.svg)](https://modelcontextprotocol.io)
 
-MCP server for Grist — 4 tools for documents, schema, and records.
+MCP server for Grist — 5 tools for documents, schema, and records.
 
 **Requires Grist Core v1.7.13 or newer** (April 2026 release). Earlier versions are not supported — the server relies on response shape changes introduced in v1.7.13 (`(Bulk)AddOrUpdateRecord` returned-IDs, `cellFormat=typed` reads). Grist Cloud (`getgrist.com`) is always current.
 
@@ -115,6 +115,7 @@ curl -X POST https://your-worker.workers.dev/mcp \
 |------|---------|
 | `grist_get_workspaces` | List workspaces with their documents |
 | `grist_get_schema` | Typed Python schema view (fetchPythonCode + synthesized stubs) |
+| `grist_query` | Typed filter/select/sort/paginate read of table records |
 | `grist_bulk_update_where` | Write-side composition primitive: filter + update in one call |
 | `grist_create_document` | Create new Grist documents or copy existing ones |
 <!-- TOOLS_TABLE_END -->

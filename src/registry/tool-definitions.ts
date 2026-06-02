@@ -1,16 +1,15 @@
 /**
  * Tool definitions aggregator (v4.0).
  *
- * v4.0 ships 4 MCP tools (down from 13 in v3.x). The other 9 tools' composition
- * logic moves into `grist-mcp-client` (npm) which agents use directly.
+ * A small, typed MCP surface: discovery + schema + a typed read + a composed
+ * write + document bootstrap.
  *
- * Surviving tools:
- * - `grist_get_workspaces`   pre-doc discovery (absorbs former get_documents nesting)
- * - `grist_create_document`  bootstrap
- * - `grist_get_schema`       THE emit primitive (returns .d.ts + usercodePy + userActionReference)
- * - `grist_bulk_update_where` server-side composition (SELECT → BulkUpdateRecord)
- *
- * Plan: /Users/george/.claude/plans/continue-project-v3-plan-md-jaunty-scott.md
+ * Tools:
+ * - `grist_get_workspaces`    pre-doc discovery (surfaces docs[] per workspace)
+ * - `grist_create_document`   bootstrap
+ * - `grist_get_schema`        typed Python + .pyi stub view for grounding
+ * - `grist_query`             typed filter/select/sort/paginate read
+ * - `grist_bulk_update_where` server-side composition (filter → BulkUpdateRecord)
  */
 
 import type { z } from 'zod'
@@ -18,6 +17,7 @@ import { BULK_UPDATE_WHERE_TOOL } from '../tools/bulk-update-where.js'
 import { DISCOVERY_TOOLS } from '../tools/discovery.js'
 import { DOCUMENT_TOOLS } from '../tools/documents.js'
 import { GET_SCHEMA_TOOL } from '../tools/get-schema.js'
+import { QUERY_TOOL } from '../tools/query.js'
 import type {
   ToolAnnotations,
   ToolCategory,
@@ -43,6 +43,7 @@ export {
 export const ALL_TOOLS: ReadonlyArray<ToolDefinition> = [
   ...DISCOVERY_TOOLS,
   GET_SCHEMA_TOOL,
+  QUERY_TOOL,
   BULK_UPDATE_WHERE_TOOL,
   ...DOCUMENT_TOOLS
 ] as const
@@ -96,6 +97,3 @@ export type ToolHandlerType<T extends ToolName> = Extract<
   (typeof ALL_TOOLS)[number],
   { name: T }
 >['handler']
-
-// Note: TOOL_NAMES for schema validation is auto-generated at build time
-// in src/schemas/tool-names.generated.ts.

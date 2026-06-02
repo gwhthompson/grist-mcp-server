@@ -4,11 +4,11 @@
   "version": "2.0.38",
   "display_name": "Grist Database Integration",
   "description": "4 tools for managing Grist documents with AI",
-  "long_description": "Read and write tables, records, pages, and widgets. Works with Grist Cloud or self-hosted instances.",
+  "long_description": "Discover workspaces and documents, inspect a typed Python schema view, create or copy documents, and apply bulk record updates by filter. Works with Grist Cloud or self-hosted instances; your Grist API key stays server-side and never enters the model sandbox.",
   "author": {
     "name": "George Thompson"
   },
-  "license": "MIT",
+  "license": "Apache-2.0",
   "keywords": [
     "mcp",
     "model-context-protocol",
@@ -87,7 +87,7 @@
   "tools": [
     {
       "name": "grist_get_workspaces",
-      "description": "List and filter workspaces"
+      "description": "List workspaces with their documents"
     },
     {
       "name": "grist_get_schema",

@@ -6,7 +6,13 @@
  */
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { createTestWorkspace, getFirstOrg, type TestContext } from '../../helpers/grist-api.js'
+import type { WorkspaceId } from '../../../src/types/advanced.js'
+import {
+  createTestWorkspace,
+  deleteWorkspace,
+  getFirstOrg,
+  type TestContext
+} from '../../helpers/grist-api.js'
 import { createMCPTestClient, type MCPTestContext } from '../../helpers/mcp-test-client.js'
 
 describe('grist_create_document', () => {
@@ -31,22 +37,16 @@ describe('grist_create_document', () => {
   }, 60000)
 
   afterAll(async () => {
-    // Clean up created documents and workspace
+    // Deleting the workspace cascades to the documents created in it, so a single
+    // delete reclaims everything. Best-effort and logged — a cleanup failure must
+    // not fail the suite (the Docker Grist container is torn down at
+    // globalTeardown regardless).
     const client = apiContext.client
     if (client && testWorkspaceId) {
-      // Delete all created documents
-      for (const docId of createdDocIds) {
-        try {
-          await client.deleteDocument(docId)
-        } catch {
-          // Ignore errors for already deleted docs
-        }
-      }
-      // Delete workspace
       try {
-        await client.deleteWorkspace(testWorkspaceId)
-      } catch {
-        // Ignore workspace cleanup errors
+        await deleteWorkspace(client, testWorkspaceId as WorkspaceId)
+      } catch (err) {
+        console.warn(`afterAll: could not delete workspace ${testWorkspaceId}:`, err)
       }
     }
     await ctx.cleanup()

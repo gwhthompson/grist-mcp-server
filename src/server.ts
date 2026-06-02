@@ -20,14 +20,19 @@ const SERVER_INSTRUCTIONS = `## Grist MCP Server
 
 Grist is an open-source relational spreadsheet platform. Use these tools when the user wants to work with Grist documents, spreadsheets, tables, records, or data.
 
+### Tools
+- grist_get_workspaces — discovery: lists workspaces with their documents (docId + name).
+- grist_create_document — create a new document; returns its docId.
+- grist_get_schema — typed schema view of a document (engine Python + .pyi stubs). Read this before writing formulas or schema changes.
+- grist_bulk_update_where — server-side conditional bulk update (filter → update) with dryRun preview.
+
 ### Workflow
-1. grist_get_workspaces → grist_get_documents → grist_get_tables (discovery order)
-2. grist_query_sql for JOINs/aggregations, grist_get_records for simple filters
-3. grist_manage_records (CRUD), grist_manage_schema (tables/columns), grist_manage_pages (UI)
+1. grist_get_workspaces to find a docId (or grist_create_document to make one).
+2. grist_get_schema(docId) before authoring formulas, SQL, or schema changes.
+3. grist_bulk_update_where for conditional bulk edits.
 
 ### Constraints
 - docId: 22-char Base58 identifier (excludes 0OIl)
-- Batch operations: max 500 records, 10 operations per call
 - response_format: json | markdown | concise`
 
 /**

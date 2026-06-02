@@ -3,15 +3,7 @@
  */
 
 import { describe, expect, it } from 'vitest'
-import {
-  DISCOVERY_TOOLS,
-  GetDocumentsSchema,
-  GetTablesSchema,
-  GetWorkspacesSchema
-} from '../../../src/tools/discovery.js'
-
-// Valid Base58 22-char doc ID
-const VALID_DOC_ID = 'aaaaaaaaaaaaaaaaaaaaaa'
+import { DISCOVERY_TOOLS, GetWorkspacesSchema } from '../../../src/tools/discovery.js'
 
 describe('GetWorkspacesSchema', () => {
   it('allows empty params', () => {
@@ -50,87 +42,6 @@ describe('GetWorkspacesSchema', () => {
   })
 })
 
-describe('GetDocumentsSchema', () => {
-  it('allows empty params', () => {
-    const result = GetDocumentsSchema.safeParse({})
-    expect(result.success).toBe(true)
-  })
-
-  it('accepts workspaceId', () => {
-    const result = GetDocumentsSchema.safeParse({ workspaceId: 123 })
-    expect(result.success).toBe(true)
-  })
-
-  it('accepts name_contains for filtering', () => {
-    const result = GetDocumentsSchema.safeParse({ name_contains: 'test' })
-    expect(result.success).toBe(true)
-  })
-
-  it('accepts pagination params', () => {
-    const result = GetDocumentsSchema.safeParse({
-      limit: 20,
-      offset: 0
-    })
-    expect(result.success).toBe(true)
-  })
-
-  it('rejects negative workspaceId', () => {
-    const result = GetDocumentsSchema.safeParse({ workspaceId: -1 })
-    expect(result.success).toBe(false)
-  })
-})
-
-describe('GetTablesSchema', () => {
-  it('requires docId', () => {
-    const result = GetTablesSchema.safeParse({})
-    expect(result.success).toBe(false)
-  })
-
-  it('accepts valid docId', () => {
-    const result = GetTablesSchema.safeParse({ docId: VALID_DOC_ID })
-    expect(result.success).toBe(true)
-  })
-
-  it('accepts tableId filter', () => {
-    const result = GetTablesSchema.safeParse({ docId: VALID_DOC_ID, tableId: 'Users' })
-    expect(result.success).toBe(true)
-  })
-
-  it('rejects invalid tableId', () => {
-    const result = GetTablesSchema.safeParse({ docId: VALID_DOC_ID, tableId: 'lowercase' })
-    expect(result.success).toBe(false)
-  })
-
-  it('accepts detail_level names', () => {
-    const result = GetTablesSchema.safeParse({
-      docId: VALID_DOC_ID,
-      detail_level: 'names'
-    })
-    expect(result.success).toBe(true)
-  })
-
-  it('accepts detail_level columns', () => {
-    const result = GetTablesSchema.safeParse({
-      docId: VALID_DOC_ID,
-      detail_level: 'columns'
-    })
-    expect(result.success).toBe(true)
-  })
-
-  it('accepts detail_level full_schema', () => {
-    const result = GetTablesSchema.safeParse({
-      docId: VALID_DOC_ID,
-      detail_level: 'full_schema'
-    })
-    expect(result.success).toBe(true)
-  })
-
-  it('rejects invalid docId', () => {
-    const result = GetTablesSchema.safeParse({ docId: 'short' })
-    expect(result.success).toBe(false)
-  })
-})
-
 describe('DISCOVERY_TOOLS', () => {
   it('exports tool definitions', () => {
     expect(DISCOVERY_TOOLS.length).toBeGreaterThan(0)
@@ -141,11 +52,6 @@ describe('DISCOVERY_TOOLS', () => {
     expect(tool).toBeDefined()
     expect(tool?.category).toBe('discovery')
   })
-
-  // v4.0: grist_get_documents and grist_get_tables removed from DISCOVERY_TOOLS.
-  // get_documents nests inside get_workspaces response; get_tables folded into
-  // grist_get_schema. Their tool definitions remain as exports in discovery.ts
-  // (will be fully removed when that file is restructured) but are NOT registered.
 
   it('all tools have documentation', () => {
     for (const tool of DISCOVERY_TOOLS) {

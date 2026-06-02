@@ -2,11 +2,9 @@
 
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
-import { ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js'
-import { z } from 'zod'
 import packageJson from '../package.json' with { type: 'json' }
 import { DEFAULT_BASE_URL, STRICT_MODE } from './constants.js'
-import { ALL_TOOLS, type ToolDefinition } from './registry/tool-definitions.js'
+import { ALL_TOOLS } from './registry/tool-definitions.js'
 import { registerToolsBatch, validateToolNames } from './registry/tool-registry.js'
 import type { ToolContext } from './registry/types.js'
 import { createGristMcpServer, type ServerConfig, type ServerInstance } from './server.js'
@@ -83,107 +81,6 @@ function logStartupInfo(config: ServerConfig): void {
 // Server instance for cleanup during shutdown
 let serverInstance: ServerInstance | null = null
 
-/**
- * Build rich description for tools/list that includes quick examples.
- * This helps agents use tools without needing to call grist_help first.
- */
-function buildRichDescription(tool: ToolDefinition): string {
-  const overview = tool.docs.overview.slice(0, 150)
-  const firstExample = tool.docs.examples[0]
-
-  if (firstExample) {
-    const exampleJson = JSON.stringify(firstExample.input)
-    // Keep description under ~300 chars for conciseness
-    if (overview.length + exampleJson.length < 280) {
-      return `${overview}\n\nExample: ${exampleJson}\n\nUse grist_help({tools:["${tool.name}"]}) for full schema.`
-    }
-  }
-
-  return `${overview}\n\nUse grist_help({tools:["${tool.name}"]}) for full schema.`
-}
-
-/**
- * Generate minimal typed schema with just top-level property types.
- * This gives LLMs type hints (especially that operations is an array)
- * without exposing full discriminated union complexity.
- */
-function generateMinimalSchema(tool: ToolDefinition): object {
-  const fullSchema = z.toJSONSchema(tool.inputSchema, {
-    reused: 'inline', // No $refs - inline everything for simplicity
-    io: 'input',
-    target: 'draft-7'
-  }) as { type: string; properties?: Record<string, object>; required?: string[] }
-
-  // Extract only top-level property types (no nested details)
-  const minimalProps: Record<string, { type: string }> = {}
-  if (fullSchema.properties) {
-    for (const [key, value] of Object.entries(fullSchema.properties)) {
-      const prop = value as { type?: string | string[] }
-      // Simplify to base type only
-      const baseType = Array.isArray(prop.type) ? prop.type[0] : prop.type
-      minimalProps[key] = { type: baseType || 'string' }
-    }
-  }
-
-  return {
-    type: 'object',
-    properties: minimalProps,
-    required: fullSchema.required
-  }
-}
-
-/**
- * Generate JSON Schema from a tool's output schema for the tools/list response.
- * Returns undefined if no output schema is defined.
- */
-function generateOutputSchema(tool: ToolDefinition): object | undefined {
-  if (!tool.outputSchema) return undefined
-  return z.toJSONSchema(tool.outputSchema, {
-    reused: 'inline',
-    io: 'output',
-    target: 'draft-7'
-  })
-}
-
-/**
- * Override tools/list with minimal typed schemas for progressive disclosure.
- *
- * This reduces upfront token usage by ~90% (from ~52KB to ~5KB).
- * Full schemas are available on-demand via grist_help({tools: "tool_name"}).
- *
- * Minimal schemas include top-level property types to guide LLMs
- * (e.g., operations: array) without full discriminated union details.
- *
- * Output schemas are included per MCP spec (2025-11-25) for client-side validation.
- */
-function overrideToolsList(server: McpServer): void {
-  // Access the underlying Server instance to override the handler
-  // The SDK's McpServer exposes server.server (readonly Server)
-  // biome-ignore lint/complexity/noBannedTypes: SDK internal type not exported
-  const internalServer = (server as unknown as { server: { setRequestHandler: Function } }).server
-
-  internalServer.setRequestHandler(ListToolsRequestSchema, () => {
-    return {
-      tools: ALL_TOOLS.map((tool) => {
-        const outputSchema = generateOutputSchema(tool)
-        return {
-          name: tool.name,
-          title: tool.title,
-          description: buildRichDescription(tool),
-          inputSchema: generateMinimalSchema(tool),
-          ...(outputSchema && { outputSchema }),
-          annotations: {
-            readOnlyHint: tool.annotations.readOnlyHint,
-            destructiveHint: tool.annotations.destructiveHint,
-            idempotentHint: tool.annotations.idempotentHint,
-            openWorldHint: tool.annotations.openWorldHint
-          }
-        }
-      })
-    }
-  })
-}
-
 async function main(): Promise<void> {
   const config = validateEnvironment(process.env)
 
@@ -195,10 +92,6 @@ async function main(): Promise<void> {
   serverInstance = await createGristMcpServer(config)
 
   registerTools(serverInstance.server, serverInstance.context)
-
-  // Override tools/list with minimal schemas for progressive disclosure
-  // Full schemas are available via grist_help({tools: "tool_name"})
-  overrideToolsList(serverInstance.server)
 
   await connectServer(serverInstance.server)
   logStartupInfo(config)

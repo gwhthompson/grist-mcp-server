@@ -167,7 +167,7 @@ export interface MCPToolCallResult {
  *
  * @example
  * ```typescript
- * const result = await callMCPTool(ctx, 'grist_manage_schema', {
+ * const result = await callMCPTool(ctx, 'grist_get_schema', {
  *   docId: testDocId,
  *   operations: [{ action: 'create_table', name: 'Test', columns: [] }],
  *   response_format: 'json'
@@ -209,7 +209,7 @@ export async function callMCPTool(
  *
  * @example
  * ```typescript
- * const runSchemaTest = createToolTestRunner(ctx, 'grist_manage_schema', () => testDocId)
+ * const runSchemaTest = createToolTestRunner(ctx, 'grist_get_schema', () => testDocId)
  *
  * it.each(COLUMN_TYPE_CASES)(
  *   'creates column type: $type',

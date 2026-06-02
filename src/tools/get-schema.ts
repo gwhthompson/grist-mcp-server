@@ -125,7 +125,7 @@ export const GET_SCHEMA_TOOL = defineStandardTool<typeof GetSchemaSchema, GetSch
     errors: [
       {
         error: 'Document not found',
-        solution: 'Verify docId via grist_get_documents'
+        solution: 'Verify docId via grist_get_workspaces'
       },
       {
         error: 'WebSocket connection failed',

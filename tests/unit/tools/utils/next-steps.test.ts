@@ -34,46 +34,46 @@ describe('NextStepsBuilder', () => {
   describe('addRelatedTool', () => {
     it('adds tool without context', () => {
       const builder = new NextStepsBuilder()
-      builder.addRelatedTool('grist_get_tables')
-      expect(builder.build()).toEqual(['Use grist_get_tables'])
+      builder.addRelatedTool('grist_get_schema')
+      expect(builder.build()).toEqual(['Use grist_get_schema'])
     })
 
     it('adds tool with context', () => {
       const builder = new NextStepsBuilder()
-      builder.addRelatedTool('grist_get_documents', { workspaceId: 123 })
-      expect(builder.build()).toEqual(['Use grist_get_documents with workspaceId=123'])
+      builder.addRelatedTool('grist_get_workspaces', { workspaceId: 123 })
+      expect(builder.build()).toEqual(['Use grist_get_workspaces with workspaceId=123'])
     })
 
     it('adds tool with multiple context params', () => {
       const builder = new NextStepsBuilder()
-      builder.addRelatedTool('grist_get_records', { docId: 'abc', tableId: 'Users' })
-      expect(builder.build()).toEqual(['Use grist_get_records with docId=abc, tableId=Users'])
+      builder.addRelatedTool('grist_bulk_update_where', { docId: 'abc', tableId: 'Users' })
+      expect(builder.build()).toEqual(['Use grist_bulk_update_where with docId=abc, tableId=Users'])
     })
 
     it('filters out undefined context values', () => {
       const builder = new NextStepsBuilder()
-      builder.addRelatedTool('grist_get_records', { docId: 'abc', tableId: undefined })
-      expect(builder.build()).toEqual(['Use grist_get_records with docId=abc'])
+      builder.addRelatedTool('grist_bulk_update_where', { docId: 'abc', tableId: undefined })
+      expect(builder.build()).toEqual(['Use grist_bulk_update_where with docId=abc'])
     })
 
     it('falls back to no params if all context values undefined', () => {
       const builder = new NextStepsBuilder()
-      builder.addRelatedTool('grist_get_tables', { docId: undefined })
-      expect(builder.build()).toEqual(['Use grist_get_tables'])
+      builder.addRelatedTool('grist_get_schema', { docId: undefined })
+      expect(builder.build()).toEqual(['Use grist_get_schema'])
     })
   })
 
   describe('addVerifyHint', () => {
     it('adds verify hint without context', () => {
       const builder = new NextStepsBuilder()
-      builder.addVerifyHint('grist_get_records')
-      expect(builder.build()).toEqual(['Verify with grist_get_records'])
+      builder.addVerifyHint('grist_bulk_update_where')
+      expect(builder.build()).toEqual(['Verify with grist_bulk_update_where'])
     })
 
     it('adds verify hint with context', () => {
       const builder = new NextStepsBuilder()
-      builder.addVerifyHint('grist_get_records', { tableId: 'Users' })
-      expect(builder.build()).toEqual(['Verify with grist_get_records using tableId=Users'])
+      builder.addVerifyHint('grist_bulk_update_where', { tableId: 'Users' })
+      expect(builder.build()).toEqual(['Verify with grist_bulk_update_where using tableId=Users'])
     })
   })
 
@@ -151,13 +151,13 @@ describe('NextStepsBuilder', () => {
     it('supports method chaining', () => {
       const result = new NextStepsBuilder()
         .addPaginationHint({ total: 100, offset: 0, limit: 10, hasMore: true, nextOffset: 10 })
-        .addRelatedTool('grist_get_tables', { docId: 'abc' })
+        .addRelatedTool('grist_get_schema', { docId: 'abc' })
         .addIf(true, 'Custom hint')
         .build()
 
       expect(result).toEqual([
         'Use offset=10 to get more items',
-        'Use grist_get_tables with docId=abc',
+        'Use grist_get_schema with docId=abc',
         'Custom hint'
       ])
     })

@@ -9,7 +9,12 @@ import { CreateDocumentOutputSchema } from '../schemas/output-schemas.js'
 import { defineStandardTool } from './factory/index.js'
 
 export const CreateDocumentSchema = z.strictObject({
-  name: z.string().min(1).max(200),
+  name: z
+    .string()
+    .describe('Document name (1-200 characters)')
+    .refine((v) => v.length > 0 && v.length <= 200, {
+      error: 'Document name must be 1-200 characters'
+    }),
   workspaceId: WorkspaceIdSchema,
   forkFromDocId: DocIdSchema.optional().describe('copy from existing doc'),
   response_format: ResponseFormatSchema
@@ -74,8 +79,7 @@ export const CREATE_DOCUMENT_TOOL = defineStandardTool<
         ? `Successfully forked document "${params.name}" from ${params.forkFromDocId}`
         : `Successfully created new document "${params.name}"`,
       nextSteps: [
-        `Use grist_get_tables with docId="${docId}" to see table structure`,
-        `Use grist_manage_schema with action='create_table' to add tables`,
+        `Use grist_get_schema with docId="${docId}" to inspect its structure`,
         `Access document at: ${docUrl}`
       ]
     }

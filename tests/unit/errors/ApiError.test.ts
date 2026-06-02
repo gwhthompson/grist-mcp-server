@@ -105,7 +105,7 @@ describe('ApiError', () => {
 
         expect(message).toContain('Permission denied')
         expect(message).toContain('write permissions')
-        expect(message).toContain('grist_get_documents')
+        expect(message).toContain('grist_get_workspaces')
       })
     })
 
@@ -225,7 +225,6 @@ describe('ApiError', () => {
       const suggestions = error.getSuggestions()
 
       expect(suggestions).toContain('Check parameter format matches the schema')
-      expect(suggestions).toContain('Call grist_help for parameter documentation')
       expect(suggestions).toContain('Verify record data matches column types')
     })
 
@@ -252,7 +251,7 @@ describe('ApiError', () => {
 
       const suggestions = error.getSuggestions()
 
-      expect(suggestions).toContain('Use grist_get_documents to verify access to the document')
+      expect(suggestions).toContain('Use grist_get_workspaces to verify access to the document')
       expect(suggestions).toContain('Request editor or owner access from the document owner')
     })
 
@@ -269,7 +268,7 @@ describe('ApiError', () => {
 
       const suggestions = error.getSuggestions()
 
-      expect(suggestions).toContain('Use grist_get_documents to find valid document IDs')
+      expect(suggestions).toContain('Use grist_get_workspaces to find valid document IDs')
     })
 
     it('returns suggestions for 404 with tables path', () => {
@@ -277,7 +276,7 @@ describe('ApiError', () => {
 
       const suggestions = error.getSuggestions()
 
-      expect(suggestions).toContain('Use grist_get_tables to list available tables')
+      expect(suggestions).toContain('Use grist_get_schema to list available tables')
     })
 
     it('returns suggestions for 404 with records path', () => {
@@ -285,7 +284,9 @@ describe('ApiError', () => {
 
       const suggestions = error.getSuggestions()
 
-      expect(suggestions).toContain('Use grist_get_records to verify row IDs exist')
+      expect(suggestions).toContain(
+        'Inspect the document with grist_get_schema to verify the table and its columns exist'
+      )
     })
 
     it('returns suggestions for 429', () => {
@@ -294,7 +295,9 @@ describe('ApiError', () => {
       const suggestions = error.getSuggestions()
 
       expect(suggestions).toContain('Wait 60 seconds before retrying')
-      expect(suggestions).toContain('Use grist_upsert_records to batch multiple operations')
+      expect(suggestions).toContain(
+        'Use grist_bulk_update_where to compose server-side updates instead of many single-record calls'
+      )
     })
 
     it('returns suggestions for 5xx', () => {
@@ -312,7 +315,9 @@ describe('ApiError', () => {
       const suggestions = error.getSuggestions()
 
       expect(suggestions).toContain('Review error message for details')
-      expect(suggestions).toContain('Call grist_help for operation documentation')
+      expect(suggestions).toContain(
+        'Review the request path and parameters against the tool input schema'
+      )
     })
   })
 

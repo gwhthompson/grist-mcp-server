@@ -17,8 +17,7 @@ type ToolContext = Record<string, string | number | undefined>
  * ```typescript
  * const hints = nextSteps()
  *   .addPaginationHint(result, 'workspaces')
- *   .addRelatedTool('grist_get_documents', { workspaceId: ws.id })
- *   .addIf(showHelp, 'Use grist_get_help for more information')
+ *   .addRelatedTool('grist_get_schema', { docId: ws.docs[0].docId })
  *   .build()
  * ```
  */
@@ -37,7 +36,7 @@ export class NextStepsBuilder {
 
   /**
    * Add a related tool suggestion with context.
-   * @example builder.addRelatedTool('grist_get_documents', { workspaceId: '123' })
+   * @example builder.addRelatedTool('grist_get_schema', { docId: 'qBbArddFDSrKd2jpv3uZTj' })
    */
   addRelatedTool(toolName: string, context?: ToolContext): this {
     if (context) {

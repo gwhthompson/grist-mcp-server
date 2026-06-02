@@ -6,9 +6,11 @@
  */
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import type { DocId } from '../../../src/types/advanced.js'
 import {
   cleanupTestContext,
   createTestDocument,
+  createTestTable,
   createTestWorkspace,
   getFirstOrg,
   type TestContext
@@ -31,37 +33,35 @@ describe('grist_get_schema', () => {
     testDocId = await createTestDocument(client, testWorkspaceId)
     apiContext.docId = testDocId
 
-    // Create tables with a variety of column types so the synthesis output
-    // has something interesting to assert against.
-    await ctx.client.callTool({
-      name: 'grist_manage_schema',
-      arguments: {
-        docId: testDocId,
-        operations: [
-          {
-            action: 'create_table',
-            name: 'Contacts',
-            columns: [
-              { colId: 'Name', type: 'Text' },
-              { colId: 'Email', type: 'Text' },
-              { colId: 'Age', type: 'Int' },
-              { colId: 'Status', type: 'Choice', choices: ['Active', 'Inactive', 'Pending'] },
-              { colId: 'Born', type: 'Date' }
-            ]
-          },
-          {
-            action: 'create_table',
-            name: 'Orders',
-            columns: [
-              { colId: 'Total', type: 'Numeric' },
-              { colId: 'Contact', type: 'Ref', refTable: 'Contacts' },
-              { colId: 'Tags', type: 'ChoiceList', choices: ['urgent', 'shipped', 'returned'] }
-            ]
-          }
-        ],
-        response_format: 'json'
+    // Create tables with a variety of column types (via REST) so the synthesis
+    // output has something interesting to assert against. Contacts is created
+    // first so Orders.Contact can reference it.
+    await createTestTable(client, testDocId as DocId, 'Contacts', [
+      { id: 'Name', fields: { type: 'Text', label: 'Name' } },
+      { id: 'Email', fields: { type: 'Text', label: 'Email' } },
+      { id: 'Age', fields: { type: 'Int', label: 'Age' } },
+      {
+        id: 'Status',
+        fields: {
+          type: 'Choice',
+          label: 'Status',
+          widgetOptions: JSON.stringify({ choices: ['Active', 'Inactive', 'Pending'] })
+        }
+      },
+      { id: 'Born', fields: { type: 'Date', label: 'Born' } }
+    ])
+    await createTestTable(client, testDocId as DocId, 'Orders', [
+      { id: 'Total', fields: { type: 'Numeric', label: 'Total' } },
+      { id: 'Contact', fields: { type: 'Ref:Contacts', label: 'Contact' } },
+      {
+        id: 'Tags',
+        fields: {
+          type: 'ChoiceList',
+          label: 'Tags',
+          widgetOptions: JSON.stringify({ choices: ['urgent', 'shipped', 'returned'] })
+        }
       }
-    })
+    ])
   }, 60_000)
 
   afterAll(async () => {
@@ -104,7 +104,7 @@ describe('grist_get_schema', () => {
     expect(parsed.stubs).toContain("Status: Literal['Active', 'Inactive', 'Pending']")
     expect(parsed.stubs).toContain('Contact: Contacts')
     // ChoiceList with parsed choices (single quotes match grist-core formula_prompt.py repr() output)
-    expect(parsed.stubs).toContain("Tags: list[Literal['urgent', 'shipped', 'returned']]")
+    expect(parsed.stubs).toContain("Tags: tuple[Literal['urgent', 'shipped', 'returned'], ...]")
     // lookupRecords / lookupOne signatures
     expect(parsed.stubs).toContain('lookupOne(')
     expect(parsed.stubs).toContain('lookupRecords(')

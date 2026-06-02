@@ -118,7 +118,7 @@ describe('DataIntegrityError', () => {
         })
         const suggestions = error.getSuggestions()
         expect(suggestions.length).toBe(3)
-        expect(suggestions[0]).toContain('grist_get_records')
+        expect(suggestions[0]).toContain('Inspect table')
         expect(suggestions[0]).toContain('People')
         expect(suggestions[2]).toContain('0 to clear')
       })
@@ -205,7 +205,7 @@ describe('DataIntegrityError', () => {
         })
         const suggestions = error.getSuggestions()
         expect(suggestions.length).toBe(3)
-        expect(suggestions[0]).toContain('grist_get_records')
+        expect(suggestions[0]).toContain('Inspect table')
         expect(suggestions[0]).toContain('TagsTable')
         expect(suggestions[2]).toContain('empty array')
       })
@@ -303,17 +303,7 @@ describe('DataIntegrityError', () => {
         })
         const suggestions = error.getSuggestions()
         expect(suggestions[0]).not.toContain('Valid choices')
-        expect(suggestions[0]).toContain('grist_get_tables')
-      })
-
-      it('suggests how to add new choices', () => {
-        const error = new DataIntegrityError('invalid_choice', 'Tasks', {
-          columnId: 'Status',
-          value: 'X',
-          allowedChoices: ['A']
-        })
-        const suggestions = error.getSuggestions()
-        expect(suggestions.some((s) => s.includes('grist_manage_columns'))).toBe(true)
+        expect(suggestions[0]).toContain('grist_get_schema')
       })
     })
   })
@@ -472,7 +462,7 @@ describe('DataIntegrityError', () => {
         const error = new DataIntegrityError('row_not_found', 'Tasks', { rowIds: [1] })
         const suggestions = error.getSuggestions()
         expect(suggestions.length).toBe(3)
-        expect(suggestions[0]).toContain('grist_get_records')
+        expect(suggestions[0]).toContain('Inspect table')
         expect(suggestions[0]).toContain('Tasks')
       })
     })

@@ -6,6 +6,9 @@ dist/
 bundle/
 *.tsbuildinfo
 
+# npm pack artifacts
+*.tgz
+
 # Environment variables
 .env
 .env.local

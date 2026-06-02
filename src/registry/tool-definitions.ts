@@ -56,7 +56,9 @@ export const CORE_TOOLS: ReadonlyArray<ToolDefinition> = ALL_TOOLS
 /**
  * Tools organized by category for structured access.
  */
-export const TOOLS_BY_CATEGORY: Readonly<Partial<Record<ToolCategory, ReadonlyArray<ToolDefinition>>>> = {
+export const TOOLS_BY_CATEGORY: Readonly<
+  Partial<Record<ToolCategory, ReadonlyArray<ToolDefinition>>>
+> = {
   discovery: DISCOVERY_TOOLS,
   documents: DOCUMENT_TOOLS
 } as const

@@ -43,7 +43,7 @@ export class NotFoundError extends GristError {
             '- Document was deleted or moved'
           ],
           nextSteps: [
-            '1. Use grist_get_documents to see available documents',
+            '1. Use grist_get_workspaces to see available documents',
             '2. Verify the document ID matches exactly (case-sensitive)',
             '3. Check that your API key has the required permissions',
             '4. Confirm you have access to the workspace containing this document'
@@ -57,7 +57,7 @@ export class NotFoundError extends GristError {
             '- Looking in the wrong document'
           ],
           nextSteps: [
-            '1. Use grist_get_tables to see available tables in the document',
+            '1. Use grist_get_schema to see available tables in the document',
             '2. Verify the table ID matches exactly (case-sensitive)',
             "3. Confirm you're using the correct document ID"
           ]
@@ -83,7 +83,7 @@ export class NotFoundError extends GristError {
             '- Wrong table specified'
           ],
           nextSteps: [
-            '1. Use grist_get_tables to see column definitions',
+            '1. Use grist_get_schema to see column definitions',
             '2. Check the column ID spelling and case',
             "3. Verify you're looking in the correct table"
           ]
@@ -92,7 +92,7 @@ export class NotFoundError extends GristError {
         return {
           causes: ['- Invalid record ID', '- Record was deleted', '- Wrong table specified'],
           nextSteps: [
-            '1. Use grist_read_records to see available records',
+            '1. Inspect the document with grist_get_schema to confirm the table, then re-check the record ID',
             '2. Verify the record ID is correct',
             "3. Check that you're querying the correct table"
           ]

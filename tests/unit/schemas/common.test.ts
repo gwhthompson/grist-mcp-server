@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest'
 import { z } from 'zod'
-import { jsonSafeArray, parseJsonString } from '../../../src/schemas/common.js'
+import {
+  ColIdSchema,
+  DocIdSchema,
+  jsonSafeArray,
+  parseJsonString,
+  TableIdSchema
+} from '../../../src/schemas/common.js'
 
 describe('parseJsonString', () => {
   it('parses valid JSON string to object', () => {
@@ -168,5 +174,77 @@ describe('jsonSafeArray with discriminatedUnion', () => {
   it('rejects invalid discriminator value', () => {
     const input = [{ action: 'invalid', tableId: 'Table1' }]
     expect(() => OperationsSchema.parse(input)).toThrow()
+  })
+})
+
+describe('branded ID schemas', () => {
+  describe('DocIdSchema', () => {
+    it('accepts a valid 22-char Base58 id', () => {
+      expect(DocIdSchema.safeParse('qBbArddFDSrKd2jpv3uZTj').success).toBe(true)
+    })
+
+    it('rejects ids that are not 22 chars', () => {
+      expect(DocIdSchema.safeParse('tooShort').success).toBe(false)
+    })
+
+    it('rejects Base58-excluded characters (0, O, I, l)', () => {
+      expect(DocIdSchema.safeParse(`${'a'.repeat(21)}0`).success).toBe(false)
+    })
+  })
+
+  describe('TableIdSchema', () => {
+    it('accepts an uppercase-initial Python identifier', () => {
+      expect(TableIdSchema.safeParse('Customers').success).toBe(true)
+    })
+
+    it('rejects a lowercase-initial identifier', () => {
+      expect(TableIdSchema.safeParse('customers').success).toBe(false)
+    })
+
+    it('rejects a Python keyword', () => {
+      expect(TableIdSchema.safeParse('None').success).toBe(false)
+    })
+
+    it('rejects ids longer than 64 chars', () => {
+      expect(TableIdSchema.safeParse(`A${'x'.repeat(64)}`).success).toBe(false)
+    })
+  })
+
+  describe('ColIdSchema', () => {
+    it('accepts a valid column identifier', () => {
+      expect(ColIdSchema.safeParse('email').success).toBe(true)
+    })
+
+    it('rejects the reserved gristHelper_ prefix', () => {
+      expect(ColIdSchema.safeParse('gristHelper_Display').success).toBe(false)
+    })
+
+    it('rejects a Python keyword', () => {
+      expect(ColIdSchema.safeParse('class').success).toBe(false)
+    })
+  })
+
+  describe('actionable error messages', () => {
+    it('DocId error names Base58', () => {
+      const r = DocIdSchema.safeParse('tooShort')
+      expect(r.success).toBe(false)
+      if (!r.success) expect(r.error.issues.some((i) => i.message.includes('Base58'))).toBe(true)
+    })
+
+    it('TableId error names the Python keyword rule', () => {
+      const r = TableIdSchema.safeParse('None')
+      expect(r.success).toBe(false)
+      if (!r.success) {
+        expect(r.error.issues.some((i) => i.message.includes('Python keyword'))).toBe(true)
+      }
+    })
+
+    it('ColId error names the gristHelper_ prefix rule', () => {
+      const r = ColIdSchema.safeParse('gristHelper_Display')
+      expect(r.success).toBe(false)
+      if (!r.success) {
+        expect(r.error.issues.some((i) => i.message.includes('gristHelper_'))).toBe(true)
+      }
+    })
   })
 })

@@ -17,14 +17,14 @@ const SUGGESTION_RULES: SuggestionRule[] = [
   {
     match: (f) => f === 'docid' || f.includes('documentid'),
     suggestions: [
-      'Use grist_get_documents to find valid document IDs',
+      'Use grist_get_workspaces to find valid document IDs (it surfaces docs[] per workspace)',
       'Document IDs are 22-character Base58 strings (e.g., "aKt7TZe8YGLp3ak8bDL8TZ")'
     ]
   },
   {
     match: (f) => f === 'tableid' || f.includes('tablename'),
     suggestions: [
-      'Use grist_get_tables with the docId to list available tables',
+      'Use grist_get_schema with the docId to list available tables',
       'Table names must start with uppercase and use Python identifier rules'
     ]
   },
@@ -38,17 +38,14 @@ const SUGGESTION_RULES: SuggestionRule[] = [
   {
     match: (f) => f === 'colid' || f.includes('columnid') || f.includes('column'),
     suggestions: [
-      'Use grist_get_tables with detail_level="columns" to see column names',
+      'Use grist_get_schema with the docId to see column names',
       'Column names follow Python identifier rules (letters, numbers, underscores)',
       'Column format: {"colId": "Name", "type": "Text"}'
     ]
   },
   {
     match: (f) => f === 'rowid' || f.includes('rowids'),
-    suggestions: [
-      'Use grist_get_records to find row IDs for existing records',
-      'Row IDs are positive integers assigned by Grist'
-    ]
+    suggestions: ['Row IDs are positive integers assigned by Grist']
   },
   {
     match: (f) => f === 'workspaceid',
@@ -60,8 +57,7 @@ const SUGGESTION_RULES: SuggestionRule[] = [
   {
     match: (f) => f.includes('widgetoptions'),
     suggestions: [
-      'Use grist_get_tables with detail_level="full_schema" to see existing widget options',
-      'Call grist_help with tool_name="grist_manage_columns" for widget options examples'
+      'Use grist_get_schema with the docId to see existing column definitions and widget options'
     ]
   },
   {
@@ -123,7 +119,9 @@ export class ValidationError extends GristError {
 
     // Generic fallback
     if (suggestions.length === 0) {
-      suggestions.push(`Call grist_help for documentation on the parameter "${this.field}"`)
+      suggestions.push(
+        `Check the tool's parameter documentation for "${this.field}" and provide a valid value`
+      )
     }
 
     return suggestions
@@ -137,7 +135,7 @@ export class ValidationError extends GristError {
     const issues = error.issues || []
     const firstIssue = issues[0]
     const schemaHint = toolName
-      ? `Use grist_help({tools: ["${toolName}"]}) for full parameter documentation.`
+      ? `See the documentation for ${toolName} for full parameter details.`
       : undefined
 
     if (firstIssue) {

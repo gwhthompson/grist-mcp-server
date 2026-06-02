@@ -158,8 +158,8 @@ export async function createTestTable(
 }
 
 /**
- * Add test records to a table
- * Uses actual MCP tool to test real user experience with z.preprocess() auto-conversion
+ * Add test records to a table via the REST records endpoint.
+ * Returns the created record IDs.
  */
 export async function addTestRecords(
   client: GristClient,
@@ -167,28 +167,11 @@ export async function addTestRecords(
   tableId: TableId,
   records: Array<{ fields: Record<string, CellValue> }>
 ): Promise<number[]> {
-  // Import MCP tool dynamically to avoid circular dependencies
-  const { addRecords } = await import('../../src/tools/records.js')
-
-  // Create tool context for the MCP tool
-  const toolContext = createToolContext(client)
-
-  // Use actual MCP tool - tests real user experience
-  const response = await addRecords(toolContext, {
-    docId,
-    tableId,
-    records: records.map((r) => r.fields),
-    response_format: 'json'
-  })
-
-  // Extract data from MCP response
-  if (response.isError) {
-    throw new Error(response.content[0].text)
-  }
-
-  // Get record IDs from structured content
-  const data = response.structuredContent as { record_ids?: number[] }
-  return data.recordIds || []
+  const response = await client.post<{ records: Array<{ id: number }> }>(
+    `/docs/${docId}/tables/${tableId}/records`,
+    { records }
+  )
+  return (response.records ?? []).map((r) => r.id)
 }
 
 /**

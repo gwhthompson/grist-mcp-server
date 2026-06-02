@@ -552,7 +552,7 @@ export class GristClient implements IGristClient {
 
     return new Error(
       `Column not found: '${keyName}'. ` +
-        `Use grist_get_tables with detail_level="columns" to see available column names. ` +
+        `Use grist_get_schema to see available column names. ` +
         `Column IDs are case-sensitive and must match exactly.`
     )
   }
@@ -563,7 +563,7 @@ export class GristClient implements IGristClient {
         `Common causes: column type mismatch (e.g., text in numeric column), ` +
         `invalid reference ID (row doesn't exist), formula column write attempt, ` +
         `or server-side validation rule failure. ` +
-        `See grist_add_records description for valid data formats. ` +
+        `Check the writing tool's description for valid data formats. ` +
         `Original error: ${sanitizedMessage}`
     )
   }
@@ -572,7 +572,7 @@ export class GristClient implements IGristClient {
     return new Error(
       `SQL syntax error: ${sanitizedMessage}. ` +
         `Check table/column names (case-sensitive), quote string values, and verify JOIN syntax. ` +
-        `Use grist_get_tables to see schema. See grist_query_sql description for examples.`
+        `Use grist_get_schema to see the schema (table/column IDs).`
     )
   }
 
@@ -580,7 +580,7 @@ export class GristClient implements IGristClient {
     return new Error(
       `Validation error: ${sanitizedMessage}. ` +
         `Common causes: missing required fields, invalid data type, invalid widget options, or invalid column/table ID. ` +
-        `Check tool description for parameter requirements and use grist_get_tables to see schema.`
+        `Check the tool description for parameter requirements and use grist_get_schema to see the schema.`
     )
   }
 

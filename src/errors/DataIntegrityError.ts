@@ -201,22 +201,19 @@ function buildSuggestions(
   switch (kind) {
     case 'invalid_reference':
       return [
-        `Use grist_get_records with tableId="${d.refTableId}" to find valid row IDs`,
+        `Inspect table "${d.refTableId}" to find valid row IDs`,
         'Ref columns require positive integer row IDs that exist in the referenced table',
         'Use 0 to clear the reference (empty value)'
       ]
     case 'invalid_reflist':
       return [
-        `Use grist_get_records with tableId="${d.refTableId}" to find valid row IDs`,
+        `Inspect table "${d.refTableId}" to find valid row IDs`,
         'RefList columns require arrays of positive integer row IDs',
         'Use an empty array [] to clear all references'
       ]
     case 'invalid_choice': {
       const choices = d.allowedChoices ?? []
-      const suggestions = [
-        `Use grist_get_tables with detail_level="full_schema" to see column choices`,
-        'To add new choices, use grist_manage_columns to modify the column widgetOptions'
-      ]
+      const suggestions = [`Use grist_get_schema to see the column's allowed choices`]
       if (choices.length <= 20) {
         suggestions.unshift(`Valid choices: ${choices.map((c) => `"${c}"`).join(', ')}`)
       }
@@ -224,10 +221,7 @@ function buildSuggestions(
     }
     case 'invalid_choicelist': {
       const choices = d.allowedChoices ?? []
-      const suggestions = [
-        `Use grist_get_tables with detail_level="full_schema" to see column choices`,
-        'To add new choices, use grist_manage_columns to modify the column widgetOptions'
-      ]
+      const suggestions = [`Use grist_get_schema to see the column's allowed choices`]
       if (choices.length <= 20) {
         suggestions.unshift(`Valid choices: ${choices.map((c) => `"${c}"`).join(', ')}`)
       }
@@ -235,7 +229,7 @@ function buildSuggestions(
     }
     case 'row_not_found':
       return [
-        `Use grist_get_records with tableId="${tableId}" to find valid row IDs`,
+        `Inspect table "${tableId}" to find valid row IDs`,
         'Row IDs are positive integers assigned by Grist',
         'If the row was recently deleted, it cannot be updated'
       ]

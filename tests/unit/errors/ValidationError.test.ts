@@ -84,7 +84,7 @@ describe('ValidationError', () => {
 
       const suggestions = error.getSuggestions()
 
-      expect(suggestions.some((s) => s.includes('grist_get_documents'))).toBe(true)
+      expect(suggestions.some((s) => s.includes('grist_get_workspaces'))).toBe(true)
       expect(suggestions.some((s) => s.includes('Base58'))).toBe(true)
     })
 
@@ -93,7 +93,7 @@ describe('ValidationError', () => {
 
       const suggestions = error.getSuggestions()
 
-      expect(suggestions.some((s) => s.includes('grist_get_tables'))).toBe(true)
+      expect(suggestions.some((s) => s.includes('grist_get_schema'))).toBe(true)
     })
 
     it('returns colId suggestions', () => {
@@ -109,7 +109,7 @@ describe('ValidationError', () => {
 
       const suggestions = error.getSuggestions()
 
-      expect(suggestions.some((s) => s.includes('grist_get_records'))).toBe(true)
+      expect(suggestions.some((s) => s.includes('positive integers'))).toBe(true)
     })
 
     it('returns workspaceId suggestions', () => {
@@ -125,7 +125,7 @@ describe('ValidationError', () => {
 
       const suggestions = error.getSuggestions()
 
-      expect(suggestions.some((s) => s.includes('full_schema'))).toBe(true)
+      expect(suggestions.some((s) => s.includes('widget options'))).toBe(true)
     })
 
     it('returns type suggestions', () => {
@@ -141,7 +141,7 @@ describe('ValidationError', () => {
 
       const suggestions = error.getSuggestions()
 
-      expect(suggestions.some((s) => s.includes('grist_help'))).toBe(true)
+      expect(suggestions.some((s) => s.includes('parameter documentation'))).toBe(true)
     })
   })
 

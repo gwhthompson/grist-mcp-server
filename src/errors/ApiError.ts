@@ -50,7 +50,7 @@ export class ApiError extends GristError {
           `- API key doesn't have write permissions (for POST/PUT/DELETE)\n` +
           `- No access to the requested resource\n` +
           `- Resource belongs to a different organization\n\n` +
-          `Try listing accessible documents first with grist_get_documents.`
+          `Try listing accessible documents first with grist_get_workspaces.`
         )
 
       case 404:
@@ -105,7 +105,6 @@ export class ApiError extends GristError {
     switch (this.statusCode) {
       case 400:
         suggestions.push('Check parameter format matches the schema')
-        suggestions.push('Call grist_help for parameter documentation')
         if (this.path.includes('/records')) {
           suggestions.push('Verify record data matches column types')
         }
@@ -118,7 +117,7 @@ export class ApiError extends GristError {
         break
 
       case 403:
-        suggestions.push('Use grist_get_documents to verify access to the document')
+        suggestions.push('Use grist_get_workspaces to verify access to the document')
         suggestions.push('Check that API key has write permissions for this operation')
         if (this.method !== 'GET') {
           suggestions.push('Request editor or owner access from the document owner')
@@ -127,13 +126,15 @@ export class ApiError extends GristError {
 
       case 404:
         if (this.path.includes('/docs/')) {
-          suggestions.push('Use grist_get_documents to find valid document IDs')
+          suggestions.push('Use grist_get_workspaces to find valid document IDs')
         }
         if (this.path.includes('/tables/')) {
-          suggestions.push('Use grist_get_tables to list available tables')
+          suggestions.push('Use grist_get_schema to list available tables')
         }
         if (this.path.includes('/records')) {
-          suggestions.push('Use grist_get_records to verify row IDs exist')
+          suggestions.push(
+            'Inspect the document with grist_get_schema to verify the table and its columns exist'
+          )
         }
         suggestions.push('Resource may have been deleted - check with list operations')
         break
@@ -141,7 +142,9 @@ export class ApiError extends GristError {
       case 429:
         suggestions.push('Wait 60 seconds before retrying')
         suggestions.push('Reduce request frequency')
-        suggestions.push('Use grist_upsert_records to batch multiple operations')
+        suggestions.push(
+          'Use grist_bulk_update_where to compose server-side updates instead of many single-record calls'
+        )
         break
 
       case 500:
@@ -154,7 +157,7 @@ export class ApiError extends GristError {
 
       default:
         suggestions.push('Review error message for details')
-        suggestions.push('Call grist_help for operation documentation')
+        suggestions.push('Review the request path and parameters against the tool input schema')
     }
 
     return suggestions

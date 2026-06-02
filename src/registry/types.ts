@@ -27,7 +27,7 @@ export interface ToolAnnotations extends Omit<MCPToolAnnotations, 'title'> {
 }
 
 /**
- * Structured documentation for grist_help tool.
+ * Structured documentation attached to each tool's `docs` field.
  */
 export interface ToolDocumentation {
   /** Brief description (~500 bytes) */

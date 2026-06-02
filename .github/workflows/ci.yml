@@ -133,11 +133,23 @@ jobs:
       - name: Run Biome linting
         run: npm run lint
 
+      - name: Run strict-mode schema lint
+        run: npm run lint:strict-mode
+
       - name: Run TypeScript type checking
         run: npx tsc --noEmit
 
       - name: Build project
         run: npm run build
+
+      - name: Check generated artifacts are up to date
+        run: |
+          if ! git diff --exit-code -- manifest.json README.md server.json package.json; then
+            echo "::error::Generated artifacts are stale. Run 'npm run build' and commit the result."
+            echo "Tool count + tools table are generated from ALL_TOOLS by scripts/generate.mjs."
+            exit 1
+          fi
+          echo "Generated artifacts are in sync with ALL_TOOLS"
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4

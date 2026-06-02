@@ -89,7 +89,7 @@ describe('NotFoundError', () => {
       expect(message).toContain('Invalid document ID')
       expect(message).toContain('No access permission')
       expect(message).toContain('Next steps:')
-      expect(message).toContain('grist_get_documents')
+      expect(message).toContain('grist_get_workspaces')
     })
 
     it('returns formatted message for table', () => {
@@ -100,7 +100,7 @@ describe('NotFoundError', () => {
       expect(message).toContain("table not found (ID: 'Users')")
       expect(message).toContain('Invalid table ID')
       expect(message).toContain('Table was deleted or renamed')
-      expect(message).toContain('grist_get_tables')
+      expect(message).toContain('grist_get_schema')
     })
 
     it('returns formatted message for workspace', () => {
@@ -119,7 +119,7 @@ describe('NotFoundError', () => {
 
       expect(message).toContain("column not found (ID: 'Email')")
       expect(message).toContain('Wrong table specified')
-      expect(message).toContain('grist_get_tables')
+      expect(message).toContain('grist_get_schema')
     })
 
     it('returns formatted message for record', () => {
@@ -129,7 +129,7 @@ describe('NotFoundError', () => {
 
       expect(message).toContain("record not found (ID: '999')")
       expect(message).toContain('Record was deleted')
-      expect(message).toContain('grist_read_records')
+      expect(message).toContain('grist_get_schema')
     })
 
     it('returns formatted message for organization', () => {
@@ -167,7 +167,7 @@ describe('NotFoundError', () => {
       const suggestions = error.getSuggestions()
 
       expect(suggestions.length).toBeGreaterThan(0)
-      expect(suggestions.some((s) => s.includes('grist_get_documents'))).toBe(true)
+      expect(suggestions.some((s) => s.includes('grist_get_workspaces'))).toBe(true)
       expect(suggestions.some((s) => s.includes('document ID'))).toBe(true)
     })
 
@@ -176,7 +176,7 @@ describe('NotFoundError', () => {
 
       const suggestions = error.getSuggestions()
 
-      expect(suggestions.some((s) => s.includes('grist_get_tables'))).toBe(true)
+      expect(suggestions.some((s) => s.includes('grist_get_schema'))).toBe(true)
     })
 
     it('returns suggestions for workspace', () => {
@@ -192,7 +192,7 @@ describe('NotFoundError', () => {
 
       const suggestions = error.getSuggestions()
 
-      expect(suggestions.some((s) => s.includes('grist_get_tables'))).toBe(true)
+      expect(suggestions.some((s) => s.includes('grist_get_schema'))).toBe(true)
     })
 
     it('returns suggestions for record', () => {
@@ -200,7 +200,7 @@ describe('NotFoundError', () => {
 
       const suggestions = error.getSuggestions()
 
-      expect(suggestions.some((s) => s.includes('grist_read_records'))).toBe(true)
+      expect(suggestions.some((s) => s.includes('grist_get_schema'))).toBe(true)
     })
 
     it('returns suggestions for organization', () => {

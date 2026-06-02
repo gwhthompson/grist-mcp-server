@@ -6,11 +6,6 @@
 
 import { expect } from 'vitest'
 import type { MCPToolResponse } from '../../src/types.js'
-import {
-  isValidColumnId,
-  isValidDocId,
-  isValidTableId
-} from '../../src/utils/identifier-validation.js'
 
 declare module 'vitest' {
   interface Assertion<T = unknown> {
@@ -18,9 +13,6 @@ declare module 'vitest' {
     toHaveErrorResponse(messagePattern?: string | RegExp): T
     toHaveRecordIds(count: number): T
     toHaveRecordsMatching(fields: Record<string, unknown>): T
-    toBeValidDocId(): T
-    toBeValidTableId(): T
-    toBeValidColumnId(): T
     toHaveColumnWithType(colId: string, type: string): T
   }
 
@@ -29,9 +21,6 @@ declare module 'vitest' {
     toHaveErrorResponse(messagePattern?: string | RegExp): unknown
     toHaveRecordIds(count: number): unknown
     toHaveRecordsMatching(fields: Record<string, unknown>): unknown
-    toBeValidDocId(): unknown
-    toBeValidTableId(): unknown
-    toBeValidColumnId(): unknown
     toHaveColumnWithType(colId: string, type: string): unknown
   }
 }
@@ -145,66 +134,6 @@ expect.extend({
         match
           ? `Expected records not to contain ${JSON.stringify(expectedFields)}`
           : `Expected records to contain entry matching ${JSON.stringify(expectedFields)}`
-    }
-  },
-
-  /**
-   * Assert string is a valid Grist document ID
-   *
-   * @example
-   * ```typescript
-   * const docId = await createDocument(...)
-   * expect(docId).toBeValidDocId()
-   * ```
-   */
-  toBeValidDocId(value: string) {
-    const isValid = isValidDocId(value)
-    return {
-      pass: isValid,
-      message: () =>
-        isValid
-          ? `Expected ${value} not to be a valid DocId`
-          : `Expected ${value} to be a valid DocId (22 char Base58, no 0OIl)`
-    }
-  },
-
-  /**
-   * Assert string is a valid Grist table ID
-   *
-   * @example
-   * ```typescript
-   * const tableId = await createTable(...)
-   * expect(tableId).toBeValidTableId()
-   * ```
-   */
-  toBeValidTableId(value: string) {
-    const isValid = isValidTableId(value)
-    return {
-      pass: isValid,
-      message: () =>
-        isValid
-          ? `Expected ${value} not to be a valid TableId`
-          : `Expected ${value} to be a valid TableId (UPPERCASE start, Python identifier)`
-    }
-  },
-
-  /**
-   * Assert string is a valid Grist column ID
-   *
-   * @example
-   * ```typescript
-   * expect('Email').toBeValidColumnId()
-   * expect('gristHelper_Display').not.toBeValidColumnId()
-   * ```
-   */
-  toBeValidColumnId(value: string) {
-    const isValid = isValidColumnId(value)
-    return {
-      pass: isValid,
-      message: () =>
-        isValid
-          ? `Expected ${value} not to be a valid ColumnId`
-          : `Expected ${value} to be a valid ColumnId (Python identifier, no gristHelper_ prefix)`
     }
   },
 

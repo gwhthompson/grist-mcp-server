@@ -6,7 +6,7 @@
 [![License](https://img.shields.io/badge/license-Apache--2.0-green.svg)](LICENSE)
 [![MCP](https://img.shields.io/badge/MCP-1.0-purple.svg)](https://modelcontextprotocol.io)
 
-MCP server for Grist. 11 tools for documents, records, SQL, and pages.
+MCP server for Grist — 4 tools for documents, schema, and records.
 
 **Requires Grist Core v1.7.13 or newer** (April 2026 release). Earlier versions are not supported — the server relies on response shape changes introduced in v1.7.13 (`(Bulk)AddOrUpdateRecord` returned-IDs, `cellFormat=typed` reads). Grist Cloud (`getgrist.com`) is always current.
 
@@ -113,7 +113,7 @@ curl -X POST https://your-worker.workers.dev/mcp \
 <!-- TOOLS_TABLE_START -->
 | Tool | Purpose |
 |------|---------|
-| `grist_get_workspaces` | List and filter workspaces |
+| `grist_get_workspaces` | List workspaces with their documents |
 | `grist_get_schema` | Typed Python schema view (fetchPythonCode + synthesized stubs) |
 | `grist_bulk_update_where` | Write-side composition primitive: filter + update in one call |
 | `grist_create_document` | Create new Grist documents or copy existing ones |
@@ -121,27 +121,25 @@ curl -X POST https://your-worker.workers.dev/mcp \
 
 ## Examples
 
-### Create a database
+### Discover and inspect
 
 ```
-1. grist_get_workspaces → find workspace
-2. grist_create_document → create document
-3. grist_manage_schema → create tables with columns
+1. grist_get_workspaces → find a docId (lists workspaces and their documents)
+2. grist_get_schema(docId) → typed schema view (engine Python + .pyi stubs)
 ```
 
-### Import data
+### Create a document
 
 ```
-1. grist_get_documents → find document
-2. grist_get_tables → check structure
-3. grist_manage_records → upsert data (adds new, updates existing)
+1. grist_get_workspaces → find a workspace
+2. grist_create_document → create a document (returns docId)
 ```
 
-### Query data
+### Conditional bulk update
 
 ```
-1. grist_get_tables → understand schema
-2. grist_query_sql → run SQL with JOINs and aggregations
+1. grist_get_schema(docId) → confirm table and column names
+2. grist_bulk_update_where → filter + update in one call (use dryRun to preview)
 ```
 
 ## Troubleshooting
@@ -162,10 +160,7 @@ npm test  # Docker required - container lifecycle is automatic
 
 ## Documentation
 
-Tool descriptions are concise. Use `grist_help` for details:
-
-- `grist_help({tools: ["grist_manage_records"], only: ["examples"]})`
-- `grist_help({tools: ["grist_query_sql"], only: ["errors"]})`
+Each tool ships its own description, input schema, and examples (returned via MCP `tools/list`).
 
 See [CHANGELOG.md](CHANGELOG.md) for version history.
 

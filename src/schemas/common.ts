@@ -99,7 +99,7 @@ export const TableIdSchema = z
   .describe(
     'Grist table ID: Python identifier starting with uppercase letter or underscore (1-64 chars). Cannot be a Python keyword.'
   )
-  .refine((v) => v.length >= 1 && v.length <= 64, {
+  .refine((v) => v.length > 0 && v.length <= 64, {
     error: 'Table ID must be 1-64 characters'
   })
   .refine((v) => TABLE_ID_RE.test(v), {
@@ -128,7 +128,7 @@ export const ColIdSchema = z
   .describe(
     'Grist column ID: Python identifier, 1-64 chars. Cannot be a Python keyword or start with gristHelper_.'
   )
-  .refine((v) => v.length >= 1 && v.length <= 64, {
+  .refine((v) => v.length > 0 && v.length <= 64, {
     error: 'Column ID must be 1-64 characters'
   })
   .refine((v) => COL_ID_RE.test(v), {
@@ -158,7 +158,7 @@ export const RowIdsSchema = z
       .refine((n) => n > 0, { error: 'row id must be positive' })
   )
   .describe('Array of positive row IDs (1-500 elements)')
-  .refine((arr) => arr.length >= 1 && arr.length <= 500, {
+  .refine((arr) => arr.length > 0 && arr.length <= 500, {
     error: 'rowIds must have between 1 and 500 elements'
   })
 

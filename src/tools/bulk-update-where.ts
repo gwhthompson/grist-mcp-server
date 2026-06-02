@@ -2,9 +2,7 @@
  * grist_bulk_update_where — server-side composition for writes.
  *
  * "For each row in T where P, set fields C" expressed as one tool call.
- * This is the write-side analogue of `grist_query_sql` and the documented
- * Anthropic workaround for the PTC ↔ MCP-connector exclusion: chain
- * compression happens server-side, not in a sandbox the agent owns.
+ * Chain compression happens server-side, not in a sandbox the agent owns.
  *
  * Implementation: filter via REST to find matching row IDs, then apply
  * BulkUpdateRecord. One tool call, two HTTP round trips, regardless of how
@@ -168,7 +166,7 @@ export const BULK_UPDATE_WHERE_TOOL = defineStandardTool<
       }
     ],
     errors: [
-      { error: 'Table not found', solution: 'Verify tableId via grist_get_tables' },
+      { error: 'Table not found', solution: 'Verify tableId via grist_get_schema' },
       {
         error: 'Column not found',
         solution: 'Check column ids via grist_get_schema; case-sensitive Python identifiers'

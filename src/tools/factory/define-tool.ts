@@ -238,9 +238,9 @@ function getLimit(params: unknown): number | undefined {
  *
  * @example
  * ```ts
- * const MANAGE_RECORDS_TOOL = defineBatchTool({
- *   name: 'grist_manage_records',
- *   inputSchema: ManageRecordsSchema,
+ * const BATCH_TOOL = defineBatchTool({
+ *   name: 'grist_batch_operation',
+ *   inputSchema: BatchOperationSchema,
  *   // ... metadata
  *   getOperations: (params) => params.operations,
  *   getDocId: (params) => params.docId,

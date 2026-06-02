@@ -192,7 +192,7 @@ export async function buildColumnRefsMap(
       'column_refs',
       notFound,
       `Columns not found: ${notFound.join(', ')}. ` +
-        `Verify table and column names are correct using grist_get_tables.`
+        `Verify table and column names are correct using grist_get_schema.`
     )
   }
 

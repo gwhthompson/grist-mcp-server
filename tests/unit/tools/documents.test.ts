@@ -104,10 +104,7 @@ describe('grist_create_document', () => {
       })
 
       expect(result.structuredContent.nextSteps).toContain(
-        'Use grist_get_tables with docId="doc123" to see table structure'
-      )
-      expect(result.structuredContent.nextSteps).toContain(
-        "Use grist_manage_schema with action='create_table' to add tables"
+        'Use grist_get_schema with docId="doc123" to inspect its structure'
       )
       expect(
         result.structuredContent.nextSteps.some((s: string) =>

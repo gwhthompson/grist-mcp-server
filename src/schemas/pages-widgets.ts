@@ -1,29 +1,5 @@
 import { z } from 'zod'
-import {
-  DocIdSchema,
-  PagesPaginationSchema,
-  parseJsonString,
-  ResponseFormatSchema,
-  TableIdSchema
-} from './common.js'
-
-/**
- * Schema for grist_get_pages tool
- */
-export const GetPagesSchema = z.strictObject({
-  docId: DocIdSchema,
-  detail_level: z
-    .enum(['summary', 'detailed'])
-    .default('summary')
-    .describe(
-      '"summary": Page names, widget types, tables. ' +
-        '"detailed": + linking info, chart configs, group-by columns'
-    ),
-  ...PagesPaginationSchema.shape,
-  response_format: ResponseFormatSchema.optional().default('markdown')
-})
-
-export type GetPagesInput = z.infer<typeof GetPagesSchema>
+import { DocIdSchema, parseJsonString, ResponseFormatSchema, TableIdSchema } from './common.js'
 
 export type UserWidgetType = 'grid' | 'card' | 'card_list' | 'chart' | 'form' | 'custom'
 export type GristWidgetType = 'record' | 'single' | 'detail' | 'chart' | 'form' | 'custom'

@@ -6,9 +6,10 @@
  */
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import type { WorkspaceId } from '../../../src/types/advanced.js'
+import type { DocId, WorkspaceId } from '../../../src/types/advanced.js'
 import {
   createTestWorkspace,
+  deleteDocument,
   deleteWorkspace,
   getFirstOrg,
   type TestContext
@@ -37,12 +38,30 @@ describe('grist_create_document', () => {
   }, 60000)
 
   afterAll(async () => {
-    // Deleting the workspace cascades to the documents created in it, so a single
-    // delete reclaims everything. Best-effort and logged — a cleanup failure must
-    // not fail the suite (the Docker Grist container is torn down at
-    // globalTeardown regardless).
+    // Empty the workspace FIRST, then delete it. A cascade workspace-delete
+    // (DELETE /workspaces/{id} while it still holds docs) makes the home server call
+    // its own doc-worker to delete each doc's storage; under this boot-key Grist that
+    // internal call returns 503 "Grist is not yet configured", which the home server
+    // surfaces as a 500 and ABORTS the whole delete — leaking the workspace and all
+    // its docs (this was the source of the intermittent teardown leak warning).
+    // Deleting each doc directly (DELETE /docs/{id}) does not hit that path, and an
+    // empty-workspace delete then succeeds. We enumerate the workspace's actual docs
+    // rather than a locally tracked list, because some tests create docs without
+    // capturing the id (an untracked doc would keep the workspace non-empty and the
+    // cascade-delete would 503 again). Best-effort + logged — a cleanup failure must
+    // not fail the suite (the container is torn down at globalTeardown regardless).
     const client = apiContext.client
     if (client && testWorkspaceId) {
+      try {
+        const workspace = await client.get<{ docs?: Array<{ id: string }> }>(
+          `/workspaces/${testWorkspaceId}`
+        )
+        for (const doc of workspace.docs ?? []) {
+          await deleteDocument(client, doc.id as DocId)
+        }
+      } catch (err) {
+        console.warn(`afterAll: could not empty workspace ${testWorkspaceId}:`, err)
+      }
       try {
         await deleteWorkspace(client, testWorkspaceId as WorkspaceId)
       } catch (err) {

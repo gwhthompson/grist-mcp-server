@@ -9,35 +9,16 @@ GRIST_REPO="https://raw.githubusercontent.com/gristlabs/grist-core/${GRIST_TAG}"
 VENDOR_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/src/vendor/grist-core"
 
 # Parallel arrays — bash 3.2 compatible (macOS ships bash 3.2 at /bin/bash).
+# Only the vendored files with a live relationship are kept + drift-checked:
+#   GristData.ts      — imported by src/schemas/cell-codecs.ts (GristObjCode/CellValue)
+#   formula_prompt.py — ported to src/services/python-emit/column-type.ts (golden-tested)
 FILES=(
-  objtypes.ts
   GristData.ts
-  useractions.py
   formula_prompt.py
-  DocActions.ts
-  gristTypes.ts
-  schema.ts
-  ApiError.ts
-  roles.ts
-  Triggers.ts
-  DocApiTypes.ts
-  TableOperations.ts
-  TableOperationsImpl.ts
 )
 UPSTREAM_PATHS=(
-  app/plugin/objtypes.ts
   app/plugin/GristData.ts
-  sandbox/grist/useractions.py
   sandbox/grist/formula_prompt.py
-  app/common/DocActions.ts
-  app/common/gristTypes.ts
-  app/common/schema.ts
-  app/common/ApiError.ts
-  app/common/roles.ts
-  app/common/Triggers.ts
-  app/plugin/DocApiTypes.ts
-  app/plugin/TableOperations.ts
-  app/plugin/TableOperationsImpl.ts
 )
 
 tmpdir=$(mktemp -d)

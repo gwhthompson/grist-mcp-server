@@ -26,16 +26,20 @@ let resourceCounter = 0
  * Generate a unique resource name for test isolation.
  *
  * Combines:
+ * - Per-run id (GRIST_TEST_RUN_ID, set from globalSetup) — lets the teardown
+ *   leak detector attribute a surviving resource to this run; absent for unit tests
  * - Worker thread ID (isolation across parallel workers)
  * - Timestamp (isolation across time)
  * - Counter (isolation within same millisecond)
  *
  * @example
- * uniqueResourceName('Workspace') // => "Workspace_w3_1702745123456_1"
+ * uniqueResourceName('Workspace') // => "Workspace_run1a2b_w3_1702745123456_1"
  */
 export function uniqueResourceName(prefix: string): string {
   const workerId = threadId ?? 0
-  return `${prefix}_w${workerId}_${Date.now()}_${++resourceCounter}`
+  const runId = process.env.GRIST_TEST_RUN_ID
+  const runTag = runId ? `${runId}_` : ''
+  return `${prefix}_${runTag}w${workerId}_${Date.now()}_${++resourceCounter}`
 }
 
 // =============================================================================

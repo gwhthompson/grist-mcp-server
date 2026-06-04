@@ -16,6 +16,7 @@ import './helpers/custom-matchers.js'
 // Inject values provided by globalSetup
 const apiKey = inject('GRIST_API_KEY')
 const baseUrl = inject('GRIST_BASE_URL')
+const runId = inject('GRIST_TEST_RUN_ID')
 
 // Set environment variables for tests
 if (apiKey) {
@@ -23,6 +24,11 @@ if (apiKey) {
 }
 if (baseUrl) {
   process.env.GRIST_URL = baseUrl
+}
+// Per-run id used by uniqueResourceName to tag test-created resources, so the
+// teardown leak detector can attribute a surviving workspace to this run.
+if (runId) {
+  process.env.GRIST_TEST_RUN_ID = runId
 }
 
 beforeAll(() => {

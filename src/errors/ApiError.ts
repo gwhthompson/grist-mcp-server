@@ -143,7 +143,7 @@ export class ApiError extends GristError {
         suggestions.push('Wait 60 seconds before retrying')
         suggestions.push('Reduce request frequency')
         suggestions.push(
-          'Use grist_bulk_update_where to compose server-side updates instead of many single-record calls'
+          'Use grist_apply_spec op:"update_where" to compose a server-side conditional update instead of many single-record calls'
         )
         break
 

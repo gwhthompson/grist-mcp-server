@@ -45,7 +45,7 @@ export default defineConfig({
       thresholds: {
         // Coverage target: 90%+ (per CLAUDE.md)
         // Current: ~61%, raising incrementally as tests are added
-        // Priority gaps: src/services/declarative-layout/executor.ts, src/tools/*.ts
+        // Priority gaps: src/tools/*.ts (esp. apply-spec validate/display/undo paths)
         lines: 61,
         functions: 65,
         branches: 50,

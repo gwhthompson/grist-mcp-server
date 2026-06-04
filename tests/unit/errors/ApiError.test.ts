@@ -296,7 +296,7 @@ describe('ApiError', () => {
 
       expect(suggestions).toContain('Wait 60 seconds before retrying')
       expect(suggestions).toContain(
-        'Use grist_bulk_update_where to compose server-side updates instead of many single-record calls'
+        'Use grist_apply_spec op:"update_where" to compose a server-side conditional update instead of many single-record calls'
       )
     })
 

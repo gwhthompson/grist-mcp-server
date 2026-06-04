@@ -287,34 +287,43 @@ export function decodeFromApi(value: unknown, columnType?: string): unknown {
 
   // Structural: wire-format markers
   if (Array.isArray(value) && value.length > 0) {
-    const marker = value[0]
-    if (marker === GristObjCode.List) {
-      return value.slice(1)
-    }
-    if (marker === GristObjCode.LookUp && value.length >= 2) {
-      return Array.isArray(value[1]) ? value[1] : [value[1]]
-    }
-    if (
-      marker === GristObjCode.Reference &&
-      value.length === 3 &&
-      typeof value[1] === 'string' &&
-      typeof value[2] === 'number'
-    ) {
-      return value[2]
-    }
-    if (
-      marker === GristObjCode.ReferenceList &&
-      value.length === 3 &&
-      typeof value[1] === 'string' &&
-      Array.isArray(value[2])
-    ) {
-      return value[2]
-    }
-    if (marker === GristObjCode.Dict && value.length === 2 && typeof value[1] === 'object') {
-      return value[1]
-    }
+    return decodeMarkerArray(value)
   }
 
+  return value
+}
+
+/**
+ * Decode a non-empty wire array by its leading GristObjCode marker.
+ * Unrecognized or malformed markers fall through to the array unchanged.
+ */
+function decodeMarkerArray(value: unknown[]): unknown {
+  const marker = value[0]
+  if (marker === GristObjCode.List) {
+    return value.slice(1)
+  }
+  if (marker === GristObjCode.LookUp && value.length >= 2) {
+    return Array.isArray(value[1]) ? value[1] : [value[1]]
+  }
+  if (
+    marker === GristObjCode.Reference &&
+    value.length === 3 &&
+    typeof value[1] === 'string' &&
+    typeof value[2] === 'number'
+  ) {
+    return value[2]
+  }
+  if (
+    marker === GristObjCode.ReferenceList &&
+    value.length === 3 &&
+    typeof value[1] === 'string' &&
+    Array.isArray(value[2])
+  ) {
+    return value[2]
+  }
+  if (marker === GristObjCode.Dict && value.length === 2 && typeof value[1] === 'object') {
+    return value[1]
+  }
   return value
 }
 

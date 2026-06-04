@@ -1,10 +1,10 @@
 import { describe, expect, it } from 'vitest'
+import { encodeChecked } from '../../../src/schemas/cell-codecs.js'
 import {
   buildAddColumnAction,
   buildAddTableAction,
   buildBulkAddRecordAction,
   buildBulkRemoveRecordAction,
-  buildBulkUpdateRecordAction,
   buildModifyColumnAction,
   buildRemoveColumnAction,
   buildRemoveTableAction,
@@ -13,6 +13,16 @@ import {
 } from '../../../src/services/action-builder.js'
 import { serializeUserAction } from '../../../src/services/action-serializer.js'
 import { toColId, toRowId, toTableId } from '../../../src/types/advanced.js'
+
+// buildBulkAddRecordAction demands EncodedFields[] — records must come through encodeChecked (the
+// sole minter), never a bare literal. Mirror real usage: validate+encode against the column types.
+const CONTACT_TYPES = new Map([
+  ['Name', 'Text'],
+  ['Email', 'Text'],
+  ['Age', 'Numeric']
+])
+const enc = (record: Record<string, unknown>, tableId = 'Contacts') =>
+  encodeChecked(record, CONTACT_TYPES, tableId)
 
 describe('buildAddColumnAction', () => {
   it('builds action with correct structure', () => {
@@ -182,8 +192,8 @@ describe('buildAddTableAction', () => {
 describe('buildBulkAddRecordAction', () => {
   it('builds action with correct structure', () => {
     const action = buildBulkAddRecordAction(toTableId('Contacts'), [
-      { Name: 'John', Email: 'john@example.com' },
-      { Name: 'Jane', Email: 'jane@example.com' }
+      enc({ Name: 'John', Email: 'john@example.com' }),
+      enc({ Name: 'Jane', Email: 'jane@example.com' })
     ])
 
     expect(action.action).toBe('BulkAddRecord')
@@ -195,35 +205,27 @@ describe('buildBulkAddRecordAction', () => {
     })
   })
 
+  it('unions columns across heterogeneous records — never drops a later record’s column', () => {
+    // Regression: previously keyed off records[0] only, silently dropping Age (verified live).
+    const action = buildBulkAddRecordAction(toTableId('Contacts'), [
+      enc({ Name: 'John' }),
+      enc({ Name: 'Jane', Age: 30 })
+    ])
+
+    expect(action.columns).toEqual({
+      Name: ['John', 'Jane'],
+      Age: [null, 30] // null-fill for the new row that omitted Age is correct (empty cell)
+    })
+  })
+
   it('serializes to tuple format correctly', () => {
-    const action = buildBulkAddRecordAction(toTableId('Test'), [{ Name: 'Test' }])
+    const action = buildBulkAddRecordAction(toTableId('Test'), [enc({ Name: 'Test' }, 'Test')])
 
     const tuple = serializeUserAction(action)
     expect(tuple[0]).toBe('BulkAddRecord')
     expect(tuple[1]).toBe('Test')
     expect(tuple[2]).toEqual([null])
     expect(tuple[3]).toEqual({ Name: ['Test'] })
-  })
-})
-
-describe('buildBulkUpdateRecordAction', () => {
-  it('builds action with correct structure', () => {
-    const action = buildBulkUpdateRecordAction(toTableId('Contacts'), [toRowId(1), toRowId(2)], {
-      Status: 'Active'
-    })
-
-    expect(action.action).toBe('BulkUpdateRecord')
-    expect(action.tableId).toBe('Contacts')
-    expect(action.rowIds).toEqual([1, 2])
-    expect(action.columns).toEqual({ Status: ['Active', 'Active'] })
-  })
-
-  it('serializes to tuple format correctly', () => {
-    const action = buildBulkUpdateRecordAction(toTableId('Test'), [toRowId(1)], { Name: 'Updated' })
-
-    const tuple = serializeUserAction(action)
-    expect(tuple[0]).toBe('BulkUpdateRecord')
-    expect(tuple[1]).toBe('Test')
   })
 })
 

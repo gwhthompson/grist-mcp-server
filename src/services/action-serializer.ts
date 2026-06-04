@@ -32,6 +32,14 @@ export function serializeUserAction(action: UserActionObject): UserActionTuple {
       return ['BulkUpdateRecord', action.tableId, action.rowIds, action.columns]
     case 'BulkRemoveRecord':
       return ['BulkRemoveRecord', action.tableId, action.rowIds]
+    case 'BulkAddOrUpdateRecord':
+      return [
+        'BulkAddOrUpdateRecord',
+        action.tableId,
+        action.require,
+        action.fields,
+        action.options
+      ]
     case 'UpdateRecord':
       return ['UpdateRecord', action.tableId, action.rowId, action.fields]
     case 'AddRecord':
@@ -72,8 +80,8 @@ export function serializeUserAction(action: UserActionObject): UserActionTuple {
         action.tableRef,
         action.viewRef,
         action.widgetType,
-        action.visibleCols,
-        action.title
+        action.groupbyColRefs,
+        action.tableId
       ]
 
     // Metadata table updates - serializes to 'UpdateRecord' for Grist API

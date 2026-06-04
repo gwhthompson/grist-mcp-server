@@ -4,22 +4,24 @@ import type {
   AddColumnAction,
   AddHiddenColumnAction,
   AddTableAction,
+  BulkAddOrUpdateRecordAction,
   BulkAddRecordAction,
   BulkColValues,
   BulkRemoveRecordAction,
-  BulkUpdateRecordAction,
-  CellValue,
   ColumnDefinition,
   ColumnInfo,
+  CreateViewSectionAction,
+  EncodedFields,
+  HomogeneousCols,
   ModifyColumnAction,
   RemoveColumnAction,
   RemoveTableAction,
   RenameColumnAction,
   RenameTableAction,
   SetDisplayFormulaAction,
-  UpdateMetadataAction
+  UpdateMetadataAction,
+  UpsertOptions
 } from '../types.js'
-import { isNonEmpty } from '../utils/array-helpers.js'
 import { isReferenceType } from './column-resolver.js'
 import { validateAndSerializeWidgetOptions } from './widget-options-validator.js'
 
@@ -27,7 +29,11 @@ function isRecordLike(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-export type GristRecordData = Record<string, CellValue>
+/**
+ * One record's wire fields, type-validated + encoded by `encodeChecked` (FM4 brand). Demanding the
+ * brand here means a bare literal map cannot be inserted without routing through the validator.
+ */
+export type GristRecordData = EncodedFields
 
 /** Builds a BulkAddRecord action for inserting multiple records. */
 export function buildBulkAddRecordAction(
@@ -37,36 +43,17 @@ export function buildBulkAddRecordAction(
   const rowIds = records.map(() => null)
   const columns: BulkColValues = {}
 
-  if (isNonEmpty(records)) {
-    const colNames = Object.keys(records[0])
-    for (const colId of colNames) {
-      columns[colId] = records.map((r) => r[colId] ?? null)
-    }
+  // Union the keys across ALL records — NOT just records[0]. A heterogeneous add batch
+  // (e.g. [{Name}, {Name, Age}]) must keep every named column or later records silently
+  // lose data. null-fill is correct here because these are NEW rows (absent = empty),
+  // mirroring grist-core TableOperationsImpl.convertToBulkColValues. Verified live 2026-06-02.
+  const colNames = [...new Set(records.flatMap((r) => Object.keys(r)))]
+  for (const colId of colNames) {
+    columns[colId] = records.map((r) => r[colId] ?? null)
   }
 
   return {
     action: 'BulkAddRecord',
-    tableId,
-    rowIds,
-    columns
-  }
-}
-
-/** Builds a BulkUpdateRecord action for updating multiple records. */
-export function buildBulkUpdateRecordAction(
-  tableId: TableId,
-  rowIds: RowId[],
-  updates: Partial<GristRecordData>
-): BulkUpdateRecordAction {
-  const columns: BulkColValues = {}
-
-  for (const colId of Object.keys(updates)) {
-    const value = updates[colId]
-    columns[colId] = rowIds.map(() => value ?? null)
-  }
-
-  return {
-    action: 'BulkUpdateRecord',
     tableId,
     rowIds,
     columns
@@ -82,6 +69,29 @@ export function buildBulkRemoveRecordAction(
     action: 'BulkRemoveRecord',
     tableId,
     rowIds
+  }
+}
+
+/**
+ * Builds a BulkAddOrUpdateRecord action (keyed upsert). `require` and `fields` are
+ * `HomogeneousCols` — rectangular column maps minted only by record-grouping's `homogeneous()`,
+ * so a ragged batch (which would inject a fabricated `null` and silently blank an unnamed column)
+ * cannot be passed here at all. Row i matches on `require[col][i]` and writes `fields[col][i]`.
+ * `options.on_many` defaults to `none` (no-op when a key matches multiple rows). Verified live
+ * against Grist v1.7.13 — retValue carries `{ addRecordIds, updateRecordIds }`.
+ */
+export function buildBulkAddOrUpdateRecordAction(
+  tableId: TableId,
+  require: HomogeneousCols,
+  fields: HomogeneousCols,
+  options: UpsertOptions = {}
+): BulkAddOrUpdateRecordAction {
+  return {
+    action: 'BulkAddOrUpdateRecord',
+    tableId,
+    require,
+    fields,
+    options
   }
 }
 
@@ -372,6 +382,40 @@ export function buildUpdateColumnMetadataAction(
     rowId: colRef,
     updates
   }
+}
+
+/**
+ * Build an UpdateMetadata action against any metadata table (e.g. `_grist_Views` for name/layoutSpec,
+ * `_grist_Views_section` for title, `_grist_Pages` for pagePos). Serializes to UpdateRecord on the
+ * named meta table. Generalizes buildUpdateColumnMetadataAction (which hardcodes `_grist_Tables_column`).
+ */
+export function buildUpdateMetadataAction(
+  metaTableId: string,
+  rowId: number,
+  updates: Record<string, unknown>
+): UpdateMetadataAction {
+  return { action: 'UpdateMetadata', metaTableId, rowId, updates }
+}
+
+/**
+ * Build a CreateViewSection action — one widget on a page.
+ *   - tableRef: the _grist_Tables rowId the widget shows. MUST be real (≥1); a 0/falsy ref makes the
+ *     engine auto-create a stray raw table named `tableId` (live-verified gotcha), never what we want.
+ *   - viewRef: 0 also creates the page (doAddView); a real rowId adds the section to that existing page.
+ *   - groupbyColRefs: null for a plain section (summary grouping is out of scope here).
+ *   - tableId: the fallback auto-create name — only consulted when tableRef is 0. Pass the real tableId
+ *     for honesty; it is ignored on the normal (real tableRef) path. Section TITLE is NOT set here
+ *     (engine hardcodes ''); set it with a follow-up UpdateMetadata on _grist_Views_section.
+ * Returns {tableRef, viewRef, sectionRef} in the /apply retValue.
+ */
+export function buildCreateViewSectionAction(
+  tableRef: number,
+  viewRef: number,
+  widgetType: string,
+  groupbyColRefs: number[] | null,
+  tableId: string | null
+): CreateViewSectionAction {
+  return { action: 'CreateViewSection', tableRef, viewRef, widgetType, groupbyColRefs, tableId }
 }
 
 /** Builds a SetDisplayFormula action for setting a display formula on a column. */

@@ -136,6 +136,9 @@ jobs:
       - name: Run strict-mode schema lint
         run: npm run lint:strict-mode
 
+      - name: Run brand-cast lint (HomogeneousCols + EncodedFields)
+        run: npm run lint:brands
+
       - name: Run TypeScript type checking
         run: npx tsc --noEmit
 

@@ -9,9 +9,17 @@ import { describe, expect, it } from 'vitest'
 import type { ApplyResponse } from '../../../src/types.js'
 import {
   ApplyResponseValidationError,
+  assertRetValueEnvelope,
   extractFirstRetValue,
   validateRetValues
 } from '../../../src/validators/apply-response.js'
+
+const envelope = (retValues: unknown[]): ApplyResponse => ({
+  actionNum: 1,
+  actionHash: 'h',
+  retValues,
+  isModification: true
+})
 
 // =============================================================================
 // ApplyResponseValidationError
@@ -34,6 +42,55 @@ describe('ApplyResponseValidationError', () => {
   it('is an instance of Error', () => {
     const error = new ApplyResponseValidationError('Test error')
     expect(error).toBeInstanceOf(Error)
+  })
+})
+
+// =============================================================================
+// assertRetValueEnvelope — chokepoint gate (arity + uniform error-key + shape)
+// Shapes mirror the real wire (reference-apply-response-wire, probed 2026-06-02).
+// =============================================================================
+
+describe('assertRetValueEnvelope', () => {
+  it('passes BulkAddRecord rowId array', () => {
+    expect(() => assertRetValueEnvelope(envelope([[1, 2, 3]]), ['BulkAddRecord'])).not.toThrow()
+  })
+
+  it('passes BulkAddOrUpdateRecord upsert object', () => {
+    const ok = envelope([{ recordIds: [[1]], addRecordIds: [], updateRecordIds: [[1]] }])
+    expect(() => assertRetValueEnvelope(ok, ['BulkAddOrUpdateRecord'])).not.toThrow()
+  })
+
+  it('passes null-returning actions (update/remove) on arity alone', () => {
+    expect(() => assertRetValueEnvelope(envelope([null]), ['BulkUpdateRecord'])).not.toThrow()
+    expect(() => assertRetValueEnvelope(envelope([null]), ['BulkRemoveRecord'])).not.toThrow()
+  })
+
+  it('throws on arity mismatch (one retValue per submitted action)', () => {
+    expect(() =>
+      assertRetValueEnvelope(envelope([null]), ['BulkUpdateRecord', 'BulkUpdateRecord'])
+    ).toThrow(ApplyResponseValidationError)
+  })
+
+  it('throws on an embedded {error} for ANY action (uniform, not just the old 4)', () => {
+    const bad = envelope([{ error: 'boom' }])
+    expect(() => assertRetValueEnvelope(bad, ['BulkRemoveRecord'])).toThrow('action 1 failed')
+  })
+
+  it('throws when a record-add returns the wrong shape (serialization regression)', () => {
+    expect(() => assertRetValueEnvelope(envelope([{ nope: 1 }]), ['BulkAddRecord'])).toThrow(
+      ApplyResponseValidationError
+    )
+  })
+
+  it('throws when an upsert returns a non-upsert object', () => {
+    expect(() => assertRetValueEnvelope(envelope([[1, 2]]), ['BulkAddOrUpdateRecord'])).toThrow(
+      ApplyResponseValidationError
+    )
+  })
+
+  it('returns the validated retValues for downstream reads', () => {
+    const ret = assertRetValueEnvelope(envelope([{ colRef: 7, colId: 'X' }]), ['AddColumn'])
+    expect((ret[0] as { colRef: number }).colRef).toBe(7)
   })
 })
 

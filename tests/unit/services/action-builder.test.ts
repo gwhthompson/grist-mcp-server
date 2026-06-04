@@ -3,13 +3,13 @@
  */
 
 import { describe, expect, it } from 'vitest'
+import { encodeChecked } from '../../../src/schemas/cell-codecs.js'
 import {
   buildAddColumnAction,
   buildAddHiddenColumnAction,
   buildAddTableAction,
   buildBulkAddRecordAction,
   buildBulkRemoveRecordAction,
-  buildBulkUpdateRecordAction,
   buildModifyColumnAction,
   buildRemoveColumnAction,
   buildRemoveTableAction,
@@ -20,10 +20,23 @@ import {
 } from '../../../src/services/action-builder.js'
 import type { ColId, RowId, TableId } from '../../../src/types/advanced.js'
 
+// buildBulkAddRecordAction demands EncodedFields[] — records must come through encodeChecked (the
+// sole minter), never a bare literal. These tests exercise the builder's transpose/null-fill, so the
+// types just need to match the live pipeline: ChoiceList values get L-wrapped before the transpose.
+const TYPES = new Map<string, string>([
+  ['Name', 'Text'],
+  ['Price', 'Numeric'],
+  ['Description', 'Text'],
+  ['InStock', 'Bool'],
+  ['Title', 'Text'],
+  ['Tags', 'ChoiceList']
+])
+const enc = (record: Record<string, unknown>) => encodeChecked(record, TYPES, 'T')
+
 describe('buildBulkAddRecordAction', () => {
   it('builds action with single record', () => {
     const action = buildBulkAddRecordAction('Products' as TableId, [
-      { Name: 'Widget', Price: 29.99 }
+      enc({ Name: 'Widget', Price: 29.99 })
     ])
 
     expect(action.action).toBe('BulkAddRecord')
@@ -37,9 +50,9 @@ describe('buildBulkAddRecordAction', () => {
 
   it('builds action with multiple records', () => {
     const action = buildBulkAddRecordAction('Products' as TableId, [
-      { Name: 'Widget', Price: 29.99 },
-      { Name: 'Gadget', Price: 49.99 },
-      { Name: 'Gizmo', Price: 19.99 }
+      enc({ Name: 'Widget', Price: 29.99 }),
+      enc({ Name: 'Gadget', Price: 49.99 }),
+      enc({ Name: 'Gizmo', Price: 19.99 })
     ])
 
     expect(action.rowIds).toHaveLength(3)
@@ -49,7 +62,7 @@ describe('buildBulkAddRecordAction', () => {
 
   it('handles null values', () => {
     const action = buildBulkAddRecordAction('Products' as TableId, [
-      { Name: 'Widget', Description: null }
+      enc({ Name: 'Widget', Description: null })
     ])
 
     expect(action.columns.Name).toEqual(['Widget'])
@@ -58,8 +71,8 @@ describe('buildBulkAddRecordAction', () => {
 
   it('handles missing values as null', () => {
     const action = buildBulkAddRecordAction('Products' as TableId, [
-      { Name: 'Widget', Price: 29.99 },
-      { Name: 'Gadget' } // Missing Price
+      enc({ Name: 'Widget', Price: 29.99 }),
+      enc({ Name: 'Gadget' }) // Missing Price
     ])
 
     expect(action.columns.Price).toEqual([29.99, null])
@@ -74,59 +87,24 @@ describe('buildBulkAddRecordAction', () => {
 
   it('handles array values (ChoiceList/RefList)', () => {
     const action = buildBulkAddRecordAction('Tasks' as TableId, [
-      { Title: 'Task 1', Tags: ['urgent', 'bug'] },
-      { Title: 'Task 2', Tags: ['feature'] }
+      enc({ Title: 'Task 1', Tags: ['urgent', 'bug'] }),
+      enc({ Title: 'Task 2', Tags: ['feature'] })
     ])
 
-    expect(action.columns.Tags).toEqual([['urgent', 'bug'], ['feature']])
+    // encodeChecked L-wraps ChoiceList values (['L', ...]) before the builder transposes them.
+    expect(action.columns.Tags).toEqual([
+      ['L', 'urgent', 'bug'],
+      ['L', 'feature']
+    ])
   })
 
   it('handles boolean values', () => {
     const action = buildBulkAddRecordAction('Products' as TableId, [
-      { Name: 'Widget', InStock: true },
-      { Name: 'Gadget', InStock: false }
+      enc({ Name: 'Widget', InStock: true }),
+      enc({ Name: 'Gadget', InStock: false })
     ])
 
     expect(action.columns.InStock).toEqual([true, false])
-  })
-})
-
-describe('buildBulkUpdateRecordAction', () => {
-  it('builds action with single field update', () => {
-    const action = buildBulkUpdateRecordAction('Products' as TableId, [1, 2] as RowId[], {
-      Status: 'Active'
-    })
-
-    expect(action.action).toBe('BulkUpdateRecord')
-    expect(action.tableId).toBe('Products')
-    expect(action.rowIds).toEqual([1, 2])
-    expect(action.columns).toEqual({
-      Status: ['Active', 'Active']
-    })
-  })
-
-  it('builds action with multiple field updates', () => {
-    const action = buildBulkUpdateRecordAction('Products' as TableId, [1, 2, 3] as RowId[], {
-      Status: 'Done',
-      Priority: 1
-    })
-
-    expect(action.columns.Status).toEqual(['Done', 'Done', 'Done'])
-    expect(action.columns.Priority).toEqual([1, 1, 1])
-  })
-
-  it('handles null update values', () => {
-    const action = buildBulkUpdateRecordAction('Products' as TableId, [1] as RowId[], {
-      Description: null
-    })
-
-    expect(action.columns.Description).toEqual([null])
-  })
-
-  it('handles empty updates', () => {
-    const action = buildBulkUpdateRecordAction('Products' as TableId, [1, 2] as RowId[], {})
-
-    expect(action.columns).toEqual({})
   })
 })
 

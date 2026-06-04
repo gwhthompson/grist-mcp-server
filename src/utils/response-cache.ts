@@ -1,6 +1,5 @@
 // TTL-based cache for read operations with automatic expiration
 import { sharedLogger } from './logger.js'
-import { isWorkersRuntime } from './runtime.js'
 
 interface CacheEntry<T> {
   value: T
@@ -123,11 +122,6 @@ export class ResponseCache<T = unknown> {
 
   private startCleanup(): void {
     if (this.cleanupTimer) {
-      return
-    }
-
-    // Skip timer in Workers - stateless runtime creates fresh instances per request
-    if (isWorkersRuntime()) {
       return
     }
 

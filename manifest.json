@@ -98,8 +98,8 @@
       "description": "Typed filter/select/sort/paginate read of table records"
     },
     {
-      "name": "grist_bulk_update_where",
-      "description": "Write-side composition primitive: filter + update in one call"
+      "name": "grist_apply_spec",
+      "description": "The write/validate primitive: declarative spec → atomic applies, engine-validated, reversible"
     },
     {
       "name": "grist_create_document",

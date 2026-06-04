@@ -74,10 +74,6 @@ yarn-error.log*
 .npm/
 .eslintcache
 
-# Wrangler (Cloudflare Workers dev artifacts)
-.wrangler/
-wrangler.jsonc
-
 # Vite build config (not needed at runtime)
 vite.config.ts
 

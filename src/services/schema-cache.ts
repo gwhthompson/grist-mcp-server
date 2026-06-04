@@ -1,6 +1,5 @@
 import type { DocId, TableId } from '../types/advanced.js'
 import type { SQLQueryResponse } from '../types.js'
-import { isWorkersRuntime } from '../utils/runtime.js'
 import type { GristClient } from './grist-client.js'
 
 /** Column metadata as returned by Grist API. */
@@ -327,11 +326,6 @@ export class SchemaCache implements ISchemaCache {
   }
 
   private startAutoCleanup(): void {
-    // Skip timer in Workers - stateless runtime creates fresh instances per request
-    if (isWorkersRuntime()) {
-      return
-    }
-
     this.cleanupTimer = setInterval(() => {
       this.pruneExpired()
     }, 60000)

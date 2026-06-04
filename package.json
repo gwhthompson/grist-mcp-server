@@ -31,14 +31,12 @@
     "lint": "biome check .",
     "lint:strict-mode": "tsx scripts/lint-strict-mode-schemas.ts",
     "lint:vendor": "bash scripts/check-vendor-drift.sh",
+    "lint:brands": "bash scripts/check-brand-casts.sh",
     "pack": "npx @anthropic-ai/mcpb@2.0.1 pack",
     "pack:validate": "npx @anthropic-ai/mcpb@2.0.1 validate .",
     "bundle:vite": "vite build",
     "bundle": "npm run build && npm run bundle:vite && npm run pack",
-    "prepare": "husky || true",
-    "worker:dev": "wrangler dev",
-    "worker:deploy": "wrangler deploy",
-    "worker:types": "wrangler types"
+    "prepare": "husky || true"
   },
   "keywords": [
     "mcp",
@@ -59,17 +57,13 @@
   },
   "devDependencies": {
     "@biomejs/biome": "^2.3.10",
-    "@cloudflare/workers-types": "^4.20251225.0",
     "@types/node": "^25.0.3",
     "@vitest/coverage-v8": "^4.0.16",
     "@vitest/ui": "^4.0.15",
-    "agents": "^0.3.0",
-    "dotenv-cli": "^11.0.0",
     "husky": "^9.1.7",
     "tsx": "^4.21.0",
     "typescript": "^5.7.2",
     "vite": "^7.3.0",
-    "vitest": "^4.0.15",
-    "wrangler": "^4.0.0"
+    "vitest": "^4.0.15"
   }
 }

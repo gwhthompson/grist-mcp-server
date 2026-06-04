@@ -2,8 +2,10 @@ import { describe, expect, it } from 'vitest'
 import {
   decodeFromApi,
   decodeRecordFromApi,
+  encodeChecked,
   encodeForApi,
-  encodeRecordForApi
+  resolveColumnType,
+  validateForColumn
 } from '../../../src/schemas/cell-codecs.js'
 
 describe('decodeFromApi — structural-only (no columnType)', () => {
@@ -160,19 +162,111 @@ describe('encodeForApi', () => {
   })
 })
 
-describe('encodeRecordForApi', () => {
-  it('encodes each field with its column type', () => {
-    const columnTypes = new Map([
-      ['Name', 'Text'],
-      ['Tags', 'ChoiceList'],
-      ['Owner', 'Ref:Users']
-    ])
-    expect(
-      encodeRecordForApi({ Name: 'Acme', Tags: ['urgent', 'new'], Owner: 5 }, columnTypes)
-    ).toEqual({
+describe('encodeChecked — validate + encode + brand (FM4)', () => {
+  const types = new Map([
+    ['Name', 'Text'],
+    ['Tags', 'ChoiceList'],
+    ['Owner', 'Ref:Users'],
+    ['Age', 'Numeric']
+  ])
+
+  it('encodes each field with its column type (list marker, ref number)', () => {
+    expect(encodeChecked({ Name: 'Acme', Tags: ['urgent', 'new'], Owner: 5 }, types, 'T')).toEqual({
       Name: 'Acme',
       Tags: ['L', 'urgent', 'new'],
       Owner: 5
     })
+  })
+
+  it('THROWS on an unknown column (typo) instead of silently defaulting to Text', () => {
+    expect(() => encodeChecked({ Naem: 'Acme' }, types, 'Contacts')).toThrow(
+      /does not exist in table "Contacts"/
+    )
+  })
+
+  it('lets the live-confirmed coerced values through (engine parser is permissive)', () => {
+    // Live probe: "$5","1,234","0x1F" all coerce on write — must NOT reject.
+    expect(() => encodeChecked({ Age: '1,234' }, types, 'T')).not.toThrow()
+    expect(() => encodeChecked({ Age: '$5' }, types, 'T')).not.toThrow()
+    expect(() => encodeChecked({ Age: '' }, types, 'T')).not.toThrow()
+  })
+
+  it('rejects a digitless string into Numeric (the silent-AltText bug)', () => {
+    expect(() => encodeChecked({ Age: 'banana' }, types, 'T')).toThrow(
+      /no digits and is not a number/
+    )
+  })
+})
+
+describe('validateForColumn — reject-rules locked to the live probe', () => {
+  it('Numeric/Int: rejects only digitless strings; coerced strings pass', () => {
+    expect(() => validateForColumn('n', 'banana', 'Numeric')).toThrow()
+    expect(() => validateForColumn('n', 'Infinity', 'Numeric')).toThrow() // digitless → AltText/null
+    expect(() => validateForColumn('n', '123', 'Numeric')).not.toThrow()
+    expect(() => validateForColumn('n', '$5', 'Numeric')).not.toThrow()
+    expect(() => validateForColumn('n', '1,234', 'Int')).not.toThrow()
+    expect(() => validateForColumn('n', 42, 'Int')).not.toThrow()
+    expect(() => validateForColumn('n', '', 'Numeric')).not.toThrow()
+    expect(() => validateForColumn('n', null, 'Numeric')).not.toThrow()
+  })
+
+  it('Int: rejects 32-bit overflow numbers (silent AltText), allows floats (truncated)', () => {
+    expect(() => validateForColumn('i', 2_147_483_648, 'Int')).toThrow(/32-bit/)
+    expect(() => validateForColumn('i', -2_147_483_649, 'Int')).toThrow(/32-bit/)
+    expect(() => validateForColumn('i', 2_147_483_647, 'Int')).not.toThrow()
+    expect(() => validateForColumn('i', 3.7, 'Int')).not.toThrow() // engine truncates → 3
+  })
+
+  it('Bool: rejects unrecognized strings; recognized words + numbers pass', () => {
+    expect(() => validateForColumn('b', 'banana', 'Bool')).toThrow()
+    expect(() => validateForColumn('b', 'on', 'Bool')).toThrow() // live: "on" → AltText
+    expect(() => validateForColumn('b', 'yes', 'Bool')).not.toThrow()
+    expect(() => validateForColumn('b', 'TRUE', 'Bool')).not.toThrow()
+    expect(() => validateForColumn('b', '', 'Bool')).not.toThrow()
+    expect(() => validateForColumn('b', 2, 'Bool')).not.toThrow() // number → true
+    expect(() => validateForColumn('b', true, 'Bool')).not.toThrow()
+  })
+
+  it('Ref: rejects strings and non-integers (no lookup on write); integers/empty pass', () => {
+    expect(() => validateForColumn('r', 'Alice', 'Ref:People')).toThrow(/numeric row id/)
+    expect(() => validateForColumn('r', 1.5, 'Ref:People')).toThrow(/numeric row id/)
+    expect(() => validateForColumn('r', 1, 'Ref:People')).not.toThrow()
+    expect(() => validateForColumn('r', 999, 'Ref:People')).not.toThrow() // dangling ref ok at encode
+    expect(() => validateForColumn('r', '', 'Ref:People')).not.toThrow() // empty → 0
+  })
+
+  it('RefList: rejects a bare string', () => {
+    expect(() => validateForColumn('rl', 'Alice', 'RefList:People')).toThrow(/numeric row ids/)
+    expect(() => validateForColumn('rl', [1, 2], 'RefList:People')).not.toThrow()
+  })
+
+  it('Date/DateTime/Text/Choice: no static rule (locale-dependent / always coerce)', () => {
+    expect(() => validateForColumn('d', 'not-a-date', 'Date')).not.toThrow()
+    expect(() => validateForColumn('d', '01/02/2026', 'DateTime')).not.toThrow()
+    expect(() => validateForColumn('t', 123, 'Text')).not.toThrow()
+    expect(() => validateForColumn('c', 'NotInList', 'Choice')).not.toThrow()
+  })
+
+  it("filter context: messages frame the silent 0-match, not the write's hidden AltText", () => {
+    // Same rejects fire, but the fix hint points at the filter never matching.
+    expect(() => validateForColumn('r', 'Alice', 'Ref:People', 'filter')).toThrow(/never match/)
+    expect(() => validateForColumn('n', 'banana', 'Numeric', 'filter')).toThrow(/never match/)
+    expect(() => validateForColumn('b', 'banana', 'Bool', 'filter')).toThrow(/never match/)
+    expect(() => validateForColumn('rl', 'Alice', 'RefList:People', 'filter')).toThrow(
+      /never match/
+    )
+    // write context (default) keeps the AltText framing + upsert_records hint.
+    expect(() => validateForColumn('r', 'Alice', 'Ref:People')).toThrow(/hidden AltText/)
+    expect(() => validateForColumn('r', 'Alice', 'Ref:People')).toThrow(/upsert_records/)
+  })
+})
+
+describe('resolveColumnType', () => {
+  const types = new Map([['Age', 'Numeric']])
+  it('returns the type for a known column', () => {
+    expect(resolveColumnType('Age', types, 'T')).toBe('Numeric')
+  })
+  it('throws on an unknown column, listing known columns', () => {
+    expect(() => resolveColumnType('Aeg', types, 'People')).toThrow(/Known columns: Age/)
   })
 })

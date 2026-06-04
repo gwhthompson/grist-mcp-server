@@ -22,7 +22,7 @@ export const CellValueInputSchema = z
 
 /**
  * CellValueSchema - validation only, no transformation.
- * Use encodeForApi/encodeRecordForApi from cell-codecs.ts for column-type-aware transformation.
+ * Use encodeForApi/encodeChecked from cell-codecs.ts for column-type-aware transformation.
  */
 export const CellValueSchema = CellValueInputSchema
 

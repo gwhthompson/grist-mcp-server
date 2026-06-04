@@ -409,7 +409,7 @@ export class SchemaCache implements ISchemaCache {
             t.tableId as tableId,
             s.parentKey as widgetType,
             s.title as title,
-            s.summarySourceTable as summarySourceTable,
+            t.summarySourceTable as summarySourceTable,
             s.linkSrcSectionRef as linkSrcSectionRef,
             s.linkSrcColRef as linkSrcColRef,
             s.linkTargetColRef as linkTargetColRef

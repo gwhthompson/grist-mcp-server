@@ -20,22 +20,43 @@
  */
 
 import { z } from 'zod'
-import { READ_ONLY_ANNOTATIONS } from '../registry/types.js'
+import { READ_ONLY_ANNOTATIONS, type ToolContext } from '../registry/types.js'
 import { DocIdSchema, ResponseFormatSchema } from '../schemas/common.js'
 import { fetchPythonCode } from '../services/grist-ws.js'
 import type { ColumnMetadata } from '../services/schema-cache.js'
 import { synthesizeStubs, type TableSchema } from '../services/schema-synth.js'
-import { toDocId } from '../types/advanced.js'
+import { toDocId, toTableId } from '../types/advanced.js'
 import { defineStandardTool } from './factory/index.js'
 
 export const GetSchemaSchema = z.strictObject({
   docId: DocIdSchema,
   /** Limit synthesis to specific tables (default: all user tables). */
   tables: z.array(z.string()).optional(),
+  includePages: z
+    .boolean()
+    .describe(
+      'Also return the document’s pages and their widgets (viewRef, name, sectionRef, table, type, ' +
+        'title). Needed to drive grist_apply_spec’s set_layout / rename_page / remove_page, which ' +
+        'reference these ids. Default false.'
+    )
+    .optional(),
   response_format: ResponseFormatSchema
 })
 
 export type GetSchemaInput = z.infer<typeof GetSchemaSchema>
+
+const PageWidgetSchema = z.object({
+  sectionRef: z.number(),
+  tableId: z.string(),
+  widgetType: z.string(),
+  title: z.string()
+})
+
+const PageSchema = z.object({
+  viewRef: z.number(),
+  name: z.string(),
+  widgets: z.array(PageWidgetSchema)
+})
 
 export const GetSchemaOutputSchema = z.object({
   success: z.boolean(),
@@ -43,8 +64,20 @@ export const GetSchemaOutputSchema = z.object({
   python: z.string().describe('Verbatim Python compiled by the Grist data engine'),
   stubs: z.string().describe('Synthesized .pyi-style typed stubs with Literal/Ref types'),
   tableCount: z.number(),
+  pages: z
+    .array(PageSchema)
+    .describe(
+      'Present only when includePages:true — pages with their widgets (ids for layout ops).'
+    )
+    .optional(),
   message: z.string()
 })
+
+interface PageInfo {
+  viewRef: number
+  name: string
+  widgets: Array<{ sectionRef: number; tableId: string; widgetType: string; title: string }>
+}
 
 interface GetSchemaOutput {
   success: boolean
@@ -52,7 +85,53 @@ interface GetSchemaOutput {
   python: string
   stubs: string
   tableCount: number
+  pages?: PageInfo[]
   message: string
+}
+
+/** Engine `parentKey` → user-facing widget type (inverse of grist_apply_spec’s create_page enum). */
+const WIDGET_TYPE_LABEL: Record<string, string> = {
+  record: 'grid',
+  single: 'card',
+  detail: 'card_list',
+  chart: 'chart',
+  form: 'form',
+  custom: 'custom'
+}
+
+/**
+ * Read the document’s pages (left-nav views) and their widgets. A page is a `_grist_Views` row with a
+ * `_grist_Pages` entry (the canonical "is a page" signal — excludes the per-table raw-data views);
+ * ordered by the page tree’s pagePos. Sections come from the cache’s page-section reader (already
+ * joins `_grist_Tables` for the tableId).
+ */
+async function readPages(ctx: ToolContext, docId: string): Promise<PageInfo[]> {
+  const res = await ctx.client.post<{ records: Array<Record<string, unknown>> }>(
+    `/docs/${docId}/sql`,
+    {
+      sql:
+        'SELECT v.id AS viewRef, v.name AS name FROM _grist_Views v ' +
+        'JOIN _grist_Pages p ON p.viewRef = v.id ORDER BY p.pagePos',
+      args: []
+    }
+  )
+  const pages: PageInfo[] = []
+  for (const rec of res.records) {
+    const f = (rec.fields as Record<string, unknown> | undefined) ?? rec
+    const viewRef = f.viewRef as number
+    const sections = await ctx.schemaCache.getPageSections(toDocId(docId), viewRef)
+    pages.push({
+      viewRef,
+      name: (f.name as string) ?? '',
+      widgets: sections.map((s) => ({
+        sectionRef: s.sectionId,
+        tableId: s.tableId,
+        widgetType: WIDGET_TYPE_LABEL[s.widgetType] ?? s.widgetType,
+        title: s.title
+      }))
+    })
+  }
+  return pages
 }
 
 export const GET_SCHEMA_TOOL = defineStandardTool<typeof GetSchemaSchema, GetSchemaOutput>({
@@ -91,13 +170,13 @@ export const GET_SCHEMA_TOOL = defineStandardTool<typeof GetSchemaSchema, GetSch
     for (const tableId of tableIds) {
       const columns: ColumnMetadata[] = await ctx.schemaCache.getFreshColumns(
         docIdBranded,
-        // biome-ignore lint/suspicious/noExplicitAny: tableId is a validated string
-        tableId as any
+        toTableId(tableId)
       )
       tables.push({ tableId, columns })
     }
 
     const stubs = synthesizeStubs(tables)
+    const pages = params.includePages ? await readPages(ctx, docId) : undefined
 
     return {
       success: true,
@@ -105,7 +184,8 @@ export const GET_SCHEMA_TOOL = defineStandardTool<typeof GetSchemaSchema, GetSch
       python,
       stubs,
       tableCount: tables.length,
-      message: `Schema for ${tables.length} table(s) in ${docId}`
+      ...(pages ? { pages } : {}),
+      message: `Schema for ${tables.length} table(s) in ${docId}${pages ? `, ${pages.length} page(s)` : ''}`
     }
   },
 

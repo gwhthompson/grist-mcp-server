@@ -6,16 +6,12 @@
  */
 
 import type { z } from 'zod'
-import { isGristError, ValidationError } from '../../errors/index.js'
+import { isGristError } from '../../errors/GristError.js'
+import { ValidationError } from '../../errors/ValidationError.js'
 import type { ToolContext, ToolDefinition, ToolHandler } from '../../registry/types.js'
-import type {
-  BaseBatchResponse,
-  BaseOperationResult
-} from '../../schemas/batch-operation-schemas.js'
 import { formatErrorResponse, formatToolResponse } from '../../services/formatter.js'
 import type { MCPToolResponse, ResponseFormat } from '../../types.js'
 import type {
-  BatchToolConfig,
   PaginatedResponse,
   PaginatedToolConfig,
   StandardToolConfig,
@@ -226,117 +222,6 @@ function getLimit(params: unknown): number | undefined {
     return typeof val === 'number' ? val : undefined
   }
   return undefined
-}
-
-// =============================================================================
-// Batch Tool Factory
-// =============================================================================
-
-/**
- * Create a batch operation tool definition.
- * Executes multiple operations sequentially with partial failure support.
- *
- * @example
- * ```ts
- * const BATCH_TOOL = defineBatchTool({
- *   name: 'grist_batch_operation',
- *   inputSchema: BatchOperationSchema,
- *   // ... metadata
- *   getOperations: (params) => params.operations,
- *   getDocId: (params) => params.docId,
- *   async executeOperation(ctx, docId, op, index) {
- *     // Execute single operation
- *   },
- *   buildSuccessResponse(docId, results, params) {
- *     return { success: true, ... }
- *   },
- *   buildFailureResponse(docId, failedIndex, op, completed, error) {
- *     return { success: false, partialFailure: { ... } }
- *   }
- * })
- * ```
- */
-/** Result of batch execution - either success with all results or failure at specific index */
-type BatchExecutionResult<TResult, TOperation> =
-  | { success: true; results: TResult[] }
-  | {
-      success: false
-      failedIndex: number
-      operation: TOperation
-      results: TResult[]
-      error: string
-    }
-
-/** Execute batch operations sequentially, capturing partial failures */
-async function executeBatchOperations<TOperation, TResult>(
-  operations: TOperation[],
-  executeOne: (op: TOperation, index: number) => Promise<TResult>
-): Promise<BatchExecutionResult<TResult, TOperation>> {
-  const results: TResult[] = []
-
-  for (const [i, operation] of operations.entries()) {
-    try {
-      results.push(await executeOne(operation, i))
-    } catch (error) {
-      return {
-        success: false,
-        failedIndex: i,
-        operation,
-        results,
-        error: error instanceof Error ? error.message : String(error)
-      }
-    }
-  }
-
-  return { success: true, results }
-}
-
-export function defineBatchTool<
-  TInput extends ToolInputSchema,
-  TOperation,
-  TResult extends BaseOperationResult,
-  TResponse extends BaseBatchResponse<TResult>
->(
-  config: Omit<BatchToolConfig<TInput, TOperation, TResult, TResponse>, 'kind'>
-): ToolDefinition<TInput> {
-  const handler: ToolHandler<TInput> = async (context: ToolContext, rawParams: unknown) => {
-    return await executeWithErrorHandling(async () => {
-      const params = validateInput(config.inputSchema, rawParams, config.name)
-
-      if (config.beforeExecute) {
-        await config.beforeExecute(context, params)
-      }
-
-      const operations = config.getOperations(params)
-      const docId = config.getDocId(params)
-
-      const batchResult = await executeBatchOperations(operations, (op, i) =>
-        config.executeOperation(context, docId, op, i)
-      )
-
-      let result: TResponse
-      if (batchResult.success) {
-        result = config.buildSuccessResponse(docId, batchResult.results, params)
-      } else {
-        result = config.buildFailureResponse(
-          docId,
-          batchResult.failedIndex,
-          batchResult.operation,
-          batchResult.results,
-          batchResult.error,
-          params
-        )
-      }
-
-      if (config.afterExecute) {
-        result = await config.afterExecute(result, params, context)
-      }
-
-      return formatToolResponse(result, getResponseFormat(params))
-    })
-  }
-
-  return createToolDefinition(config, handler)
 }
 
 // =============================================================================

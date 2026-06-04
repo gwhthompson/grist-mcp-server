@@ -2,11 +2,10 @@ import { z } from 'zod'
 import { getCurrencyCodeError, isValidCurrency } from '../constants/iso-4217-currencies.js'
 import { log } from '../utils/logger.js'
 import { AlignmentSchema as BaseAlignmentSchema } from './common.js'
-import { HeaderStyleSchema, type WidgetStyle, WidgetStyleSchema } from './styles.js'
+import { HeaderStyleSchema, WidgetStyleSchema } from './styles.js'
 
-// Re-export for backward compatibility (many files import StylePropertiesSchema from here)
-export const StylePropertiesSchema = WidgetStyleSchema
-export type StyleProperties = WidgetStyle
+// Alias used throughout this file for the cell/widget style shape.
+const StylePropertiesSchema = WidgetStyleSchema
 
 // Alias for header style
 const HeaderStylePropertiesSchema = HeaderStyleSchema
@@ -30,7 +29,7 @@ export const TextWidgetOptionsSchema = z.strictObject({
     .describe('Conditional formatting styles (array index matches rules array)')
 })
 
-export type TextWidgetOptions = z.infer<typeof TextWidgetOptionsSchema>
+type TextWidgetOptions = z.infer<typeof TextWidgetOptionsSchema>
 
 const NumberFormatSchema = z
   .enum(['currency', 'decimal', 'percent', 'scientific', 'text'])
@@ -89,7 +88,7 @@ export const NumericWidgetOptionsSchema = z
     }
   })
 
-export type NumericWidgetOptions = z.infer<typeof NumericWidgetOptionsSchema>
+type NumericWidgetOptions = z.infer<typeof NumericWidgetOptionsSchema>
 
 export const BoolWidgetOptionsSchema = z.strictObject({
   ...StylePropertiesSchema.shape,
@@ -102,7 +101,7 @@ export const BoolWidgetOptionsSchema = z.strictObject({
     .describe('Conditional formatting styles (array index matches rules array)')
 })
 
-export type BoolWidgetOptions = z.infer<typeof BoolWidgetOptionsSchema>
+type BoolWidgetOptions = z.infer<typeof BoolWidgetOptionsSchema>
 
 export const DateWidgetOptionsSchema = z
   .strictObject({
@@ -132,7 +131,7 @@ export const DateWidgetOptionsSchema = z
     }
   })
 
-export type DateWidgetOptions = z.infer<typeof DateWidgetOptionsSchema>
+type DateWidgetOptions = z.infer<typeof DateWidgetOptionsSchema>
 
 export const DateTimeWidgetOptionsSchema = z
   .strictObject({
@@ -175,7 +174,7 @@ export const DateTimeWidgetOptionsSchema = z
     }
   })
 
-export type DateTimeWidgetOptions = z.infer<typeof DateTimeWidgetOptionsSchema>
+type DateTimeWidgetOptions = z.infer<typeof DateTimeWidgetOptionsSchema>
 
 const ChoiceOptionsSchema = z.record(z.string(), StylePropertiesSchema).optional()
 
@@ -195,11 +194,11 @@ export const ChoiceWidgetOptionsSchema = z.strictObject({
     .describe('Conditional formatting styles (array index matches rules array)')
 })
 
-export type ChoiceWidgetOptions = z.infer<typeof ChoiceWidgetOptionsSchema>
+type ChoiceWidgetOptions = z.infer<typeof ChoiceWidgetOptionsSchema>
 
-export const ChoiceListWidgetOptionsSchema = ChoiceWidgetOptionsSchema
+const ChoiceListWidgetOptionsSchema = ChoiceWidgetOptionsSchema
 
-export type ChoiceListWidgetOptions = z.infer<typeof ChoiceListWidgetOptionsSchema>
+type ChoiceListWidgetOptions = z.infer<typeof ChoiceListWidgetOptionsSchema>
 
 export const RefWidgetOptionsSchema = z.strictObject({
   ...StylePropertiesSchema.shape,
@@ -215,11 +214,11 @@ export const RefWidgetOptionsSchema = z.strictObject({
     .describe('Conditional formatting styles (array index matches rules array)')
 })
 
-export type RefWidgetOptions = z.infer<typeof RefWidgetOptionsSchema>
+type RefWidgetOptions = z.infer<typeof RefWidgetOptionsSchema>
 
-export const RefListWidgetOptionsSchema = RefWidgetOptionsSchema
+const RefListWidgetOptionsSchema = RefWidgetOptionsSchema
 
-export type RefListWidgetOptions = z.infer<typeof RefListWidgetOptionsSchema>
+type RefListWidgetOptions = z.infer<typeof RefListWidgetOptionsSchema>
 
 export const AttachmentsWidgetOptionsSchema = z.strictObject({
   ...StylePropertiesSchema.shape,
@@ -238,22 +237,9 @@ export const AttachmentsWidgetOptionsSchema = z.strictObject({
     .describe('Conditional formatting styles (array index matches rules array)')
 })
 
-export type AttachmentsWidgetOptions = z.infer<typeof AttachmentsWidgetOptionsSchema>
+type AttachmentsWidgetOptions = z.infer<typeof AttachmentsWidgetOptionsSchema>
 
-export type WidgetOptionsByType =
-  | { type: 'Text'; options: TextWidgetOptions }
-  | { type: 'Numeric'; options: NumericWidgetOptions }
-  | { type: 'Int'; options: NumericWidgetOptions }
-  | { type: 'Bool'; options: BoolWidgetOptions }
-  | { type: 'Date'; options: DateWidgetOptions }
-  | { type: 'DateTime'; options: DateTimeWidgetOptions }
-  | { type: 'Choice'; options: ChoiceWidgetOptions }
-  | { type: 'ChoiceList'; options: ChoiceListWidgetOptions }
-  | { type: 'Ref'; options: RefWidgetOptions }
-  | { type: 'RefList'; options: RefListWidgetOptions }
-  | { type: 'Attachments'; options: AttachmentsWidgetOptions }
-
-export type AnyWidgetOptions =
+type AnyWidgetOptions =
   | TextWidgetOptions
   | NumericWidgetOptions
   | BoolWidgetOptions
@@ -264,24 +250,6 @@ export type AnyWidgetOptions =
   | RefWidgetOptions
   | RefListWidgetOptions
   | AttachmentsWidgetOptions
-
-export const WidgetOptionsUnionSchema = z.union([
-  TextWidgetOptionsSchema,
-  NumericWidgetOptionsSchema,
-  BoolWidgetOptionsSchema,
-  DateWidgetOptionsSchema,
-  DateTimeWidgetOptionsSchema,
-  ChoiceWidgetOptionsSchema,
-  ChoiceListWidgetOptionsSchema,
-  RefWidgetOptionsSchema,
-  RefListWidgetOptionsSchema,
-  AttachmentsWidgetOptionsSchema
-])
-
-export const WidgetOptionsStringSchema = z
-  .string()
-  .optional()
-  .describe('Widget options as JSON string')
 
 function parseAsJson(val: string): object | null {
   try {
@@ -353,8 +321,6 @@ function preprocessWidgetOptions(val: unknown): object {
   logParsingError(val, jsonError, conversionError)
   return {}
 }
-
-export const WidgetOptionsSchema = z.preprocess(preprocessWidgetOptions, WidgetOptionsUnionSchema)
 
 export function getWidgetOptionsSchema(columnType: string): z.ZodTypeAny {
   const baseType = columnType.split(':')[0]

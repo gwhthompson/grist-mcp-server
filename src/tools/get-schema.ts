@@ -28,7 +28,7 @@ import { synthesizeStubs, type TableSchema } from '../services/schema-synth.js'
 import { toDocId, toTableId } from '../types/advanced.js'
 import { defineStandardTool } from './factory/index.js'
 
-export const GetSchemaSchema = z.strictObject({
+const GetSchemaSchema = z.strictObject({
   docId: DocIdSchema,
   /** Limit synthesis to specific tables (default: all user tables). */
   tables: z.array(z.string()).optional(),
@@ -43,8 +43,6 @@ export const GetSchemaSchema = z.strictObject({
   response_format: ResponseFormatSchema
 })
 
-export type GetSchemaInput = z.infer<typeof GetSchemaSchema>
-
 const PageWidgetSchema = z.object({
   sectionRef: z.number(),
   tableId: z.string(),
@@ -58,7 +56,7 @@ const PageSchema = z.object({
   widgets: z.array(PageWidgetSchema)
 })
 
-export const GetSchemaOutputSchema = z.object({
+const GetSchemaOutputSchema = z.object({
   success: z.boolean(),
   docId: z.string(),
   python: z.string().describe('Verbatim Python compiled by the Grist data engine'),

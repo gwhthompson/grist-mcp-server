@@ -23,7 +23,7 @@ import { defineStandardTool } from './factory/index.js'
 const DEFAULT_LIMIT = 100
 const MAX_LIMIT = 1000
 
-export const QuerySchema = z.strictObject({
+const QuerySchema = z.strictObject({
   docId: DocIdSchema,
   tableId: TableIdSchema,
   where: z
@@ -49,9 +49,7 @@ export const QuerySchema = z.strictObject({
   response_format: ResponseFormatSchema
 })
 
-export type QueryInput = z.infer<typeof QuerySchema>
-
-export const QueryOutputSchema = z.object({
+const QueryOutputSchema = z.object({
   success: z.boolean(),
   docId: z.string(),
   tableId: z.string(),
@@ -189,5 +187,3 @@ export const QUERY_TOOL = defineStandardTool<typeof QuerySchema, QueryOutput>({
     ]
   }
 })
-
-export const QUERY_TOOLS: ReadonlyArray<typeof QUERY_TOOL> = [QUERY_TOOL] as const

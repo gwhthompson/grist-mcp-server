@@ -11,7 +11,7 @@
  * `grist_get_schema` and sample cells separately.
  */
 
-export interface ColumnMeta {
+interface ColumnMeta {
   /** Grist column type string, e.g. "Text", "Ref:Companies", "Choice". */
   type: string
   /** Raw JSON from `_grist_Tables_column.widgetOptions`. */

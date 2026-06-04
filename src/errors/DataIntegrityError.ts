@@ -5,7 +5,7 @@
 
 import { GristError } from './GristError.js'
 
-export type DataIntegrityKind =
+type DataIntegrityKind =
   | 'invalid_reference'
   | 'invalid_reflist'
   | 'invalid_choice'

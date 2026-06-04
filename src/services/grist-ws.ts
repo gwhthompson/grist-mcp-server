@@ -181,7 +181,7 @@ async function withWS<T>(
  * thing to a "schema view" Grist exposes and is the basis for the typed
  * `.pyi` stubs we synthesize for the model.
  */
-export type WSCall = (method: string, ...args: unknown[]) => Promise<unknown>
+type WSCall = (method: string, ...args: unknown[]) => Promise<unknown>
 
 /**
  * Open a doc over the Comm WS and run `fn(docFD, call)` against it, reusing one

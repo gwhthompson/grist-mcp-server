@@ -5,11 +5,9 @@
  */
 
 import { threadId } from 'node:worker_threads'
-import { inject } from 'vitest'
 import type { ToolContext } from '../../src/registry/types.js'
 import type { CellValue } from '../../src/schemas/api-responses.js'
-import { GristClient } from '../../src/services/grist-client.js'
-import { SchemaCache } from '../../src/services/schema-cache.js'
+import type { GristClient } from '../../src/services/grist-client.js'
 import type { DocId, TableId, WorkspaceId } from '../../src/types/advanced.js'
 
 // =============================================================================
@@ -35,7 +33,7 @@ let resourceCounter = 0
  * @example
  * uniqueResourceName('Workspace') // => "Workspace_run1a2b_w3_1702745123456_1"
  */
-export function uniqueResourceName(prefix: string): string {
+function uniqueResourceName(prefix: string): string {
   const workerId = threadId ?? 0
   const runId = process.env.GRIST_TEST_RUN_ID
   const runTag = runId ? `${runId}_` : ''
@@ -56,32 +54,6 @@ export interface TestContext {
 }
 
 /**
- * Create a test Grist client using Vitest's inject() for proper test isolation.
- * Values are provided by globalSetup.ts via Vitest's provide/inject mechanism.
- */
-export function createTestClient(url?: string, apiKey?: string): GristClient {
-  const resolvedUrl = url ?? inject('GRIST_BASE_URL')
-  const resolvedApiKey = apiKey ?? inject('GRIST_API_KEY')
-
-  if (!resolvedUrl || !resolvedApiKey) {
-    throw new Error(
-      'GRIST_BASE_URL and GRIST_API_KEY not available. Ensure globalSetup.ts ran successfully.'
-    )
-  }
-
-  return new GristClient(resolvedUrl, resolvedApiKey)
-}
-
-/**
- * Create a ToolContext from a GristClient for use in tests.
- * Each call creates a fresh SchemaCache to ensure test isolation.
- */
-export function createToolContext(client: GristClient): ToolContext {
-  const schemaCache = new SchemaCache(client)
-  return { client, schemaCache }
-}
-
-/**
  * Get the first available organization
  * In Docker with GRIST_SINGLE_ORG=example, we must use the "example" org (id=3)
  */
@@ -99,17 +71,6 @@ export async function getFirstOrg(client: GristClient): Promise<number> {
 
   // Fallback to first org if "example" not found
   return orgs[0].id
-}
-
-/**
- * Get the first available workspace
- */
-export async function getFirstWorkspace(client: GristClient, orgId: number): Promise<WorkspaceId> {
-  const workspaces = await client.get<Array<{ id: number }>>(`/orgs/${orgId}/workspaces`)
-  if (!workspaces || workspaces.length === 0) {
-    throw new Error('No workspaces found')
-  }
-  return workspaces[0].id as WorkspaceId
 }
 
 /**
@@ -212,34 +173,6 @@ export async function deleteWorkspace(
 }
 
 /**
- * Create a complete test context with org, workspace, doc, and table
- */
-export async function createFullTestContext(
-  client: GristClient,
-  options: {
-    workspaceName?: string
-    docName?: string
-    tableName?: string
-    columns?: Array<{ id: string; fields?: Record<string, unknown> }>
-  } = {}
-): Promise<Required<TestContext>> {
-  const orgId = await getFirstOrg(client)
-  const workspaceId = await createTestWorkspace(client, orgId, options.workspaceName)
-  const docId = await createTestDocument(client, workspaceId, options.docName)
-  const tableId = await createTestTable(client, docId, options.tableName, options.columns)
-  const toolContext = createToolContext(client)
-
-  return {
-    client,
-    toolContext,
-    orgId,
-    workspaceId,
-    docId,
-    tableId
-  }
-}
-
-/**
  * Cleanup test context (delete all created resources).
  * Verifies deletion to catch silent cleanup failures.
  */
@@ -283,31 +216,6 @@ export async function cleanupTestContext(context: Partial<TestContext>): Promise
 }
 
 /**
- * Wait for a condition to be true (with timeout)
- */
-export async function waitFor(
-  condition: () => Promise<boolean> | boolean,
-  options: { timeout?: number; interval?: number; message?: string } = {}
-): Promise<void> {
-  const timeout = options.timeout || 5000
-  const interval = options.interval || 100
-  const startTime = Date.now()
-
-  while (Date.now() - startTime < timeout) {
-    if (await condition()) {
-      return
-    }
-    await sleep(interval)
-  }
-
-  throw new Error(options.message || `Condition not met within ${timeout}ms`)
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms))
-}
-
-/**
  * Get all records from a table
  *
  * Convenience wrapper for direct API access in tests.
@@ -327,28 +235,4 @@ export async function getTableRecords(
     records: Array<{ id: number; fields: Record<string, unknown> }>
   }>(`/docs/${docId}/tables/${tableId}/records`)
   return response.records || []
-}
-
-/**
- * Get a single record by ID
- *
- * @example
- * ```typescript
- * const record = await getRecordById(client, docId, 'Users', 42)
- * expect(record.fields.Email).toBe('alice@example.com')
- * ```
- */
-export async function getRecordById(
-  client: GristClient,
-  docId: DocId,
-  tableId: TableId,
-  recordId: number
-): Promise<{ id: number; fields: Record<string, unknown> }> {
-  const response = await client.get<{
-    records: Array<{ id: number; fields: Record<string, unknown> }>
-  }>(`/docs/${docId}/tables/${tableId}/records?id=${recordId}`)
-  if (!response.records || response.records.length === 0) {
-    throw new Error(`Record ${recordId} not found in ${tableId}`)
-  }
-  return response.records[0]
 }

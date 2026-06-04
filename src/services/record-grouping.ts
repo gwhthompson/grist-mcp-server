@@ -80,7 +80,7 @@ export interface EncodedUpsertRecord {
 }
 
 /** A homogeneous upsert batch: every `require`/`fields` column array has length `indexes.length`. */
-export interface UpsertGroup {
+interface UpsertGroup {
   require: HomogeneousCols
   fields: HomogeneousCols
   /** Original positions of this group's records in the input, for retValue remapping. */
@@ -136,7 +136,7 @@ export interface EncodedUpdate<R = number> {
 }
 
 /** A homogeneous update batch: every `fields` column array has length `rowIds.length`. */
-export interface UpdateGroup<R = number> {
+interface UpdateGroup<R = number> {
   rowIds: R[]
   fields: HomogeneousCols
 }

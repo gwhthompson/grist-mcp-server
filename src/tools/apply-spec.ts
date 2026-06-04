@@ -25,7 +25,7 @@
 
 import { z } from 'zod'
 import { buildColumnTypeMap } from '../domain/operations/base.js'
-import type { ToolContext, ToolDefinition } from '../registry/types.js'
+import type { ToolContext } from '../registry/types.js'
 import { ApplyResponseSchema, CellValueInputSchema } from '../schemas/api-responses.js'
 import {
   encodeChecked,
@@ -341,7 +341,7 @@ const operation = z.union([
     .describe('Rearrange the widgets already on a page. Does not add or remove widgets.')
 ])
 
-export const ApplySpecSchema = z.strictObject({
+const ApplySpecSchema = z.strictObject({
   docId: DocIdSchema,
   mode: z
     .enum(['apply', 'validate', 'undo'])
@@ -372,7 +372,6 @@ export const ApplySpecSchema = z.strictObject({
   response_format: ResponseFormatSchema
 })
 
-export type ApplySpecInput = z.infer<typeof ApplySpecSchema>
 type Operation = z.infer<typeof operation>
 type ColumnDefInput = z.infer<typeof ColumnDef>
 
@@ -421,7 +420,7 @@ const FormulaErrorSchema = z.object({
   traceback: z.string()
 })
 
-export const ApplySpecOutputSchema = z.object({
+const ApplySpecOutputSchema = z.object({
   success: z.boolean(),
   mode: z.enum(['apply', 'validate', 'undo']),
   docId: z.string(),
@@ -1843,5 +1842,3 @@ export const APPLY_SPEC_TOOL = defineStandardTool<typeof ApplySpecSchema, ApplyS
     ]
   }
 })
-
-export const APPLY_SPEC_TOOLS: ReadonlyArray<ToolDefinition> = [APPLY_SPEC_TOOL] as const

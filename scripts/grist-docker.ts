@@ -11,27 +11,29 @@ import { promisify } from 'node:util'
 const execFileAsync = promisify(execFile)
 
 // Single boot key for all environments (dev + test)
-export const BOOT_KEY = 'grist_mcp_boot_key'
+const BOOT_KEY = 'grist_mcp_boot_key'
 
-// Docker image
-export const GRIST_IMAGE = 'gristlabs/grist:latest'
+// Docker image — pinned to the contract version (src/vendor/grist-core/UPSTREAM.md).
+// Was ':latest'; pinned so dev + CI test against the exact version the wire-format
+// behaviour is verified against, rather than a moving tag.
+const GRIST_IMAGE = 'gristlabs/grist:1.7.14'
 
 // Container port inside Docker
 const CONTAINER_PORT = 8484
 
-export interface ContainerStatus {
+interface ContainerStatus {
   running: boolean
   port?: string
   url?: string
 }
 
-export interface ContainerInfo {
+interface ContainerInfo {
   url: string
   port: string
   apiKey: string
 }
 
-export interface GristContainerConfig {
+interface GristContainerConfig {
   name: string
   webhookDomains?: string[]
 }

@@ -1,22 +1,8 @@
 export type ResponseFormat = 'json' | 'markdown' | 'concise'
 
-export type DetailLevelWorkspace = 'summary' | 'detailed'
-export type DetailLevelTable = 'names' | 'columns' | 'full_schema'
-
 export interface PaginationParams {
   offset?: number
   limit?: number
-}
-
-export interface PaginationMetadata {
-  total: number
-  offset: number
-  limit: number
-  hasMore: boolean
-  nextOffset: number | null
-  pageNumber: number
-  totalPages: number
-  itemsInPage: number
 }
 
 export interface MCPToolResponse {
@@ -37,23 +23,11 @@ export interface TruncationInfo {
   suggestions: string[]
 }
 
-export interface StandardErrorResponse {
-  success: false
-  error: string
-  errorCode?: string
-  context?: Record<string, unknown>
-  retryable?: boolean
-  suggestions?: string[]
-  [key: string]: unknown
-}
-
 /**
  * User-facing cell value type. Plain arrays are used (not internal Grist markers).
  * Codecs in cell-codecs.ts handle transformation to/from API format.
  */
 export type CellValue = null | string | number | boolean | (string | number)[]
-
-export type ColValues = { [colId: string]: CellValue[] }
 
 export type BulkColValues = { [colId: string]: CellValue[] }
 
@@ -194,13 +168,6 @@ export interface AddColumnAction extends UserActionBase {
   readonly colInfo: ColumnInfo
 }
 
-export interface AddHiddenColumnAction extends UserActionBase {
-  readonly action: 'AddHiddenColumn'
-  readonly tableId: string
-  readonly colId: string
-  readonly colInfo: ColumnInfo
-}
-
 export interface ModifyColumnAction extends UserActionBase {
   readonly action: 'ModifyColumn'
   readonly tableId: string
@@ -281,7 +248,6 @@ export type UserActionObject =
   | RenameTableAction
   | RemoveTableAction
   | AddColumnAction
-  | AddHiddenColumnAction
   | ModifyColumnAction
   | RemoveColumnAction
   | RenameColumnAction
@@ -310,7 +276,6 @@ export type UserActionTuple =
   | ['RemoveTable', string]
   // Column operations
   | ['AddColumn', string, string, ColumnInfo]
-  | ['AddHiddenColumn', string, string, ColumnInfo]
   | ['ModifyColumn', string, string, Partial<ColumnInfo>]
   | ['RemoveColumn', string, string]
   | ['RenameColumn', string, string, string]
@@ -329,25 +294,6 @@ export type UserActionTuple =
     ]
   // Metadata table updates
   | ['UpdateRecord', string, number, Record<string, unknown>]
-
-/**
- * @deprecated Use UserActionObject for type-safe action building.
- * This alias is kept for backward compatibility with existing code.
- */
-export type UserAction = UserActionTuple
-
-export type ColumnType =
-  | 'Text'
-  | 'Numeric'
-  | 'Int'
-  | 'Bool'
-  | 'Date'
-  | 'DateTime'
-  | 'Choice'
-  | 'ChoiceList'
-  | 'Ref'
-  | 'RefList'
-  | 'Attachments'
 
 export interface ColumnInfo {
   type: string
@@ -409,38 +355,6 @@ export interface DocumentInfo {
   public?: boolean
 }
 
-export interface TableInfo {
-  id: string
-  fields: {
-    id: number
-    colId: string
-    label: string
-    type: string
-    isFormula: boolean
-    formula?: string
-    widgetOptions?: string | Record<string, unknown>
-  }[]
-}
-
-export interface TablesApiResponse {
-  tables: TableInfo[]
-}
-
-export interface GristRecord {
-  id: number
-  fields: { [colId: string]: CellValue }
-  errors?: { [colId: string]: string }
-}
-
-export interface UpsertRecord {
-  require: { [colId: string]: CellValue }
-  fields: { [colId: string]: CellValue }
-}
-
-export interface ApplyRequest {
-  actions: UserAction[]
-}
-
 export interface ApplyResponse {
   actionNum: number
   actionHash: string | null
@@ -451,28 +365,4 @@ export interface ApplyResponse {
 export interface SQLQueryResponse {
   records: Array<{ [key: string]: CellValue }>
   tableId?: string
-}
-
-export interface RecordsResponse {
-  records: GristRecord[]
-}
-
-/**
- * Response from PUT /docs/{docId}/tables/{tableId}/records (BulkAddOrUpdateRecord).
- *
- * Shape matches `BulkAddOrUpdateRecordResult` in grist-core v1.7.13
- * (`app/plugin/DocApiTypes.ts`). Minimum supported Grist version is 1.7.13.
- *
- * - recordIds[i] is the IDs of records the i-th input row's `require` matched.
- *   Order matches the input record order. Inner array may be empty (no match
- *   and `noadd`), single (most cases), or multiple (`onMany: "all"`).
- * - addRecordIds is the flat list of IDs that were newly created. No ordering
- *   guarantee, no mapping to input rows (each input creates at most one).
- * - updateRecordIds[i] is the IDs of records the i-th input row updated.
- *   No ordering guarantee within each inner array.
- */
-export interface UpsertResponse {
-  recordIds: number[][]
-  addRecordIds: number[]
-  updateRecordIds: number[][]
 }

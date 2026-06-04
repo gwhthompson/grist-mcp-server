@@ -169,10 +169,6 @@ export const isValidCurrency = (code?: string): boolean => {
   return code ? validCurrencies.has(code) : false
 }
 
-export function getCurrencyCodeCount(): number {
-  return validCurrencies.size
-}
-
 export function getCurrencyCodeError(code: string): string {
   if (!code) {
     return 'Currency code is required when numMode is "currency"'
@@ -198,5 +194,3 @@ export function getCurrencyCodeError(code: string): string {
     `Total valid codes: ${validCurrencies.size}. Examples: USD, EUR, GBP, JPY, CHF`
   )
 }
-
-export type CurrencyCode = (typeof CURRENCY_CODES_ARRAY)[number]

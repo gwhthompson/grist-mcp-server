@@ -32,6 +32,7 @@
     "lint:strict-mode": "tsx scripts/lint-strict-mode-schemas.ts",
     "lint:vendor": "bash scripts/check-vendor-drift.sh",
     "lint:brands": "bash scripts/check-brand-casts.sh",
+    "lint:apply": "bash scripts/check-apply-chokepoint.sh",
     "pack": "npx @anthropic-ai/mcpb@2.0.1 pack",
     "pack:validate": "npx @anthropic-ai/mcpb@2.0.1 validate .",
     "bundle:vite": "vite build",

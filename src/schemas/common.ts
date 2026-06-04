@@ -14,11 +14,6 @@ export const DetailLevelWorkspaceSchema = z
   .default('summary')
   .describe('summary: basic. detailed: +permissions, timestamps')
 
-export const DetailLevelTableSchema = z
-  .enum(['names', 'columns', 'full_schema'])
-  .default('columns')
-  .describe('names: IDs. columns: +names. full_schema: +types, options')
-
 // =============================================================================
 // Base Visual Schemas (registered for named $refs, used by column-types and widget-options)
 // =============================================================================
@@ -34,11 +29,6 @@ export const HexColorSchema = z
 export const AlignmentSchema = z.enum(['left', 'center', 'right'])
 
 /**
- * Generic JSON object schema for arbitrary key-value data
- */
-export const JsonObjectSchema = z.record(z.string(), z.unknown())
-
-/**
  * Create a pagination schema with configurable max limit.
  *
  * @param options.maxLimit - Maximum allowed limit (default 1000)
@@ -51,7 +41,7 @@ export const JsonObjectSchema = z.record(z.string(), z.unknown())
  * // For records (larger batches allowed)
  * const RecordsPaginationSchema = createPaginationSchema({ maxLimit: 1000 })
  */
-export function createPaginationSchema(options: { maxLimit?: number; defaultLimit?: number } = {}) {
+function createPaginationSchema(options: { maxLimit?: number; defaultLimit?: number } = {}) {
   const { maxLimit = 1000, defaultLimit = 100 } = options
 
   return z.strictObject({
@@ -72,11 +62,6 @@ export function createPaginationSchema(options: { maxLimit?: number; defaultLimi
 
 // Default pagination schema (backwards compatible)
 export const PaginationSchema = createPaginationSchema()
-export type PaginationInput = z.infer<typeof PaginationSchema>
-
-// Specialized variants for different contexts
-export const PagesPaginationSchema = createPaginationSchema({ maxLimit: 100, defaultLimit: 50 })
-export const RecordsPaginationSchema = createPaginationSchema({ maxLimit: 1000 })
 
 const DOC_ID_RE = /^[1-9A-HJ-NP-Za-km-z]{22}$/
 
@@ -150,39 +135,6 @@ export type ColId = z.infer<typeof ColIdSchema>
 // ColumnTypeLiteralSchema is registered as 'columnType' for JSON Schema $refs
 // Widget option schemas are defined in widget-options.ts
 
-export const RowIdsSchema = z
-  .array(
-    z
-      .number()
-      .int()
-      .refine((n) => n > 0, { error: 'row id must be positive' })
-  )
-  .describe('Array of positive row IDs (1-500 elements)')
-  .refine((arr) => arr.length > 0 && arr.length <= 500, {
-    error: 'rowIds must have between 1 and 500 elements'
-  })
-
-const FilterValueSchema = z.union([
-  z.string(),
-  z.number(),
-  z.boolean(),
-  z.null(),
-  z.array(z.union([z.string(), z.number(), z.boolean(), z.null()]))
-])
-
-// Handle stringified filter objects from LLMs: '{"Status":"Active"}' → {Status: "Active"}
-export const FilterSchema = z
-  .preprocess(parseJsonString, z.record(z.string(), FilterValueSchema))
-  .optional()
-
-export const ColumnSelectionSchema = z.array(z.string()).optional().describe('omit for all')
-
-export const StandardToolParams = z.object({
-  response_format: ResponseFormatSchema
-})
-
-export const ListToolParams = StandardToolParams.extend(PaginationSchema.shape)
-
 /**
  * Parse JSON strings to objects for discriminatedUnion parameters.
  * Claude Code may send oneOf parameters as JSON strings instead of objects.
@@ -202,7 +154,7 @@ export function parseJsonString(val: unknown): unknown {
 /**
  * Options for jsonSafeArray utility.
  */
-export interface JsonSafeArrayOptions {
+interface JsonSafeArrayOptions {
   min?: number
   max?: number
   description?: string
@@ -258,14 +210,4 @@ export function jsonSafeArray<T extends z.ZodType>(
   // Wrap with array-level preprocessing
   // This handles: "[{...}, {...}]" → [{...}, {...}]
   return z.preprocess(parseJsonString, arraySchema)
-}
-
-/**
- * Create a JSON-safe schema that handles stringified inputs.
- * Handles: '{"key":"value"}' → {key: "value"} or '[1,2,3]' → [1,2,3]
- *
- * Use for any schema that LLMs might stringify.
- */
-export function jsonSafe<T extends z.ZodType>(schema: T) {
-  return z.preprocess(parseJsonString, schema)
 }

@@ -56,8 +56,6 @@ export function serializeUserAction(action: UserActionObject): UserActionTuple {
     // Column operations
     case 'AddColumn':
       return ['AddColumn', action.tableId, action.colId, action.colInfo]
-    case 'AddHiddenColumn':
-      return ['AddHiddenColumn', action.tableId, action.colId, action.colInfo]
     case 'ModifyColumn':
       return ['ModifyColumn', action.tableId, action.colId, action.updates]
     case 'RemoveColumn':

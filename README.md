@@ -8,7 +8,7 @@
 
 MCP server for Grist — 5 tools for documents, schema, and records.
 
-**Requires Grist Core v1.7.13 or newer** (April 2026 release). Earlier versions are not supported — the server relies on response shape changes introduced in v1.7.13 (`(Bulk)AddOrUpdateRecord` returned-IDs, `cellFormat=typed` reads). Grist Cloud (`getgrist.com`) is always current.
+**Requires Grist Core v1.7.13 or newer** (April 2026 release; CI pinned to v1.7.14). Earlier versions are not supported — the server relies on `(Bulk)AddOrUpdateRecord` returned-IDs (v1.7.13) and `cellFormat=typed` reads (v1.7.12). Grist Cloud (`getgrist.com`) is always current.
 
 ## Quick Start
 

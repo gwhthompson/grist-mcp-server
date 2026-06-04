@@ -139,6 +139,9 @@ jobs:
       - name: Run brand-cast lint (HomogeneousCols + EncodedFields)
         run: npm run lint:brands
 
+      - name: Run /apply chokepoint lint (single gated write path, FM3)
+        run: npm run lint:apply
+
       - name: Run TypeScript type checking
         run: npx tsc --noEmit
 

@@ -1,5 +1,4 @@
 import { z } from 'zod'
-import { WidgetOptionsSchema, WidgetOptionsStringSchema } from './widget-options.js'
 
 // Cell value decoding: moved to `cell-codecs.ts`. The merged `decodeFromApi(value, columnType?)`
 // + `decodeRecordFromApi(fields, columnTypes)` cover both structural-only decode
@@ -26,13 +25,6 @@ export const CellValueInputSchema = z
  */
 export const CellValueSchema = CellValueInputSchema
 
-export const WorkspaceSummarySchema = z.object({
-  id: z.number(),
-  name: z.string(),
-  org: z.string(),
-  access: z.string()
-})
-
 export const WorkspaceInfoSchema = z.object({
   id: z.number(),
   name: z.string(),
@@ -44,8 +36,6 @@ export const WorkspaceInfoSchema = z.object({
   createdAt: z.string().optional(),
   updatedAt: z.string().optional()
 })
-
-export const WorkspaceArraySchema = z.array(WorkspaceInfoSchema)
 
 export const DocumentInfoSchema = z.object({
   id: z.string(),
@@ -66,25 +56,6 @@ export const DocumentInfoSchema = z.object({
   public: z.boolean().optional()
 })
 
-export const DocumentArraySchema = z.array(DocumentInfoSchema)
-
-export const TableFieldSchema = z.object({
-  id: z.number(),
-  colId: z.string(),
-  label: z.string(),
-  type: z.string(),
-  isFormula: z.boolean(),
-  formula: z.string().optional(),
-  widgetOptions: WidgetOptionsStringSchema
-})
-
-export const TableInfoSchema = z.object({
-  id: z.string(),
-  fields: z.array(TableFieldSchema)
-})
-
-export const TableArraySchema = z.array(TableInfoSchema)
-
 export const RecordSchema = z.object({
   id: z.number(),
   fields: z.record(z.string(), CellValueSchema),
@@ -92,67 +63,6 @@ export const RecordSchema = z.object({
     .record(z.string(), z.string())
     .optional()
     .describe('Formula evaluation errors by column ID. Example: {"TotalCost": "NameError"}')
-})
-
-export const RecordArraySchema = z.array(RecordSchema)
-
-export const RecordsResponseSchema = z.object({
-  records: RecordArraySchema
-})
-
-export const UpsertRecordSchema = z.object({
-  require: z.record(z.string(), CellValueSchema),
-  fields: z.record(z.string(), CellValueSchema)
-})
-
-export const UpsertResponseSchema = z.object({
-  recordIds: z.array(z.array(z.number())),
-  addRecordIds: z.array(z.number()),
-  updateRecordIds: z.array(z.array(z.number()))
-})
-
-export const ColumnInfoSchema = z.object({
-  type: z.string(),
-  label: z.string().optional(),
-  isFormula: z.boolean().optional(),
-  formula: z.string().optional(),
-  widgetOptions: WidgetOptionsSchema.optional()
-})
-
-export const ColumnDefinitionSchema = z.object({
-  colId: z.string(),
-  type: z.string(),
-  label: z.string().optional(),
-  isFormula: z.boolean().optional(),
-  formula: z.string().optional(),
-  widgetOptions: WidgetOptionsSchema.optional()
-})
-
-export const UserActionSchema = z.union([
-  z.tuple([
-    z.literal('BulkAddRecord'),
-    z.string(),
-    z.array(z.number()),
-    z.record(z.string(), z.array(CellValueSchema))
-  ]),
-  z.tuple([
-    z.literal('BulkUpdateRecord'),
-    z.string(),
-    z.array(z.number()),
-    z.record(z.string(), z.array(CellValueSchema))
-  ]),
-  z.tuple([z.literal('BulkRemoveRecord'), z.string(), z.array(z.number())]),
-  z.tuple([z.literal('AddTable'), z.string(), z.array(ColumnDefinitionSchema)]),
-  z.tuple([z.literal('RenameTable'), z.string(), z.string()]),
-  z.tuple([z.literal('RemoveTable'), z.string()]),
-  z.tuple([z.literal('AddColumn'), z.string(), z.string(), ColumnInfoSchema]),
-  z.tuple([z.literal('ModifyColumn'), z.string(), z.string(), ColumnInfoSchema.partial()]),
-  z.tuple([z.literal('RemoveColumn'), z.string(), z.string()]),
-  z.tuple([z.literal('RenameColumn'), z.string(), z.string(), z.string()])
-])
-
-export const ApplyRequestSchema = z.object({
-  actions: z.array(UserActionSchema)
 })
 
 // retValues type varies by action
@@ -163,12 +73,7 @@ export const ApplyResponseSchema = z.object({
   isModification: z.boolean()
 })
 
-export const SQLQueryResponseSchema = z.object({
-  records: z.array(z.record(z.string(), CellValueSchema)),
-  tableId: z.string().optional()
-})
-
-export const PaginationMetadataSchema = z.object({
+const PaginationMetadataSchema = z.object({
   total: z.number(),
   offset: z.number(),
   limit: z.number(),
@@ -182,11 +87,6 @@ export function createPaginatedSchema<T extends z.ZodTypeAny>(itemsSchema: T) {
     pagination: PaginationMetadataSchema
   })
 }
-
-export const GristErrorSchema = z.object({
-  error: z.string(),
-  details: z.unknown().optional()
-})
 
 export function validateApiResponse<T extends z.ZodTypeAny>(
   schema: T,
@@ -252,20 +152,4 @@ export const ViewLayoutSpecSchema = z.object({
   layoutSpec: z.string()
 })
 
-export type WorkspaceInfo = z.infer<typeof WorkspaceInfoSchema>
-export type WorkspaceSummary = z.infer<typeof WorkspaceSummarySchema>
-export type DocumentInfo = z.infer<typeof DocumentInfoSchema>
-export type TableInfo = z.infer<typeof TableInfoSchema>
-export type TableField = z.infer<typeof TableFieldSchema>
-export type GristRecord = z.infer<typeof RecordSchema>
 export type CellValue = z.infer<typeof CellValueSchema>
-export type UserAction = z.infer<typeof UserActionSchema>
-export type ApplyRequest = z.infer<typeof ApplyRequestSchema>
-export type ApplyResponse = z.infer<typeof ApplyResponseSchema>
-export type SQLQueryResponse = z.infer<typeof SQLQueryResponseSchema>
-export type RecordsResponse = z.infer<typeof RecordsResponseSchema>
-export type UpsertResponse = z.infer<typeof UpsertResponseSchema>
-export type PaginationMetadata = z.infer<typeof PaginationMetadataSchema>
-export type GristError = z.infer<typeof GristErrorSchema>
-export type ViewSectionRecord = z.infer<typeof ViewSectionRecordSchema>
-export type ViewLayoutSpec = z.infer<typeof ViewLayoutSpecSchema>

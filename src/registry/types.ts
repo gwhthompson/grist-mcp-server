@@ -121,17 +121,3 @@ export const WRITE_SAFE_ANNOTATIONS: ToolAnnotations = {
   idempotentHint: false,
   openWorldHint: true
 } as const
-
-export const WRITE_IDEMPOTENT_ANNOTATIONS: ToolAnnotations = {
-  readOnlyHint: false,
-  destructiveHint: false,
-  idempotentHint: true,
-  openWorldHint: true
-} as const
-
-export const DESTRUCTIVE_ANNOTATIONS: ToolAnnotations = {
-  readOnlyHint: false,
-  destructiveHint: true,
-  idempotentHint: true,
-  openWorldHint: true
-} as const

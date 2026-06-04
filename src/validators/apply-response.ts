@@ -90,7 +90,6 @@ const RET_SHAPE: Record<string, RetShape> = {
   // intentionally absent: a dead mapping that can only mis-fire is worse than none.
   BulkAddOrUpdateRecord: 'upsert',
   AddColumn: 'addCol',
-  AddHiddenColumn: 'addCol',
   AddTable: 'addTable',
   AddEmptyTable: 'addTable',
   AddRawTable: 'addTable',

@@ -2,7 +2,6 @@ import { ValidationError } from '../errors/ValidationError.js'
 import type { ColId, RowId, TableId } from '../types/advanced.js'
 import type {
   AddColumnAction,
-  AddHiddenColumnAction,
   AddTableAction,
   BulkAddOrUpdateRecordAction,
   BulkAddRecordAction,
@@ -33,7 +32,7 @@ function isRecordLike(value: unknown): value is Record<string, unknown> {
  * One record's wire fields, type-validated + encoded by `encodeChecked` (FM4 brand). Demanding the
  * brand here means a bare literal map cannot be inserted without routing through the validator.
  */
-export type GristRecordData = EncodedFields
+type GristRecordData = EncodedFields
 
 /** Builds a BulkAddRecord action for inserting multiple records. */
 export function buildBulkAddRecordAction(
@@ -350,24 +349,6 @@ export function buildRemoveTableAction(tableId: TableId): RemoveTableAction {
   return {
     action: 'RemoveTable',
     tableId
-  }
-}
-
-/** Builds an AddHiddenColumn action for creating a hidden formula column. */
-export function buildAddHiddenColumnAction(
-  tableId: TableId,
-  colId: string,
-  formula: string
-): AddHiddenColumnAction {
-  return {
-    action: 'AddHiddenColumn',
-    tableId,
-    colId,
-    colInfo: {
-      type: 'Any',
-      isFormula: true,
-      formula
-    }
   }
 }
 

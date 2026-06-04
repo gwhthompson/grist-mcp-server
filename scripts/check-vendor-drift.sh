@@ -4,7 +4,7 @@
 # are normalised before diffing so they don't trigger false positives.
 set -euo pipefail
 
-GRIST_TAG="v1.7.13"
+GRIST_TAG="v1.7.14"
 GRIST_REPO="https://raw.githubusercontent.com/gristlabs/grist-core/${GRIST_TAG}"
 VENDOR_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/src/vendor/grist-core"
 

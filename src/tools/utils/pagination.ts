@@ -7,8 +7,6 @@
 import { DEFAULT_LIMIT, DEFAULT_OFFSET } from '../../constants.js'
 import type { PaginationParams } from '../../types.js'
 
-export type { PaginationParams }
-
 export interface PaginationMeta {
   total: number
   offset: number
@@ -17,7 +15,7 @@ export interface PaginationMeta {
   nextOffset: number | null
 }
 
-export interface PaginatedResult<T> extends PaginationMeta {
+interface PaginatedResult<T> extends PaginationMeta {
   items: T[]
 }
 

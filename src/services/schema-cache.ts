@@ -52,7 +52,7 @@ export interface ISchemaCache {
  * Parsed widget options for Choice/ChoiceList columns.
  * Extracted from widgetOptions JSON string.
  */
-export interface ParsedChoiceOptions {
+interface ParsedChoiceOptions {
   choices?: string[]
   choiceOptions?: Record<string, unknown>
 }

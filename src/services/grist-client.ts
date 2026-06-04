@@ -48,14 +48,14 @@ export interface IGristClient {
   getApiKey(): string
 }
 
-interface RetryConfig {
-  maxRetries: number
-  baseDelayMs: number
-  maxDelayMs: number
-  retryableStatuses: number[]
-}
-
-type RequestBody = Record<string, unknown> | unknown[] | string | number | boolean | null
+/**
+ * HTTP statuses tagged as low-severity ("retriable") in request-error LOGGING only.
+ * This is NOT a retry policy: the client does not auto-retry. A born-dead retry layer
+ * (never functional — `handleError` stripped axios identity before it ran) was removed;
+ * auto-retrying a non-idempotent `POST /apply` would silently double-apply, since Grist's
+ * apply endpoint has no idempotency key (grist-core `DocApi` `applyUserActions`).
+ */
+const RETRIABLE_LOG_STATUSES = new Set([429, 502, 503, 504])
 
 const TABLES_PATH_REGEX = /\/tables\/([^/]+)/
 const DOCS_PATH_REGEX = /\/docs\/([^/]+)/
@@ -63,17 +63,10 @@ const WORKSPACES_PATH_REGEX = /\/workspaces\/([^/]+)/
 const ORGS_PATH_REGEX = /\/orgs\/([^/]+)/
 const KEY_ERROR_REGEX = /['`]([^'`]+)['`]/
 
-interface ValidatedResponse<TResponse> {
-  data: TResponse
-  validated: boolean
-  raw?: unknown
-}
-
 export class GristClient implements IGristClient {
   private client: AxiosInstance
   private baseUrl: string
   private apiKey: string
-  private retryConfig: RetryConfig
   private rateLimiter: RateLimiter
   private cache: ResponseCache
   private cacheEnabled: boolean
@@ -82,20 +75,12 @@ export class GristClient implements IGristClient {
   constructor(
     baseUrl: string,
     apiKey: string,
-    retryConfig?: Partial<RetryConfig>,
     rateLimiterConfig?: Partial<RateLimiterConfig>,
     cacheConfig?: Partial<ResponseCacheConfig>,
     enableCache = true
   ) {
     this.baseUrl = baseUrl
     this.apiKey = apiKey
-
-    this.retryConfig = {
-      maxRetries: retryConfig?.maxRetries ?? 3,
-      baseDelayMs: retryConfig?.baseDelayMs ?? 1000,
-      maxDelayMs: retryConfig?.maxDelayMs ?? 30000,
-      retryableStatuses: retryConfig?.retryableStatuses ?? [429, 502, 503, 504]
-    }
 
     this.rateLimiter = new RateLimiter(rateLimiterConfig)
     this.cache = new ResponseCache(cacheConfig)
@@ -148,21 +133,19 @@ export class GristClient implements IGristClient {
       }
     }
 
-    const result = await this.rateLimiter.schedule(() =>
-      this.retryWithBackoff(async () => {
-        try {
-          const response = await this.client.get<TResponse>(path, {
-            params,
-            ...options?.config
-          })
+    const result = await this.rateLimiter.schedule(async () => {
+      try {
+        const response = await this.client.get<TResponse>(path, {
+          params,
+          ...options?.config
+        })
 
-          return this.validateResponse(response.data, options)
-        } catch (error) {
-          this.logRequestError(error, 'GET', path, { params })
-          throw this.handleError(error, 'GET', path)
-        }
-      }, `GET ${path}`)
-    )
+        return this.validateResponse(response.data, options)
+      } catch (error) {
+        this.logRequestError(error, 'GET', path, { params })
+        throw this.handleError(error, 'GET', path)
+      }
+    })
 
     const duration = Date.now() - startTime
 
@@ -188,20 +171,18 @@ export class GristClient implements IGristClient {
     const startTime = Date.now()
     this.validateRequestSize(data)
 
-    const result = await this.rateLimiter.schedule(() =>
-      this.retryWithBackoff(async () => {
-        try {
-          const response = await this.client.post<TResponse>(path, data, options?.config)
+    const result = await this.rateLimiter.schedule(async () => {
+      try {
+        const response = await this.client.post<TResponse>(path, data, options?.config)
 
-          return this.validateResponse(response.data, options)
-        } catch (error) {
-          this.logRequestError(error, 'POST', path, {
-            dataSize: JSON.stringify(data).length
-          })
-          throw this.handleError(error, 'POST', path)
-        }
-      }, `POST ${path}`)
-    )
+        return this.validateResponse(response.data, options)
+      } catch (error) {
+        this.logRequestError(error, 'POST', path, {
+          dataSize: JSON.stringify(data).length
+        })
+        throw this.handleError(error, 'POST', path)
+      }
+    })
 
     const duration = Date.now() - startTime
 
@@ -223,20 +204,18 @@ export class GristClient implements IGristClient {
   ): Promise<TResponse> {
     this.validateRequestSize(data)
 
-    const result = await this.rateLimiter.schedule(() =>
-      this.retryWithBackoff(async () => {
-        try {
-          const response = await this.client.put<TResponse>(path, data, options?.config)
+    const result = await this.rateLimiter.schedule(async () => {
+      try {
+        const response = await this.client.put<TResponse>(path, data, options?.config)
 
-          return this.validateResponse(response.data, options)
-        } catch (error) {
-          this.logRequestError(error, 'PUT', path, {
-            dataSize: JSON.stringify(data).length
-          })
-          throw this.handleError(error, 'PUT', path)
-        }
-      }, `PUT ${path}`)
-    )
+        return this.validateResponse(response.data, options)
+      } catch (error) {
+        this.logRequestError(error, 'PUT', path, {
+          dataSize: JSON.stringify(data).length
+        })
+        throw this.handleError(error, 'PUT', path)
+      }
+    })
 
     this.invalidateCacheForPath(path)
 
@@ -250,20 +229,18 @@ export class GristClient implements IGristClient {
   ): Promise<TResponse> {
     this.validateRequestSize(data)
 
-    const result = await this.rateLimiter.schedule(() =>
-      this.retryWithBackoff(async () => {
-        try {
-          const response = await this.client.patch<TResponse>(path, data, options?.config)
+    const result = await this.rateLimiter.schedule(async () => {
+      try {
+        const response = await this.client.patch<TResponse>(path, data, options?.config)
 
-          return this.validateResponse(response.data, options)
-        } catch (error) {
-          this.logRequestError(error, 'PATCH', path, {
-            dataSize: JSON.stringify(data).length
-          })
-          throw this.handleError(error, 'PATCH', path)
-        }
-      }, `PATCH ${path}`)
-    )
+        return this.validateResponse(response.data, options)
+      } catch (error) {
+        this.logRequestError(error, 'PATCH', path, {
+          dataSize: JSON.stringify(data).length
+        })
+        throw this.handleError(error, 'PATCH', path)
+      }
+    })
 
     this.invalidateCacheForPath(path)
 
@@ -274,18 +251,16 @@ export class GristClient implements IGristClient {
     path: string | ApiPath,
     options?: RequestOptions<TResponse>
   ): Promise<TResponse> {
-    const result = await this.rateLimiter.schedule(() =>
-      this.retryWithBackoff(async () => {
-        try {
-          const response = await this.client.delete<TResponse>(path, options?.config)
+    const result = await this.rateLimiter.schedule(async () => {
+      try {
+        const response = await this.client.delete<TResponse>(path, options?.config)
 
-          return this.validateResponse(response.data, options)
-        } catch (error) {
-          this.logRequestError(error, 'DELETE', path)
-          throw this.handleError(error, 'DELETE', path)
-        }
-      }, `DELETE ${path}`)
-    )
+        return this.validateResponse(response.data, options)
+      } catch (error) {
+        this.logRequestError(error, 'DELETE', path)
+        throw this.handleError(error, 'DELETE', path)
+      }
+    })
 
     this.invalidateCacheForPath(path)
 
@@ -337,7 +312,7 @@ export class GristClient implements IGristClient {
 
     const status = error.response?.status
 
-    if (status && this.retryConfig.retryableStatuses.includes(status)) {
+    if (status && RETRIABLE_LOG_STATUSES.has(status)) {
       return 'retriable'
     }
 
@@ -421,104 +396,11 @@ export class GristClient implements IGristClient {
     }
   }
 
-  /** Calculate exponential backoff delay with jitter */
-  private calculateBackoffDelay(attempt: number): number {
-    const exponentialDelay = this.retryConfig.baseDelayMs * 2 ** attempt
-    const jitter = Math.random() * 0.3 * exponentialDelay
-    return Math.min(exponentialDelay + jitter, this.retryConfig.maxDelayMs)
-  }
-
-  /** Check if we should throw the error (non-retryable or exhausted retries) */
-  private shouldThrowRetryError(error: unknown, attempt: number, context: string): boolean {
-    if (!this.isRetryableError(error)) {
-      return true
-    }
-    if (attempt === this.retryConfig.maxRetries) {
-      this.logger.error('Retry exhausted', {
-        attempt: attempt + 1,
-        maxRetries: this.retryConfig.maxRetries,
-        context,
-        status: this.getErrorStatus(error)
-      })
-      return true
-    }
-    return false
-  }
-
-  /** Log retry attempt */
-  private logRetryAttempt(attempt: number, context: string, delayMs: number, error: unknown): void {
-    this.logger.debug('Retrying request after error', {
-      attempt: attempt + 1,
-      maxRetries: this.retryConfig.maxRetries,
-      context,
-      delayMs: Math.round(delayMs),
-      status: this.getErrorStatus(error)
-    })
-  }
-
-  // Exponential backoff with jitter to prevent thundering herd
-  private async retryWithBackoff<T>(fn: () => Promise<T>, context: string): Promise<T> {
-    let lastError: Error | undefined
-
-    for (let attempt = 0; attempt <= this.retryConfig.maxRetries; attempt++) {
-      try {
-        return await fn()
-      } catch (error) {
-        if (this.shouldThrowRetryError(error, attempt, context)) {
-          throw error
-        }
-
-        const retryAfterMs = this.getRetryAfterMs(error)
-        const delayMs = retryAfterMs
-          ? Math.min(retryAfterMs, this.retryConfig.maxDelayMs)
-          : this.calculateBackoffDelay(attempt)
-        lastError = error instanceof Error ? error : new Error(String(error))
-        this.logRetryAttempt(attempt, context, delayMs, error)
-        await this.sleep(delayMs)
-      }
-    }
-
-    throw lastError || new Error(`Retry failed for ${context}`)
-  }
-
-  private isRetryableError(error: unknown): boolean {
-    if (axios.isAxiosError(error)) {
-      // HTTP status-based retry (existing logic)
-      const status = error.response?.status
-      if (status !== undefined && this.retryConfig.retryableStatuses.includes(status)) {
-        return true
-      }
-
-      // Network-level error retry (new logic)
-      // Axios errors without response are typically network failures
-      if (error.response === undefined && error.code) {
-        const networkErrorCodes = ['ECONNRESET', 'ETIMEDOUT', 'ENOTFOUND', 'ECONNREFUSED', 'EPIPE']
-        if (networkErrorCodes.includes(error.code)) {
-          return true
-        }
-      }
-    }
-
-    return false
-  }
-
   private getErrorStatus(error: unknown): string {
     if (axios.isAxiosError(error)) {
       return error.response?.status?.toString() ?? 'unknown'
     }
     return 'unknown'
-  }
-
-  private getRetryAfterMs(error: unknown): number | undefined {
-    if (!axios.isAxiosError(error)) return undefined
-    const retryAfter = error.response?.headers?.['retry-after']
-    if (!retryAfter) return undefined
-    const seconds = Number.parseInt(retryAfter, 10)
-    return Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : undefined
-  }
-
-  private sleep(ms: number): Promise<void> {
-    return new Promise((resolve) => setTimeout(resolve, ms))
   }
 
   private detect500EncodingError(sanitizedMessage: string): boolean {
@@ -777,5 +659,3 @@ export class GristClient implements IGristClient {
     return this.cache.getStats()
   }
 }
-
-export type { ValidatedResponse, HttpMethod, RequestBody }

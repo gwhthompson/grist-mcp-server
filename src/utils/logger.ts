@@ -2,9 +2,9 @@
 
 import { getEnv } from './runtime.js'
 
-export type LogLevel = 'error' | 'warn' | 'info' | 'debug'
+type LogLevel = 'error' | 'warn' | 'info' | 'debug'
 
-export interface LogEntry {
+interface LogEntry {
   timestamp: string
   level: LogLevel
   message: string
@@ -12,7 +12,7 @@ export interface LogEntry {
   error?: { name: string; message: string; stack?: string }
 }
 
-export interface LoggerConfig {
+interface LoggerConfig {
   minLevel: LogLevel
   includeStackTraces: boolean
   prettyPrint: boolean

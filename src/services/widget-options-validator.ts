@@ -72,24 +72,3 @@ export function isValidWidgetOptions(value: unknown, columnType: string): boolea
     return false
   }
 }
-
-export function validateWidgetOptionsOnly(
-  widgetOptions: unknown,
-  columnType: string
-): { valid: boolean; errors?: string[] } {
-  if (!widgetOptions) {
-    return { valid: true }
-  }
-
-  const schema = getWidgetOptionsSchema(columnType)
-  const result = schema.safeParse(widgetOptions)
-
-  if (result.success) {
-    return { valid: true }
-  }
-
-  return {
-    valid: false,
-    errors: result.error.issues.map((e) => `${e.path.join('.')}: ${e.message}`)
-  }
-}

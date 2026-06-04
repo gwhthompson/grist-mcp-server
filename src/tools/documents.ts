@@ -8,7 +8,7 @@ import { DocIdSchema, ResponseFormatSchema, WorkspaceIdSchema } from '../schemas
 import { CreateDocumentOutputSchema } from '../schemas/output-schemas.js'
 import { defineStandardTool } from './factory/index.js'
 
-export const CreateDocumentSchema = z.strictObject({
+const CreateDocumentSchema = z.strictObject({
   name: z
     .string()
     .describe('Document name (1-200 characters)')
@@ -20,7 +20,7 @@ export const CreateDocumentSchema = z.strictObject({
   response_format: ResponseFormatSchema
 })
 
-export type CreateDocumentInput = z.infer<typeof CreateDocumentSchema>
+type CreateDocumentInput = z.infer<typeof CreateDocumentSchema>
 
 interface CreateDocumentOutput {
   success: boolean

@@ -14,6 +14,8 @@ This MCP server is tested against various Grist versions. The table below shows 
 
 | Grist Version | Test Date | Status |
 |---------------|-----------|--------|
+| 1.7.14 | 2026-06-04 | ✅ Passed (pinned — CI + vendor drift) |
+| 1.7.13 | 2026-06-04 | ✅ Passed (minimum supported) |
 | 1.7.x | 2025-12-05 | ✅ Passed (development) |
 
 ## Testing
@@ -28,7 +30,7 @@ docker run -d --name grist-test -p 8989:8484 \
   -e GRIST_FORCE_LOGIN=true \
   -e GRIST_DEFAULT_EMAIL=test@example.com \
   -e GRIST_SINGLE_ORG=example \
-  gristlabs/grist:v1.7.8
+  gristlabs/grist:1.7.14
 
 # Get API key
 sleep 10

@@ -12,16 +12,12 @@ import type {
   ToolContext,
   ToolDocumentation
 } from '../../registry/types.js'
-import type {
-  BaseBatchResponse,
-  BaseOperationResult
-} from '../../schemas/batch-operation-schemas.js'
 
 // =============================================================================
 // Pagination Types (previously in PaginatedGristTool)
 // =============================================================================
 
-export interface PaginationMetadata {
+interface PaginationMetadata {
   total: number
   offset: number
   limit: number
@@ -67,7 +63,7 @@ export interface ToolMetadata {
 /**
  * Base tool configuration shared by all tool kinds.
  */
-export interface BaseToolConfig<TInput extends ToolInputSchema> extends ToolMetadata {
+interface BaseToolConfig<TInput extends ToolInputSchema> extends ToolMetadata {
   /** Zod schema for input validation */
   readonly inputSchema: TInput
   /** Zod schema for output validation (optional) */
@@ -120,54 +116,4 @@ export interface PaginatedToolConfig<TInput extends ToolInputSchema, TItem>
     params: z.infer<TInput>,
     ctx: ToolContext
   ) => Promise<PaginatedResponse<TItem> & { nextSteps?: string[] }>
-}
-
-// =============================================================================
-// Batch Tool
-// =============================================================================
-
-/**
- * Configuration for a batch operation tool that processes multiple operations.
- */
-export interface BatchToolConfig<
-  TInput extends ToolInputSchema,
-  TOperation,
-  TResult extends BaseOperationResult,
-  TResponse extends BaseBatchResponse<TResult>
-> extends BaseToolConfig<TInput> {
-  readonly kind: 'batch'
-  /** Extract operations from params */
-  readonly getOperations: (params: z.infer<TInput>) => TOperation[]
-  /** Extract document ID from params */
-  readonly getDocId: (params: z.infer<TInput>) => string
-  /** Get human-readable action name for an operation */
-  readonly getActionName: (operation: TOperation) => string
-  /** Execute a single operation */
-  readonly executeOperation: (
-    ctx: ToolContext,
-    docId: string,
-    operation: TOperation,
-    index: number
-  ) => Promise<TResult>
-  /** Build success response from completed operations */
-  readonly buildSuccessResponse: (
-    docId: string,
-    results: TResult[],
-    params: z.infer<TInput>
-  ) => TResponse
-  /** Build failure response when an operation fails */
-  readonly buildFailureResponse: (
-    docId: string,
-    failedIndex: number,
-    failedOperation: TOperation,
-    completedResults: TResult[],
-    errorMessage: string,
-    params: z.infer<TInput>
-  ) => TResponse
-  /** Hook to modify result after execution */
-  readonly afterExecute?: (
-    result: TResponse,
-    params: z.infer<TInput>,
-    ctx: ToolContext
-  ) => Promise<TResponse>
 }

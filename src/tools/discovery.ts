@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { READ_ONLY_ANNOTATIONS, type ToolContext, type ToolDefinition } from '../registry/types.js'
+import { READ_ONLY_ANNOTATIONS, type ToolDefinition } from '../registry/types.js'
 import {
   DetailLevelWorkspaceSchema,
   PaginationSchema,
@@ -31,8 +31,6 @@ export const GetWorkspacesSchema = z.strictObject({
   response_format: ResponseFormatSchema,
   ...PaginationSchema.shape
 })
-
-export type GetWorkspacesInput = z.infer<typeof GetWorkspacesSchema>
 
 interface WorkspaceDoc {
   docId: string
@@ -75,10 +73,7 @@ function formatWorkspace(ws: WorkspaceInfo, detailLevel: string): FormattedWorks
   return base
 }
 
-export const GET_WORKSPACES_TOOL = definePaginatedTool<
-  typeof GetWorkspacesSchema,
-  FormattedWorkspace
->({
+const GET_WORKSPACES_TOOL = definePaginatedTool<typeof GetWorkspacesSchema, FormattedWorkspace>({
   name: 'grist_get_workspaces',
   title: 'Get Workspaces',
   description: 'List and search Grist workspaces and their documents to find a docId',
@@ -157,10 +152,6 @@ export const GET_WORKSPACES_TOOL = definePaginatedTool<
     ]
   }
 })
-
-export function getWorkspaces(context: ToolContext, params: GetWorkspacesInput) {
-  return GET_WORKSPACES_TOOL.handler(context, params)
-}
 
 // =============================================================================
 // Tool Definitions Export

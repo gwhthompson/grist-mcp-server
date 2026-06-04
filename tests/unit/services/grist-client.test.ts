@@ -59,11 +59,10 @@ describe('GristClient', () => {
       delete: vi.fn()
     }
 
-    // Create client with cache disabled and minimal retry for faster tests
+    // Create client with cache disabled for deterministic tests
     client = new GristClient(
       'https://docs.getgrist.com',
       'test-api-key',
-      { maxRetries: 0 },
       undefined,
       undefined,
       false // disable cache
@@ -246,13 +245,38 @@ describe('GristClient', () => {
     })
   })
 
+  describe('no retry policy (writes never double-apply)', () => {
+    // Guard: the client must NOT auto-retry. A re-applied POST /apply would silently
+    // double-apply (Grist's apply endpoint has no idempotency key). These pin the
+    // contract so a revived retry layer — which would call axios more than once —
+    // breaks the build.
+    it('does not retry a retryable status (503) — one call, then surfaces', async () => {
+      mockAxiosInstance.post.mockRejectedValue(createAxiosError(503, { error: 'unavailable' }))
+
+      await expect(client.post('/docs/abc123/apply', [])).rejects.toThrow()
+      expect(mockAxiosInstance.post).toHaveBeenCalledTimes(1)
+    })
+
+    it('does not retry a network drop (ECONNRESET) on a write — one call', async () => {
+      const netErr = new Error('socket hang up') as Error & {
+        isAxiosError: boolean
+        code: string
+      }
+      netErr.isAxiosError = true
+      netErr.code = 'ECONNRESET'
+      mockAxiosInstance.post.mockRejectedValue(netErr)
+
+      await expect(client.post('/docs/abc123/apply', [])).rejects.toThrow()
+      expect(mockAxiosInstance.post).toHaveBeenCalledTimes(1)
+    })
+  })
+
   describe('caching', () => {
     it('caches GET responses when enabled', async () => {
       // Create client with cache enabled
       const cachedClient = new GristClient(
         'https://docs.getgrist.com',
         'test-api-key',
-        { maxRetries: 0 },
         undefined,
         undefined,
         true // enable cache

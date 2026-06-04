@@ -6,7 +6,6 @@ import { describe, expect, it } from 'vitest'
 import { encodeChecked } from '../../../src/schemas/cell-codecs.js'
 import {
   buildAddColumnAction,
-  buildAddHiddenColumnAction,
   buildAddTableAction,
   buildBulkAddRecordAction,
   buildBulkRemoveRecordAction,
@@ -344,23 +343,6 @@ describe('buildRemoveTableAction', () => {
 
     expect(action.action).toBe('RemoveTable')
     expect(action.tableId).toBe('Products')
-  })
-})
-
-describe('buildAddHiddenColumnAction', () => {
-  it('builds action with formula', () => {
-    const action = buildAddHiddenColumnAction(
-      'Products' as TableId,
-      'gristHelper_Display',
-      '$Name + " - " + $Category'
-    )
-
-    expect(action.action).toBe('AddHiddenColumn')
-    expect(action.tableId).toBe('Products')
-    expect(action.colId).toBe('gristHelper_Display')
-    expect(action.colInfo.type).toBe('Any')
-    expect(action.colInfo.isFormula).toBe(true)
-    expect(action.colInfo.formula).toBe('$Name + " - " + $Category')
   })
 })
 

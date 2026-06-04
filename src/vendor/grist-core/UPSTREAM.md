@@ -10,9 +10,13 @@ the pinned tag (run in CI).
 
 | | |
 |---|---|
-| Tag | `v1.7.13` |
-| Commit | `586a286e47fffc07f16533fba4e66f6a5a44b689` |
+| Tag | `v1.7.14` |
+| Commit | `3b8acc0558dc8b873d01a6f78239ea9011176ce0` |
 | License | Apache-2.0 (grist-core) |
+
+> Bumped v1.7.13 → v1.7.14 (2026-06-04). Both vendored files (`GristData.ts`,
+> `formula_prompt.py`) are **byte-identical** between those two tags, so no
+> re-vendor was needed and `check-vendor-drift.sh` passes unchanged.
 
 ## Files (only those with a live relationship)
 

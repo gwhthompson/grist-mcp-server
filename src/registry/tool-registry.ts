@@ -2,7 +2,7 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import type { z } from 'zod'
 import { log } from '../utils/logger.js'
 import { getEnv } from '../utils/runtime.js'
-import type { ToolContext, ToolDefinition } from './tool-definitions.js'
+import type { ToolContext, ToolDefinition } from './types.js'
 
 interface McpToolOptions {
   readonly title: string
@@ -17,13 +17,13 @@ interface McpToolOptions {
   }
 }
 
-export interface ToolRegistrationResult {
+interface ToolRegistrationResult {
   readonly toolName: string
   readonly success: boolean
   readonly error?: Error
 }
 
-export interface BatchRegistrationSummary {
+interface BatchRegistrationSummary {
   readonly total: number
   readonly successful: number
   readonly failed: number
@@ -60,7 +60,7 @@ function validateOutputSchema(
   }
 }
 
-export function registerTool<TSchema extends z.ZodTypeAny>(
+function registerTool<TSchema extends z.ZodTypeAny>(
   server: McpServer,
   context: ToolContext,
   definition: ToolDefinition<TSchema>

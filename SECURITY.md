@@ -18,11 +18,6 @@ model's sandbox**:
   *declared intent* (structured, schema-validated tool inputs), so injected
   document content cannot turn the server into a "confused deputy" acting on
   attacker-chosen documents.
-- The optional Cloudflare Worker deployment authenticates per request via the
-  `X-Grist-API-Key` header, creates a fresh per-request server instance (no
-  shared credentials between requests), and validates any `X-Grist-Base-URL`
-  override against SSRF — rejecting private/internal network addresses and
-  non-HTTP(S) schemes.
 
-When self-hosting, prefer the local stdio server so both the key and the Grist
-instance stay on your machine.
+The server runs as a local stdio process, so both the key and (when self-hosting)
+the Grist instance stay on your machine.

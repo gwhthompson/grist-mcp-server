@@ -10,7 +10,7 @@ npm run lint:strict-mode   # Audit tool input schemas for Anthropic strict-mode 
 npm run grist              # Docker management (see below)
 ```
 
-**Bun is supported as a dev runtime.** `bun install`, `bun run test:unit`, `bun run dev` all work. CI matrix tests both Node 20+ and Bun 1.3.x. Production artifact stays Node-compatible (`dist/` via `tsc`) for npm/MCPB/Cloudflare Workers reach. `bun.lock` is committed alongside `package-lock.json`.
+**Bun is supported as a dev runtime.** `bun install`, `bun run test:unit`, `bun run dev` all work. CI matrix tests both Node 20+ and Bun 1.3.x. Production artifact stays Node-compatible (`dist/` via `tsc`) for npm/MCPB reach. `bun.lock` is committed alongside `package-lock.json`.
 
 **Definition of done:** `npm run build && npm run check && npm test` all pass. No `any` types.
 

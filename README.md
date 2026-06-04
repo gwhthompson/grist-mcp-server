@@ -69,45 +69,6 @@ Add to your MCP config:
 }
 ```
 
-### Cloudflare Workers (HTTP transport)
-
-Deploy as a remote MCP server using Cloudflare Workers for HTTP-based access.
-
-**Local development:**
-
-```bash
-npm run worker:dev
-```
-
-**Deploy to Cloudflare:**
-
-```bash
-npm run worker:deploy
-```
-
-**Configuration:**
-
-The Workers deployment uses header-based authentication:
-
-- `X-Grist-API-Key`: Your Grist API key (required)
-- `X-Grist-Base-URL`: Grist instance URL (optional, defaults to `https://docs.getgrist.com`)
-
-**Endpoint:** `https://your-worker.workers.dev/mcp`
-
-**Example request:**
-
-```bash
-curl -X POST https://your-worker.workers.dev/mcp \
-  -H "Content-Type: application/json" \
-  -H "X-Grist-API-Key: your_api_key" \
-  -d '{"jsonrpc":"2.0","method":"tools/list","id":1}'
-```
-
-**Notes:**
-- Stateless design: Each request creates a fresh server instance
-- CORS enabled for all origins (safe because auth uses headers, not cookies)
-- Configure environment variables via `wrangler secret put GRIST_API_KEY`
-
 ## Tools
 
 <!-- TOOLS_TABLE_START -->
@@ -116,7 +77,7 @@ curl -X POST https://your-worker.workers.dev/mcp \
 | `grist_get_workspaces` | List workspaces with their documents |
 | `grist_get_schema` | Typed Python schema view (fetchPythonCode + synthesized stubs) |
 | `grist_query` | Typed filter/select/sort/paginate read of table records |
-| `grist_bulk_update_where` | Write-side composition primitive: filter + update in one call |
+| `grist_apply_spec` | The write/validate primitive: declarative spec → atomic applies, engine-validated, reversible |
 | `grist_create_document` | Create new Grist documents or copy existing ones |
 <!-- TOOLS_TABLE_END -->
 
@@ -140,7 +101,7 @@ curl -X POST https://your-worker.workers.dev/mcp \
 
 ```
 1. grist_get_schema(docId) → confirm table and column names
-2. grist_bulk_update_where → filter + update in one call (use dryRun to preview)
+2. grist_apply_spec op:"update_where" → filter + update in one call (set dryRun:true to preview)
 ```
 
 ## Troubleshooting

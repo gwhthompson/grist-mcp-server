@@ -46,14 +46,14 @@ describe('NextStepsBuilder', () => {
 
     it('adds tool with multiple context params', () => {
       const builder = new NextStepsBuilder()
-      builder.addRelatedTool('grist_bulk_update_where', { docId: 'abc', tableId: 'Users' })
-      expect(builder.build()).toEqual(['Use grist_bulk_update_where with docId=abc, tableId=Users'])
+      builder.addRelatedTool('grist_apply_spec', { docId: 'abc', tableId: 'Users' })
+      expect(builder.build()).toEqual(['Use grist_apply_spec with docId=abc, tableId=Users'])
     })
 
     it('filters out undefined context values', () => {
       const builder = new NextStepsBuilder()
-      builder.addRelatedTool('grist_bulk_update_where', { docId: 'abc', tableId: undefined })
-      expect(builder.build()).toEqual(['Use grist_bulk_update_where with docId=abc'])
+      builder.addRelatedTool('grist_apply_spec', { docId: 'abc', tableId: undefined })
+      expect(builder.build()).toEqual(['Use grist_apply_spec with docId=abc'])
     })
 
     it('falls back to no params if all context values undefined', () => {
@@ -66,14 +66,14 @@ describe('NextStepsBuilder', () => {
   describe('addVerifyHint', () => {
     it('adds verify hint without context', () => {
       const builder = new NextStepsBuilder()
-      builder.addVerifyHint('grist_bulk_update_where')
-      expect(builder.build()).toEqual(['Verify with grist_bulk_update_where'])
+      builder.addVerifyHint('grist_apply_spec')
+      expect(builder.build()).toEqual(['Verify with grist_apply_spec'])
     })
 
     it('adds verify hint with context', () => {
       const builder = new NextStepsBuilder()
-      builder.addVerifyHint('grist_bulk_update_where', { tableId: 'Users' })
-      expect(builder.build()).toEqual(['Verify with grist_bulk_update_where using tableId=Users'])
+      builder.addVerifyHint('grist_apply_spec', { tableId: 'Users' })
+      expect(builder.build()).toEqual(['Verify with grist_apply_spec using tableId=Users'])
     })
   })
 

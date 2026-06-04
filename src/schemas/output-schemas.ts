@@ -6,7 +6,7 @@
  * match each tool's return value.
  *
  * Only tools whose output benefits from a shared, reused schema live here
- * (grist_get_schema and grist_bulk_update_where define their output schemas inline).
+ * (grist_get_schema and grist_apply_spec define their output schemas inline).
  */
 
 import { z } from 'zod'

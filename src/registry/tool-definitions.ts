@@ -1,19 +1,19 @@
 /**
- * Tool definitions aggregator (v4.0).
+ * Tool definitions aggregator.
  *
- * A small, typed MCP surface: discovery + schema + a typed read + a composed
- * write + document bootstrap.
+ * A small, typed MCP surface: discovery + schema + a typed read + a declarative
+ * validated write + a composed write + document bootstrap.
  *
  * Tools:
  * - `grist_get_workspaces`    pre-doc discovery (surfaces docs[] per workspace)
  * - `grist_create_document`   bootstrap
  * - `grist_get_schema`        typed Python + .pyi stub view for grounding
  * - `grist_query`             typed filter/select/sort/paginate read
- * - `grist_bulk_update_where` server-side composition (filter → BulkUpdateRecord)
+ * - `grist_apply_spec`        declarative apply / fork-validate / undo (incl. conditional update_where/delete_where)
  */
 
 import type { z } from 'zod'
-import { BULK_UPDATE_WHERE_TOOL } from '../tools/bulk-update-where.js'
+import { APPLY_SPEC_TOOL } from '../tools/apply-spec.js'
 import { DISCOVERY_TOOLS } from '../tools/discovery.js'
 import { DOCUMENT_TOOLS } from '../tools/documents.js'
 import { GET_SCHEMA_TOOL } from '../tools/get-schema.js'
@@ -36,7 +36,7 @@ export {
 } from './types.js'
 
 /**
- * All MCP tools (v4.0: 4 tools).
+ * All MCP tools (5 tools).
  *
  * Single source of truth for tool registration.
  */
@@ -44,7 +44,7 @@ export const ALL_TOOLS: ReadonlyArray<ToolDefinition> = [
   ...DISCOVERY_TOOLS,
   GET_SCHEMA_TOOL,
   QUERY_TOOL,
-  BULK_UPDATE_WHERE_TOOL,
+  APPLY_SPEC_TOOL,
   ...DOCUMENT_TOOLS
 ] as const
 

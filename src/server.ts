@@ -24,12 +24,13 @@ Grist is an open-source relational spreadsheet platform. Use these tools when th
 - grist_get_workspaces — discovery: lists workspaces with their documents (docId + name).
 - grist_create_document — create a new document; returns its docId.
 - grist_get_schema — typed schema view of a document (engine Python + .pyi stubs). Read this before writing formulas or schema changes.
-- grist_bulk_update_where — server-side conditional bulk update (filter → update) with dryRun preview.
+- grist_query — typed read: filter/select/sort/paginate records.
+- grist_apply_spec — declarative write: ordered ops (tables, columns, records, keyed upsert, conditional update_where/delete_where). mode:"validate" dry-runs formulas on a throwaway fork; mode:"undo" reverts a prior apply.
 
 ### Workflow
 1. grist_get_workspaces to find a docId (or grist_create_document to make one).
 2. grist_get_schema(docId) before authoring formulas, SQL, or schema changes.
-3. grist_bulk_update_where for conditional bulk edits.
+3. grist_query to read; grist_apply_spec to write (use op:"update_where"/"delete_where" with dryRun:true to preview conditional edits).
 
 ### Constraints
 - docId: 22-char Base58 identifier (excludes 0OIl)
@@ -128,7 +129,7 @@ export function createGristMcpServer(
     client,
     schemaCache,
     context,
-    // biome-ignore lint/suspicious/useAwait: Returns Promise<void> for waitUntil() compatibility in worker.ts
+    // biome-ignore lint/suspicious/useAwait: async for a uniform Promise-returning cleanup contract (callers await it on shutdown)
     cleanup: async () => {
       // Stop and clear schema cache
       schemaCache.stopCleanup()

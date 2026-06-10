@@ -248,12 +248,37 @@ jobs:
         run: npm run test:integration
 
   # ========================================
+  # v6 Suite (bun test + Docker via preload)
+  # ========================================
+  test-v6-bun:
+    name: v6 Tests (Bun)
+    runs-on: ubuntu-latest
+    needs: lint-and-typecheck
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.x
+
+      - name: Install dependencies (Bun)
+        run: bun install --no-save
+
+      - name: Run v6 suite on Bun
+        run: bun run test:v6
+
+  # ========================================
   # Bundle and Package (MCPB)
   # ========================================
   bundle-and-package:
     name: Bundle & Package
     runs-on: ubuntu-latest
-    needs: [test-unit, test-integration]
+    needs: [test-unit, test-integration, test-v6-bun]
     permissions:
       contents: read
 

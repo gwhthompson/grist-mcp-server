@@ -210,6 +210,13 @@ export class GristContainer {
       `0:${CONTAINER_PORT}`,
       '-e',
       `GRIST_BOOT_KEY=${BOOT_KEY}`,
+      // grist-core ≥1.7.14 seeds GRIST_IN_SERVICE=false into install prefs on a fresh
+      // install with a boot key, gating all non-admin API calls behind /boot setup with
+      // 503 "Grist is not yet configured" (FlexServer.addSetupGate). Internal home→doc
+      // worker calls (e.g. doc deletion) carry no admin identity, so they get gated too.
+      // The env var takes priority over the DB pref and marks the install in service.
+      '-e',
+      'GRIST_IN_SERVICE=true',
       '-e',
       'GRIST_FORCE_LOGIN=true',
       '-e',

@@ -1,0 +1,4 @@
+# Bun test harness for the v6 suite (tests/v6 during migration; tests/ after step 8).
+# The preload provides the Docker Grist lifecycle: lazy ensureGrist() + run-scoped teardown.
+[test]
+preload = ["./tests/v6/preload.ts"]

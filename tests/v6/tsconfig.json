@@ -3,7 +3,7 @@
   "compilerOptions": {
     "rootDir": "../..",
     "noEmit": true,
-    "types": ["bun"]
+    "types": ["bun-types"]
   },
   "include": ["./**/*", "../../scripts/grist-docker.ts"]
 }

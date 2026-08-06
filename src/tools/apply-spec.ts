@@ -34,6 +34,7 @@
 import { z } from 'zod'
 import {
   type CompiledBatch,
+  CompileError,
   type Operation as CompileOp,
   compileOps,
   type DocSchema,
@@ -590,25 +591,19 @@ function buildDocSchema(meta: Record<string, TableDataAction>): DocSchema {
 // Compilation with spec-global error attribution
 // ─────────────────────────────────────────────────────────────────────────────
 
-/** compile.ts prefixes a failure with the op's index WITHIN the array it was given. */
-const COMPILE_INDEX_RE = /^operation (\d+) \([a-z_]+\): /
-
 /**
  * Compile one segment, restating any failure with the operation's SPEC-GLOBAL index — a segment
- * starts wherever the previous pages/where op ended, so the local index compile.ts reports would name
- * the wrong operation in any spec that mixes them.
+ * starts wherever the previous pages/where op ended, so the segment-local index CompileError
+ * carries would name the wrong operation in any spec that mixes them.
  */
 function compileSegment(ops: CompileOp[], indexes: number[], schema: DocSchema): CompiledBatch[] {
   try {
     return compileOps(ops, schema)
   } catch (err) {
-    const message = (err as Error).message
-    const local = Number(COMPILE_INDEX_RE.exec(message)?.[1] ?? 0)
-    throw new OpFailure(
-      indexes[local] ?? indexes[0] ?? 0,
-      ops[local]?.op ?? 'operation',
-      message.replace(COMPILE_INDEX_RE, '')
-    )
+    if (err instanceof CompileError) {
+      throw new OpFailure(indexes[err.opIndex] ?? indexes[0] ?? 0, err.op, err.detail)
+    }
+    throw new OpFailure(indexes[0] ?? 0, ops[0]?.op ?? 'operation', (err as Error).message)
   }
 }
 

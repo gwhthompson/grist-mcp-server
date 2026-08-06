@@ -746,6 +746,22 @@ export function projectSchema(schema: DocSchema, ops: Operation[]): DocSchema {
   return working
 }
 
+/** A failed compile, carrying the failing op's position structurally — no message parsing. */
+export class CompileError extends Error {
+  constructor(
+    /** Index of the failing op WITHIN the array handed to compileOps (segment-local). */
+    readonly opIndex: number,
+    /** The failing op's kind, e.g. 'add_records'. */
+    readonly op: Operation['op'],
+    /** The failure itself, without the positional prefix. */
+    readonly detail: string,
+    cause: unknown
+  ) {
+    super(`operation ${opIndex} (${op}): ${detail}`, { cause })
+    this.name = 'CompileError'
+  }
+}
+
 /**
  * Compile an ordered spec into applyUserActions batches.
  *
@@ -770,7 +786,7 @@ export function compileOps(ops: Operation[], schema: DocSchema): CompiledBatch[]
         actions = emitData(op, working)
       }
     } catch (err) {
-      throw new Error(`operation ${index} (${op.op}): ${(err as Error).message}`, { cause: err })
+      throw new CompileError(index, op.op, (err as Error).message, err)
     }
     if (actions.length === 0) continue
     const kind = schemaOp ? 'schema' : 'data'

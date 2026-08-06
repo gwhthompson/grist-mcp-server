@@ -1,85 +1,125 @@
 /**
  * grist_apply_spec — declarative, validated, reversible document mutation.
  *
- * One tool, three modes:
- *  - apply (default): run an ordered list of operations against the doc. Mutation
- *    goes over the hardened REST POST /apply path (rate-limit, retry, size guard,
- *    encoding-error detection + the encodeChecked type-validate + pre-encode). Each
- *    op is its own atomic /apply; the engine does NOT make multiple applies
- *    transactional, so on a mid-spec failure we best-effort COMPENSATING-UNDO the
- *    applies that already committed and report partial:true. The success result
- *    carries an undoToken (ordered actionNum+hash list) for later reversal.
- *  - validate: run the SAME operations on a throwaway fork (REST /copy → apply →
- *    typed breadth-scan + WS getFormulaError depth → DELETE fork in finally) and
- *    return a classified report. Nothing touches the real doc.
- *  - undo: best-effort inverse replay of a prior apply via its undoToken. This is
- *    NOT a transaction — it reverts rows/cols it created (losing any intervening
- *    edits) and skips already-deleted ones. WS applyUserActionsById, oldest-first.
+ * One tool, three modes, one WebSocket per call:
  *
- * WS (grist-ws.ts withDoc) is a narrow specialist used only for getFormulaError
- * (validate depth) and applyUserActionsById (undo) — the two RPCs REST can't do.
+ *  - apply (default): openDoc → startBundle → walk the operations → stopBundle.
+ *    Contiguous non-pages ops compile to UserAction batches (compile.ts) and each
+ *    batch is ONE applyUserActions; pages ops run their read/apply-interleaved
+ *    orchestration (tools/pages.ts) through the same recorder. Because the whole
+ *    spec rides one bundle, its applies chain into a single undo unit: the
+ *    returned undoToken reverts the lot in one call, and a mid-spec failure is
+ *    rolled back the same way — one applyUserActionsById(nums, hashes, true)
+ *    (probe A3, .claude/research/v6-probe-results.md).
+ *  - validate: compile the same operations and replay them on a throwaway fork
+ *    (validate.ts) — real engine, real formula errors with Python tracebacks,
+ *    and nothing written to the real document.
+ *  - undo: one applyUserActionsById from a prior apply's undoToken.
  *
- * Every wire behaviour here is proven live against Grist v1.7.13
- * (.claude/research/wire-validation-results.md).
+ * Structure worth knowing before editing:
+ *
+ * - The Zod DSL below is the product surface; its `.describe()` text is what the
+ *   model reads. It parses straight into compile.ts's `Operation` and pages.ts's
+ *   `PagesOperation` — no parallel type zoo.
+ * - The spec is walked in SEGMENTS. A pages op or a where-op ends the pending
+ *   segment, because both need the engine state the preceding ops produce: pages
+ *   ops read live meta tables, where-ops resolve their row ids through a filtered
+ *   read. `projectSchema` carries schema effects across the boundary.
+ * - REST appears here exactly once, for that filtered read — the only piece of
+ *   this tool the Comm socket cannot carry.
+ * - Every engine write goes through the session recorder, which is what makes
+ *   pages writes part of the same undo token as compiled writes.
  */
 
 import { z } from 'zod'
-import { buildColumnTypeMap } from '../domain/operations/base.js'
-import type { ToolContext } from '../registry/types.js'
-import { ApplyResponseSchema, CellValueInputSchema } from '../schemas/api-responses.js'
 import {
-  encodeChecked,
-  encodeForApi,
-  resolveColumnType,
-  validateForColumn
-} from '../schemas/cell-codecs.js'
-import { ColIdSchema, DocIdSchema, ResponseFormatSchema, TableIdSchema } from '../schemas/common.js'
+  type CompiledBatch,
+  type Operation as CompileOp,
+  compileOps,
+  type DocSchema,
+  encodeFilter,
+  projectSchema
+} from '../compile.js'
+import type { GristEnv } from '../env.js'
+import { rest } from '../rest.js'
+import { validateActions } from '../validate.js'
 import {
-  buildAddColumnAction,
-  buildAddTableAction,
-  buildBulkAddOrUpdateRecordAction,
-  buildBulkAddRecordAction,
-  buildBulkRemoveRecordAction,
-  buildCreateViewSectionAction,
-  buildModifyColumnAction,
-  buildRemoveColumnAction,
-  buildRemoveTableAction,
-  buildRenameColumnAction,
-  buildRenameTableAction,
-  buildSetDisplayFormulaAction,
-  buildUpdateColumnMetadataAction,
-  buildUpdateMetadataAction
-} from '../services/action-builder.js'
-import { serializeUserActions } from '../services/action-serializer.js'
-import { withDoc } from '../services/grist-ws.js'
-import { groupUpdateRecords, groupUpsertRecords, homogeneous } from '../services/record-grouping.js'
-import { toColId, toDocId, toRowId, toTableId } from '../types/advanced.js'
-import type {
-  ApplyResponse,
-  BulkColValues,
-  CellValue,
-  HomogeneousCols,
-  UpsertOptions,
-  UserActionObject
-} from '../types.js'
-import { assertRetValueEnvelope } from '../validators/apply-response.js'
+  type ApplyResult,
+  type DocHandle,
+  type TableDataAction,
+  type UserAction,
+  WsConnection,
+  withDoc
+} from '../ws.js'
 import { defineStandardTool } from './factory/index.js'
-
-const REF_TYPE_RE = /^(?:Ref|RefList):(.+)$/
-
-/** `Ref:People` / `RefList:People` → `People`; otherwise null. */
-function referencedTableId(type: string): string | null {
-  return REF_TYPE_RE.exec(type)?.[1] ?? null
-}
+import { executePagesOp, type PagesOperation, type PagesOpResult } from './pages.js'
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Input schema — flat ordered `operations` z.union + top-level `mode`.
 // Strict-mode rules (scripts/lint-strict-mode-schemas.ts): z.union ONLY (no
 // discriminatedUnion → oneOf); NO .min/.max/.regex (constraints live in
 // .describe()); .int() is safe; NO root .refine (cross-field checks in execute()).
+// The id/cell schemas are defined here rather than imported so the tool keeps no
+// dependency on the v5 schema layer.
 // ─────────────────────────────────────────────────────────────────────────────
 
-const Cell = CellValueInputSchema
+/** Python 3.12 keywords — unusable as table/column ids, since Grist formulas are Python. */
+const PYTHON_KEYWORDS = new Set(
+  (
+    'False None True and not or if elif else for while break continue pass def class lambda ' +
+    'return yield try except finally raise import from as global nonlocal with async await ' +
+    'assert del in is'
+  ).split(' ')
+)
+
+const DOC_ID_RE = /^[1-9A-HJ-NP-Za-km-z]{22}$/
+const TABLE_ID_RE = /^[A-Z_][A-Za-z0-9_]*$/
+const COL_ID_RE = /^[A-Za-z_][A-Za-z0-9_]*$/
+
+const DocId = z
+  .string()
+  .describe('Grist document ID: 22-char Base58 (excludes 0/O/I/l)')
+  .refine((v) => DOC_ID_RE.test(v), {
+    error: 'Document ID must be 22 Base58 characters (excludes 0OIl)'
+  })
+
+const TableId = z
+  .string()
+  .describe(
+    'Grist table ID: Python identifier starting with uppercase letter or underscore (1-64 chars). ' +
+      'Cannot be a Python keyword.'
+  )
+  .refine((v) => v.length > 0 && v.length <= 64, { error: 'Table ID must be 1-64 characters' })
+  .refine((v) => TABLE_ID_RE.test(v), {
+    error:
+      'Table ID must start with uppercase letter or underscore, followed by letters, numbers, or underscores'
+  })
+  .refine((v) => !PYTHON_KEYWORDS.has(v), {
+    error: 'Table ID cannot be a Python keyword (Grist uses Python for formulas)'
+  })
+
+const ColId = z
+  .string()
+  .describe(
+    'Grist column ID: Python identifier, 1-64 chars. Cannot be a Python keyword or start with gristHelper_.'
+  )
+  .refine((v) => v.length > 0 && v.length <= 64, { error: 'Column ID must be 1-64 characters' })
+  .refine((v) => COL_ID_RE.test(v), { error: 'Column ID must be a valid Python identifier' })
+  .refine((v) => !PYTHON_KEYWORDS.has(v), {
+    error: 'Column ID cannot be a Python keyword (Grist uses Python for formulas)'
+  })
+  .refine((v) => !v.startsWith('gristHelper_'), {
+    error: 'Column ID cannot start with gristHelper_ (reserved prefix)'
+  })
+
+const Cell = z.union([
+  z.null().describe('Empty cell'),
+  z.string().describe('Text, or ISO date/datetime for Date/DateTime columns'),
+  z.number().describe('Number, timestamp, or row ID for Ref columns'),
+  z.boolean().describe('True or false'),
+  z.array(z.union([z.string(), z.number()])).describe('Array for ChoiceList/RefList/Attachments')
+])
+
 const RecordFields = z
   .record(z.string(), Cell)
   .describe(
@@ -88,7 +128,7 @@ const RecordFields = z
 
 /** One column shape, shared by add_table / add_column; modify_column uses .partial(). */
 const ColumnDef = z.strictObject({
-  colId: ColIdSchema,
+  colId: ColId,
   type: z
     .string()
     .describe(
@@ -107,7 +147,7 @@ const ColumnDef = z.strictObject({
     .array(z.string())
     .describe('Choice/ChoiceList only: allowed values in natural form like ["Open","Closed"].')
     .optional(),
-  visibleCol: ColIdSchema.describe(
+  visibleCol: ColId.describe(
     'Ref/RefList ONLY: the colId IN THE REFERENCED TABLE to display (e.g. "Name"). ' +
       'Pass the readable column name, never a number. The tool wires gristHelper_Display ' +
       'via SetDisplayFormula. Do NOT nest this inside widgetOptions.'
@@ -151,47 +191,47 @@ const operation = z.union([
   // ── TABLE ──
   z.strictObject({
     op: z.literal('add_table'),
-    tableId: TableIdSchema,
+    tableId: TableId,
     columns: z
       .array(ColumnDef)
       .describe('At least one column. Do NOT include manualSort — Grist adds it.')
   }),
   z.strictObject({
     op: z.literal('rename_table'),
-    tableId: TableIdSchema,
-    newTableId: TableIdSchema
+    tableId: TableId,
+    newTableId: TableId
   }),
   z
-    .strictObject({ op: z.literal('remove_table'), tableId: TableIdSchema })
+    .strictObject({ op: z.literal('remove_table'), tableId: TableId })
     .describe(
       'HARD delete: schema + all rows + dependent Refs nulled. Reversible only via the undo token.'
     ),
   // ── COLUMN ──
-  z.strictObject({ op: z.literal('add_column'), tableId: TableIdSchema, column: ColumnDef }),
+  z.strictObject({ op: z.literal('add_column'), tableId: TableId, column: ColumnDef }),
   z.strictObject({
     op: z.literal('modify_column'),
-    tableId: TableIdSchema,
-    colId: ColIdSchema,
+    tableId: TableId,
+    colId: ColId,
     changes: ColumnDef.partial().describe(
       'Fields to change. Include type if changing widgetOptions/visibleCol/choices.'
     )
   }),
   z.strictObject({
     op: z.literal('rename_column'),
-    tableId: TableIdSchema,
-    colId: ColIdSchema,
-    newColId: ColIdSchema
+    tableId: TableId,
+    colId: ColId,
+    newColId: ColId
   }),
-  z.strictObject({ op: z.literal('remove_column'), tableId: TableIdSchema, colId: ColIdSchema }),
+  z.strictObject({ op: z.literal('remove_column'), tableId: TableId, colId: ColId }),
   // ── RECORDS ──
   z.strictObject({
     op: z.literal('add_records'),
-    tableId: TableIdSchema,
+    tableId: TableId,
     records: z.array(RecordFields).describe('At least one record; column-named natural values.')
   }),
   z.strictObject({
     op: z.literal('update_records'),
-    tableId: TableIdSchema,
+    tableId: TableId,
     updates: z
       .array(
         z.strictObject({
@@ -203,15 +243,15 @@ const operation = z.union([
   }),
   z.strictObject({
     op: z.literal('remove_records'),
-    tableId: TableIdSchema,
+    tableId: TableId,
     rowIds: z
       .array(z.number().int())
       .describe('Positive rowIds to delete. Keep batches reasonable (≤500 recommended).')
   }),
-  // ── KEYED UPSERT (its own apply — cannot share with schema changes) ──
+  // ── KEYED UPSERT ──
   z.strictObject({
     op: z.literal('upsert_records'),
-    tableId: TableIdSchema,
+    tableId: TableId,
     records: z
       .array(
         z.strictObject({
@@ -221,9 +261,7 @@ const operation = z.union([
           fields: RecordFields.describe('Columns written on insert or update.')
         })
       )
-      .describe(
-        'Each row: {require, fields}. Compiles to BulkAddOrUpdateRecord (its own atomic apply).'
-      ),
+      .describe('Each row: {require, fields}. Compiles to BulkAddOrUpdateRecord.'),
     onMissing: z
       .enum(['add', 'skip'])
       .describe('add (default): insert when no match. skip: update-only.')
@@ -240,7 +278,7 @@ const operation = z.union([
   // ── CONDITIONAL (server-side filter → mutate) ──
   z.strictObject({
     op: z.literal('update_where'),
-    tableId: TableIdSchema,
+    tableId: TableId,
     where: WhereFilter,
     set: RecordFields,
     maxRows: z.number().int().describe('Safety cap on rows touched. Default 1000.').optional(),
@@ -254,7 +292,7 @@ const operation = z.union([
   }),
   z.strictObject({
     op: z.literal('delete_where'),
-    tableId: TableIdSchema,
+    tableId: TableId,
     where: WhereFilter,
     maxRows: z.number().int().describe('Safety cap. Default 1000.').optional(),
     dryRun: z
@@ -265,7 +303,7 @@ const operation = z.union([
       )
       .optional()
   }),
-  // ── PAGES (views / widgets) ── each is its own atomic /apply, grouped into one undo token.
+  // ── PAGES (views / widgets) ── read/apply-interleaved, inside the spec's one undo token.
   z.strictObject({
     op: z.literal('rename_page'),
     viewRef: z
@@ -293,7 +331,7 @@ const operation = z.union([
       widgets: z
         .array(
           z.strictObject({
-            tableId: TableIdSchema.describe('The existing data table this widget shows.'),
+            tableId: TableId.describe('The existing data table this widget shows.'),
             widgetType: z
               .enum(['grid', 'card', 'card_list', 'form'])
               .describe(
@@ -342,20 +380,20 @@ const operation = z.union([
 ])
 
 const ApplySpecSchema = z.strictObject({
-  docId: DocIdSchema,
+  docId: DocId,
   mode: z
     .enum(['apply', 'validate', 'undo'])
     .describe(
       'apply (default): mutate the doc. validate: dry-run the SAME operations on a throwaway fork and ' +
-        'return a classified report — nothing touches the real doc. undo: best-effort revert a prior apply.'
+        'return a classified report — nothing touches the real doc. undo: revert a prior apply.'
     )
     .optional(),
   operations: z
     .array(operation)
     .describe(
-      'Ordered, heterogeneous operations, executed top-to-bottom. Each is its own atomic /apply; the spec ' +
-        'is NOT transactional across operations, but a mid-spec failure triggers best-effort compensating-undo. ' +
-        'Required for mode apply/validate; ignored for mode undo.'
+      'Ordered, heterogeneous operations, executed top-to-bottom inside ONE undo bundle: the returned ' +
+        'undoToken reverts the whole spec in a single call, and a mid-spec failure rolls the committed ' +
+        'operations back the same way. Required for mode apply/validate; ignored for mode undo.'
     )
     .optional(),
   undoToken: z
@@ -366,14 +404,20 @@ const ApplySpecSchema = z.strictObject({
       actionHashes: z.array(z.string()).describe('Parallel to actionNums, same order.')
     })
     .describe(
-      'Returned by a prior apply. Required when mode is undo. Best-effort inverse replay, not a DB rollback.'
+      'Returned by a prior apply. Required when mode is undo. Inverse replay of the bundled actions, ' +
+        'not a DB rollback.'
     )
     .optional(),
-  response_format: ResponseFormatSchema
+  response_format: z
+    .enum(['json', 'markdown', 'concise'])
+    .default('json')
+    .describe('json: programmatic. markdown: display. concise: IDs only')
 })
 
-type Operation = z.infer<typeof operation>
-type ColumnDefInput = z.infer<typeof ColumnDef>
+type SpecOperation = z.infer<typeof operation>
+
+/** The parsed tool input, minus the presentation-only `response_format`. */
+export type ApplySpecParams = Omit<z.infer<typeof ApplySpecSchema>, 'response_format'>
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Output schema
@@ -382,13 +426,14 @@ type ColumnDefInput = z.infer<typeof ColumnDef>
 const AppliedStepSchema = z.object({
   opIndex: z.number(),
   op: z.string(),
+  // The applyUserActions this op rode. Several ops share one actionNum when they compile into the
+  // same batch; -1 marks a step that wrote nothing (dry run, 0-match).
   actionNum: z.number(),
   actionHash: z.string().nullable(),
   summary: z.string(),
-  // `isModification` from the /apply envelope: false ⇒ the engine stored nothing
-  // (e.g. an update whose submitted values already matched). Reliable for updates;
-  // NOT trustworthy for removes (true even when ids were already absent), so it is
-  // only emitted for ops where it is meaningful.
+  // `isModification` from the apply envelope: false ⇒ the engine stored nothing (e.g. an update whose
+  // submitted values already matched). Emitted ONLY when this op was alone in its batch — otherwise
+  // the flag belongs to the batch, not to this op, and reporting it would be a guess.
   modified: z.boolean().optional(),
   // Upsert only: input records the engine resolved to NO write (recordIds[i] === []),
   // i.e. multi-match under onMany:none, or onMissing/onMatch:skip. Derived from the
@@ -400,13 +445,11 @@ const AppliedStepSchema = z.object({
   // True on a dryRun preview step (nothing was written). Set explicitly so the top-level
   // accounting never confuses a 0-match preview with a genuine 0-match no-op.
   dryRun: z.boolean().optional(),
-  // FM7: the id Grist actually assigned, read off the retValue. Differs from the requested id when
-  // the engine collision-suffixes (AddTable "People" → "People2", AddColumn "Foo" → "Foo2"). Present
-  // on add_table / add_column / rename_* so a report never claims an id the engine silently changed.
+  // The id Grist actually assigned, read off the retValue. Differs from the requested id when the
+  // engine collision-suffixes (AddTable "People" → "People2", AddColumn "Foo" → "Foo2").
   resolvedTableId: z.string().optional(),
   resolvedColId: z.string().optional(),
-  // Pages: the engine-minted page id (create_page) and widget/section ids (create_page/add_widgets),
-  // read off CreateViewSection retValues — the pages analogue of resolvedTableId/resolvedColId.
+  // Pages: the engine-minted page id and widget/section ids (create_page).
   resolvedViewRef: z.number().optional(),
   resolvedSectionRefs: z.array(z.number()).optional()
 })
@@ -448,896 +491,285 @@ const ApplySpecOutputSchema = z.object({
   message: z.string()
 })
 
-interface AppliedStep {
-  opIndex: number
-  op: string
-  actionNum: number
-  actionHash: string | null
-  summary: string
-  modified?: boolean
-  skipped?: number
-  matched?: number
-  dryRun?: boolean
-  resolvedTableId?: string
-  resolvedColId?: string
-  resolvedViewRef?: number
-  resolvedSectionRefs?: number[]
-}
-
-interface ApplySpecOutput {
-  success: boolean
-  mode: 'apply' | 'validate' | 'undo'
-  docId: string
-  applied?: AppliedStep[]
-  undoToken?: { actionNums: number[]; actionHashes: string[] }
-  partial?: boolean
-  failedOpIndex?: number
-  reverted?: { attempted: boolean; reverted: boolean; note: string }
-  validation?: {
-    ok: boolean
-    structuralError: string | null
-    formulaErrors: Array<{
-      tableId: string
-      colId: string
-      rowId: number
-      name: string
-      message: string
-      traceback: string
-    }>
-    scannedTables: string[]
-  }
-  undoResult?: { reverted: boolean; undoSemantics: string; warning: string }
-  atomicityNote?: string
-  message: string
-}
+/** The report shape is the schema above — derived, so the two can never drift apart. */
+export type AppliedStep = z.infer<typeof AppliedStepSchema>
+export type ApplySpecOutput = z.infer<typeof ApplySpecOutputSchema>
+/** One errored formula cell found on the validation fork (validate.ts's ValidationFinding). */
+export type FormulaError = z.infer<typeof FormulaErrorSchema>
 
 const DEFAULT_MAX_ROWS = 1000
-const GRIST_OBJ_CODE = /^[ELRrOPUVSCDd]$/ // GristObjCode markers — reject error/censored sentinels on input
+
+const BUNDLE_NOTE =
+  'Every operation in this spec rode one bundle, so the undoToken reverts all of them as a single ' +
+  'history action. A mid-spec failure is rolled back the same way (see `reverted`); the rollback is ' +
+  'inverse replay, not a database transaction.'
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Helpers
+// Operation kinds — the DSL union parses straight into compile.ts / pages.ts
 // ─────────────────────────────────────────────────────────────────────────────
 
-/** Reject Grist error/censored sentinel tuples copied from a read straight into a write. */
-function assertNoSentinels(fields: Record<string, unknown>, where: string): void {
-  for (const [colId, value] of Object.entries(fields)) {
-    if (Array.isArray(value) && typeof value[0] === 'string' && GRIST_OBJ_CODE.test(value[0])) {
-      const marker = value[0]
-      // Natural list/ref values are NOT marked on input (the user passes ["a","b"], not ["L","a","b"]).
-      throw new Error(
-        `Column "${colId}" in ${where} looks like a Grist wire sentinel ${JSON.stringify(value)} ` +
-          `(marker "${marker}"). That is a value read back FROM Grist (e.g. ["E",…] error or ["C"] censored), ` +
-          `not an input. Provide a real value — e.g. a plain array ["a","b"] for a list column.`
-      )
-    }
+type PagesSpecOp = Extract<
+  SpecOperation,
+  { op: 'create_page' | 'rename_page' | 'remove_page' | 'set_layout' }
+>
+type WhereSpecOp = Extract<SpecOperation, { op: 'update_where' | 'delete_where' }>
+/** Everything compile.ts takes verbatim (the where-ops need row-id resolution first). */
+type PlainSpecOp = Exclude<SpecOperation, PagesSpecOp | WhereSpecOp>
+
+const PAGES_OPS = new Set<SpecOperation['op']>([
+  'create_page',
+  'rename_page',
+  'remove_page',
+  'set_layout'
+])
+
+function isPagesOp(op: SpecOperation): op is PagesSpecOp {
+  return PAGES_OPS.has(op.op)
+}
+
+function isWhereOp(op: SpecOperation): op is WhereSpecOp {
+  return op.op === 'update_where' || op.op === 'delete_where'
+}
+
+/** A failure attributed to one operation — the only throw shape the spec walk produces. */
+class OpFailure extends Error {
+  constructor(
+    readonly opIndex: number,
+    readonly opName: string,
+    readonly detail: string
+  ) {
+    super(`operation ${opIndex} (${opName}): ${detail}`)
+    this.name = 'OpFailure'
   }
 }
 
-/** Fold a ColumnDef into the action-builder's ColumnInfo (choices → widgetOptions; visibleCol handled separately). */
-function colDefToColumnInfo(def: Partial<ColumnDefInput>): Record<string, unknown> {
-  const widgetOptions: Record<string, unknown> = { ...(def.widgetOptions ?? {}) }
-  if (def.choices) widgetOptions.choices = def.choices
-  const info: Record<string, unknown> = {}
-  if (def.type !== undefined) info.type = def.type
-  if (def.label !== undefined) info.label = def.label
-  if (def.formula !== undefined) info.formula = def.formula
-  if (def.isFormula !== undefined) info.isFormula = def.isFormula
-  if (Object.keys(widgetOptions).length > 0) info.widgetOptions = widgetOptions
-  return info
+// ─────────────────────────────────────────────────────────────────────────────
+// Doc schema from the openDoc meta tables
+// ─────────────────────────────────────────────────────────────────────────────
+
+function metaColumn(table: TableDataAction, colId: string): unknown[] {
+  return table[3][colId] ?? []
 }
 
 /**
- * Build a Grist filter ({col:[encoded vals]}) from a where clause, validating each value against its
- * column type (FM6). The records filter compares against the STORED value, so a bare display string
- * against a Ref column — or a digitless string against Numeric, an unrecognized string against Bool —
- * can never match: a SILENT 0-match that reads like "no such rows". We reuse the same `validateForColumn`
- * the write path uses (its "won't compute, sort, or filter" message applies here verbatim) to turn that
- * into an actionable throw, and reject an unknown filter column outright (a typo also 0-matches silently).
+ * tableId → colId → type, built from the `_grist_Tables` / `_grist_Tables_column` snapshot openDoc
+ * hands back for free. This is compile.ts's whole view of the document.
  */
-function buildFilter(
-  where: Record<string, CellValue | CellValue[]>,
-  types: Map<string, string>,
-  tableId: string
-): Record<string, unknown[]> {
-  const filter: Record<string, unknown[]> = {}
-  for (const [col, val] of Object.entries(where)) {
-    const type = resolveColumnType(col, types, tableId)
-    const vals = Array.isArray(val) ? val : [val]
-    filter[col] = vals.map((v) => {
-      validateForColumn(col, v, type, 'filter')
-      return encodeForApi(v, type)
-    })
+function buildDocSchema(meta: Record<string, TableDataAction>): DocSchema {
+  const tables = meta._grist_Tables
+  const columns = meta._grist_Tables_column
+  if (!tables || !columns) {
+    throw new Error(
+      'openDoc did not return the _grist_Tables / _grist_Tables_column metadata this tool needs to ' +
+        'type-check the spec. The document may still be loading — retry the call.'
+    )
   }
-  return filter
+  const tableIdByRef = new Map<number, string>()
+  const tableIds = metaColumn(tables, 'tableId')
+  for (const [i, ref] of tables[2].entries()) {
+    const tableId = tableIds[i]
+    if (typeof tableId === 'string') tableIdByRef.set(ref, tableId)
+  }
+
+  const schema = new Map<string, Map<string, string>>()
+  for (const tableId of tableIdByRef.values()) schema.set(tableId, new Map())
+
+  const parentIds = metaColumn(columns, 'parentId')
+  const colIds = metaColumn(columns, 'colId')
+  const types = metaColumn(columns, 'type')
+  for (let i = 0; i < colIds.length; i++) {
+    const tableId = tableIdByRef.get(parentIds[i] as number)
+    const colId = colIds[i]
+    if (tableId === undefined || typeof colId !== 'string') continue
+    schema.get(tableId)?.set(colId, typeof types[i] === 'string' ? (types[i] as string) : 'Any')
+  }
+  return schema
 }
 
-async function columnTypesFor(
-  ctx: ToolContext,
-  docId: string,
-  tableId: string
-): Promise<Map<string, string>> {
-  const columns = await ctx.schemaCache.getFreshColumns(toDocId(docId), toTableId(tableId))
-  return buildColumnTypeMap(columns)
+// ─────────────────────────────────────────────────────────────────────────────
+// Compilation with spec-global error attribution
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** compile.ts prefixes a failure with the op's index WITHIN the array it was given. */
+const COMPILE_INDEX_RE = /^operation (\d+) \([a-z_]+\): /
+
+/**
+ * Compile one segment, restating any failure with the operation's SPEC-GLOBAL index — a segment
+ * starts wherever the previous pages/where op ended, so the local index compile.ts reports would name
+ * the wrong operation in any spec that mixes them.
+ */
+function compileSegment(ops: CompileOp[], indexes: number[], schema: DocSchema): CompiledBatch[] {
+  try {
+    return compileOps(ops, schema)
+  } catch (err) {
+    const message = (err as Error).message
+    const local = Number(COMPILE_INDEX_RE.exec(message)?.[1] ?? 0)
+    throw new OpFailure(
+      indexes[local] ?? indexes[0] ?? 0,
+      ops[local]?.op ?? 'operation',
+      message.replace(COMPILE_INDEX_RE, '')
+    )
+  }
 }
 
-/** Resolve the numeric colRef of a column by id (REST columns endpoint exposes fields.colRef). */
-async function colRefOf(
-  ctx: ToolContext,
+// ─────────────────────────────────────────────────────────────────────────────
+// where-ops — resolve matched row ids through the one REST read this tool makes
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Row ids matching `where`, newest doc state. `encodeFilter` type-checks each filter value first, so
+ * a display string against a Ref column throws here instead of silently matching nothing.
+ */
+async function resolveWhere(
+  env: GristEnv,
   docId: string,
   tableId: string,
-  colId: string
-): Promise<number | undefined> {
-  const resp = await ctx.client.get<{ columns: Array<{ id: string; fields: { colRef: number } }> }>(
-    `/docs/${docId}/tables/${tableId}/columns`
+  where: Record<string, unknown>,
+  maxRows: number,
+  schema: DocSchema
+): Promise<number[]> {
+  const filter = encodeURIComponent(JSON.stringify(encodeFilter(tableId, where, schema)))
+  const { records } = await rest<{ records: Array<{ id: number }> }>(
+    env,
+    'GET',
+    `/docs/${docId}/tables/${tableId}/records?filter=${filter}&limit=${maxRows}`
   )
-  return resp.columns.find((c) => c.id === colId)?.fields.colRef
+  return records.map((r) => r.id)
+}
+
+/** The compile-side op a resolved where-op becomes. */
+function whereToCompileOp(op: WhereSpecOp, matchedRowIds: number[]): CompileOp {
+  return op.op === 'update_where'
+    ? { op: 'update_where', tableId: op.tableId, matchedRowIds, set: op.set }
+    : { op: 'delete_where', tableId: op.tableId, matchedRowIds }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// visibleCol display wiring — needs colRefs the engine only reveals after the write
+// ─────────────────────────────────────────────────────────────────────────────
+
+const REF_TYPE_RE = /^(?:Ref|RefList):(.+)$/
+
+/** `tableId.colId` → colRef, read FRESH: the openDoc snapshot predates this spec's own columns. */
+async function readColRefs(doc: DocHandle): Promise<Map<string, number>> {
+  const [tables, columns] = await Promise.all([
+    doc.fetchTable('_grist_Tables'),
+    doc.fetchTable('_grist_Tables_column')
+  ])
+  const tableIdByRef = new Map<number, string>()
+  const tableIds = metaColumn(tables, 'tableId')
+  for (const [i, ref] of tables[2].entries()) {
+    const tableId = tableIds[i]
+    if (typeof tableId === 'string') tableIdByRef.set(ref, tableId)
+  }
+  const refs = new Map<string, number>()
+  const parentIds = metaColumn(columns, 'parentId')
+  const colIds = metaColumn(columns, 'colId')
+  for (const [i, colRef] of columns[2].entries()) {
+    const tableId = tableIdByRef.get(parentIds[i] as number)
+    const colId = colIds[i]
+    if (tableId !== undefined && typeof colId === 'string') refs.set(`${tableId}.${colId}`, colRef)
+  }
+  return refs
 }
 
 /**
- * After a Ref/RefList column with `visibleCol` is created, wire its readable
- * display: SetDisplayFormula(table, null, colRef, "$Col.Visible") + set visibleCol
- * metadata. Mirrors the Grist client (ColumnRec.ts:143-148) exactly. Returns the
- * actions to apply (a follow-up /apply, since it needs the new column's colRef).
+ * Give a Ref/RefList column a readable display: a `gristHelper_Display` formula column plus the
+ * visibleCol pointer, exactly as the Grist client writes them (ColumnRec.ts). The SetDisplayFormula
+ * tuple takes field_ref BEFORE col_ref — passing the colRef as field_ref silently wires nothing.
  */
-async function buildDisplayActions(
-  ctx: ToolContext,
-  docId: string,
+async function wireDisplay(
+  session: ApplySession,
+  opIndex: number,
+  op: string,
   tableId: string,
   colId: string,
   colType: string,
-  visibleColId: string,
-  knownColRef: number | undefined
-): Promise<UserActionObject[]> {
-  const refTableId = referencedTableId(colType)
-  if (!refTableId) {
-    throw new Error(
+  visibleColId: string
+): Promise<AppliedStep> {
+  const refTableId = REF_TYPE_RE.exec(colType)?.[1]
+  if (refTableId === undefined) {
+    throw new OpFailure(
+      opIndex,
+      op,
       `Column "${colId}" has visibleCol "${visibleColId}" but type "${colType}" is not a Ref/RefList type.`
     )
   }
-  const colRef = knownColRef ?? (await colRefOf(ctx, docId, tableId, colId))
-  if (colRef === undefined)
-    throw new Error(`Could not resolve colRef for "${tableId}.${colId}" to wire its display.`)
-  const visibleColRef = await colRefOf(ctx, docId, refTableId, visibleColId)
-  if (visibleColRef === undefined) {
-    throw new Error(
-      `visibleCol "${visibleColId}" not found in referenced table "${refTableId}" for "${tableId}.${colId}". ` +
-        `Use a real colId from "${refTableId}".`
-    )
-  }
-  return [
-    buildSetDisplayFormulaAction(toTableId(tableId), null, colRef, `$${colId}.${visibleColId}`),
-    buildUpdateColumnMetadataAction(colRef, { visibleCol: visibleColRef })
-  ]
-}
-
-function upsertOptions(op: Extract<Operation, { op: 'upsert_records' }>): UpsertOptions {
-  return {
-    add: (op.onMissing ?? 'add') === 'add',
-    update: (op.onMatch ?? 'update') === 'update',
-    on_many: op.onMany ?? 'none'
-  }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Pages (views / widgets) helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
-type UserWidgetType = 'grid' | 'card' | 'card_list' | 'form'
-type LayoutRowInput = z.infer<typeof LayoutRow>
-
-/** User-facing widget type → engine `parentKey` (the _grist_Views_section.parentKey discriminator). */
-const WIDGET_PARENT_KEY: Record<UserWidgetType, string> = {
-  grid: 'record',
-  card: 'single',
-  card_list: 'detail',
-  form: 'form'
-}
-
-/** Grist's box-tree wire spec (`_grist_Views.layoutSpec`): a leaf is one section; a container holds
- *  child boxes; orientation alternates with depth (root vertical). `size` weighting is unused here. */
-interface BoxSpec {
-  leaf?: number
-  children?: BoxSpec[]
-}
-
-/** Every widget id referenced by a layout, in order (a row contributes its widget, or all its columns). */
-function layoutItems(rows: LayoutRowInput[]): number[] {
-  return rows.flatMap((r) => ('widget' in r ? [r.widget] : r.columns))
-}
-
-/**
- * Compile the bounded row/columns layout to a Grist BoxSpec. The root is always a vertical container
- * (Grist's depth-0 box); each row becomes a depth-1 box that is therefore HORIZONTAL, so a multi-column
- * row lays its widgets out side-by-side exactly as intended. `resolve` maps a layout id to a real
- * sectionRef (identity for set_layout; slot→sectionRef for create_page).
- */
-function buildLayoutSpec(rows: LayoutRowInput[], resolve: (id: number) => number): BoxSpec {
-  const rowToBox = (r: LayoutRowInput): BoxSpec =>
-    'widget' in r
-      ? { leaf: resolve(r.widget) }
-      : { children: r.columns.map((w) => ({ leaf: resolve(w) })) }
-  return { children: rows.map(rowToBox) }
-}
-
-/** Resolve a tableId to its real _grist_Tables rowId (tableRef). Throws (never returns 0) so a missing
- *  table can't silently become an engine-auto-created stray table via CreateViewSection. */
-async function resolveTableRef(ctx: ToolContext, docId: string, tableId: string): Promise<number> {
-  const ref = await ctx.schemaCache.getTableRef(toDocId(docId), tableId)
-  if (ref === null || ref === 0)
-    throw new Error(
-      `create_page: table "${tableId}" not found in ${docId}. Create it first (op:"add_table" earlier in ` +
-        `the spec) or fix the id — check it with grist_get_schema.`
-    )
-  return ref
-}
-
-/** Validate a create_page layout: every index in range and every widget placed exactly once. */
-function assertCreatePageLayout(rows: LayoutRowInput[], widgetCount: number): void {
-  const items = layoutItems(rows)
-  const bad = items.filter((i) => i < 0 || i >= widgetCount)
-  if (bad.length > 0)
-    throw new Error(
-      `create_page layout references widget index ${[...new Set(bad)].join(', ')} but there are only ` +
-        `${widgetCount} widget(s) (valid indexes 0–${widgetCount - 1}).`
-    )
-  if (new Set(items).size !== items.length)
-    throw new Error(
-      'create_page layout lists a widget more than once; place each widget exactly once.'
-    )
-  const missing = Array.from({ length: widgetCount }, (_, i) => i).filter((i) => !items.includes(i))
-  if (missing.length > 0)
-    throw new Error(
-      `create_page layout omits widget index ${missing.join(', ')}; place every widget, or omit ` +
-        `"layout" for a default vertical stack.`
-    )
-}
-
-/**
- * The single /apply chokepoint. Every op funnels through here, so the structural
- * envelope gate lives here — one validator covering all 13 ops (and every future
- * one) instead of a per-op sprinkle. Asserts arity + no embedded {error} + retValue
- * shape; returns the raw ApplyResponse (callers read resp.retValues / .isModification).
- */
-async function applyTuples(
-  ctx: ToolContext,
-  docId: string,
-  actions: UserActionObject[],
-  context: string
-): Promise<ApplyResponse> {
-  // Key the envelope gate on the WIRE action name — the serialized tuple head — not the object's
-  // `.action`. They differ for UpdateMetadata (object 'UpdateMetadata' → tuple head 'UpdateRecord'),
-  // and the gate's contract (apply-response.ts) is explicitly "keyed on the tuple head emitted by
-  // serializeUserAction". Using `.action` would mis-key that one case (harmless today since both map
-  // to 'any', but a latent false-negative the moment a RET_SHAPE entry is added for UpdateRecord).
-  const tuples = serializeUserActions(actions)
-  const resp = await ctx.client.post<ApplyResponse>(`/docs/${docId}/apply`, tuples, {
-    schema: ApplyResponseSchema,
-    context
-  })
-  assertRetValueEnvelope(
-    resp,
-    tuples.map((t) => t[0]),
-    context
-  )
-  return resp
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Per-operation execution. Each op is applied as its own /apply against
-// `targetDocId`. Returns the AppliedStep(s) it produced (incl. any display
-// follow-up). Throws on failure — the caller catches for partial-failure handling.
-// ─────────────────────────────────────────────────────────────────────────────
-
-// biome-ignore lint/complexity/noExcessiveCognitiveComplexity: flat exhaustive switch over the op union is the intended dispatch (mirrors manage-records.ts); splitting into per-op handlers would fragment one readable flow.
-async function runOperation(
-  ctx: ToolContext,
-  targetDocId: string,
-  op: Operation,
-  opIndex: number
-): Promise<AppliedStep[]> {
-  const steps: AppliedStep[] = []
-  const record = (resp: ApplyResponse, summary: string, extra?: Partial<AppliedStep>) =>
-    steps.push({
+  const refs = await readColRefs(session.doc)
+  const colRef = refs.get(`${tableId}.${colId}`)
+  if (colRef === undefined) {
+    throw new OpFailure(
       opIndex,
-      op: op.op,
-      actionNum: resp.actionNum,
-      actionHash: resp.actionHash,
-      summary,
-      ...extra
-    })
-
-  switch (op.op) {
-    case 'add_table': {
-      const columns = op.columns.map((c) => ({ colId: c.colId, ...colDefToColumnInfo(c) }))
-      const resp = await applyTuples(
-        ctx,
-        targetDocId,
-        [buildAddTableAction(toTableId(op.tableId), columns as never)],
-        `add_table ${op.tableId}`
-      )
-      // FM7: the engine collision-suffixes a duplicate table name (People → People2) and reports the
-      // resolved id + resolved colIds in the retValue. Report the resolved id, and target the follow-up
-      // visibleCol wiring at it — the requested name no longer exists, so a stale target mis-fires/500s.
-      const rv = resp.retValues[0] as { table_id?: string; columns?: string[] } | undefined
-      const realTableId = rv?.table_id ?? op.tableId
-      const renamed = realTableId !== op.tableId
-      record(
-        resp,
-        renamed
-          ? `Created table ${op.tableId} as "${realTableId}" (auto-renamed to avoid a name collision; ${op.columns.length} columns)`
-          : `Created table ${op.tableId} (${op.columns.length} columns)`,
-        renamed ? { resolvedTableId: realTableId } : undefined
-      )
-      // Wire any Ref columns that requested a visibleCol (needs colRefs → follow-up apply). Use the
-      // engine-resolved colId (positional in rv.columns) in case a colId was suffixed too.
-      for (const [i, c] of op.columns.entries()) {
-        if (c.visibleCol && c.type) {
-          const realColId = rv?.columns?.[i] ?? c.colId
-          const actions = await buildDisplayActions(
-            ctx,
-            targetDocId,
-            realTableId,
-            realColId,
-            c.type,
-            c.visibleCol,
-            undefined
-          )
-          const dResp = await applyTuples(
-            ctx,
-            targetDocId,
-            actions,
-            `wire display ${realTableId}.${realColId}`
-          )
-          record(dResp, `Wired readable display ${realTableId}.${realColId} → ${c.visibleCol}`)
-        }
-      }
-      return steps
-    }
-
-    case 'rename_table': {
-      const resp = await applyTuples(
-        ctx,
-        targetDocId,
-        [buildRenameTableAction(toTableId(op.tableId), toTableId(op.newTableId))],
-        `rename_table ${op.tableId}`
-      )
-      // RenameTable returns the resolved name (a bare string); it may differ from the request on collision.
-      const resolved =
-        typeof resp.retValues[0] === 'string' ? (resp.retValues[0] as string) : op.newTableId
-      record(
-        resp,
-        resolved !== op.newTableId
-          ? `Renamed table ${op.tableId} → ${op.newTableId}, stored as "${resolved}" (auto-renamed to avoid a collision)`
-          : `Renamed table ${op.tableId} → ${op.newTableId}`,
-        resolved !== op.newTableId ? { resolvedTableId: resolved } : undefined
-      )
-      return steps
-    }
-
-    case 'remove_table': {
-      const resp = await applyTuples(
-        ctx,
-        targetDocId,
-        [buildRemoveTableAction(toTableId(op.tableId))],
-        `remove_table ${op.tableId}`
-      )
-      record(resp, `Removed table ${op.tableId}`)
-      return steps
-    }
-
-    case 'add_column': {
-      const c = op.column
-      const resp = await applyTuples(
-        ctx,
-        targetDocId,
-        [
-          buildAddColumnAction(
-            toTableId(op.tableId),
-            toColId(c.colId),
-            colDefToColumnInfo(c) as never
-          )
-        ],
-        `add_column ${op.tableId}.${c.colId}`
-      )
-      // FM7: a duplicate colId is collision-suffixed (Foo → Foo2); the retValue carries {colRef, colId}.
-      const rvc = resp.retValues[0] as { colRef?: number; colId?: string } | undefined
-      const realColId = rvc?.colId ?? c.colId
-      const renamedCol = realColId !== c.colId
-      record(
-        resp,
-        renamedCol
-          ? `Added column ${op.tableId}.${c.colId} as "${realColId}" (auto-renamed to avoid a name collision)`
-          : `Added column ${op.tableId}.${c.colId}`,
-        renamedCol ? { resolvedColId: realColId } : undefined
-      )
-      if (c.visibleCol && c.type) {
-        const actions = await buildDisplayActions(
-          ctx,
-          targetDocId,
-          op.tableId,
-          realColId,
-          c.type,
-          c.visibleCol,
-          rvc?.colRef
-        )
-        const dResp = await applyTuples(
-          ctx,
-          targetDocId,
-          actions,
-          `wire display ${op.tableId}.${realColId}`
-        )
-        record(dResp, `Wired readable display ${op.tableId}.${realColId} → ${c.visibleCol}`)
-      }
-      return steps
-    }
-
-    case 'modify_column': {
-      if (op.changes.colId !== undefined && op.changes.colId !== op.colId) {
-        throw new Error(
-          `Use rename_column to change a colId; modify_column.changes must not set a different colId.`
-        )
-      }
-      const resp = await applyTuples(
-        ctx,
-        targetDocId,
-        [
-          buildModifyColumnAction(
-            toTableId(op.tableId),
-            toColId(op.colId),
-            colDefToColumnInfo(op.changes) as never
-          )
-        ],
-        `modify_column ${op.tableId}.${op.colId}`
-      )
-      record(resp, `Modified column ${op.tableId}.${op.colId}`)
-      if (op.changes.visibleCol && op.changes.type) {
-        const actions = await buildDisplayActions(
-          ctx,
-          targetDocId,
-          op.tableId,
-          op.colId,
-          op.changes.type,
-          op.changes.visibleCol,
-          undefined
-        )
-        const dResp = await applyTuples(
-          ctx,
-          targetDocId,
-          actions,
-          `wire display ${op.tableId}.${op.colId}`
-        )
-        record(dResp, `Wired readable display ${op.tableId}.${op.colId} → ${op.changes.visibleCol}`)
-      }
-      return steps
-    }
-
-    case 'rename_column': {
-      const resp = await applyTuples(
-        ctx,
-        targetDocId,
-        [buildRenameColumnAction(toTableId(op.tableId), toColId(op.colId), toColId(op.newColId))],
-        `rename_column ${op.tableId}.${op.colId}`
-      )
-      // RenameColumn returns the resolved colId (a bare string); may differ from the request on collision.
-      const resolvedCol =
-        typeof resp.retValues[0] === 'string' ? (resp.retValues[0] as string) : op.newColId
-      record(
-        resp,
-        resolvedCol !== op.newColId
-          ? `Renamed column ${op.tableId}.${op.colId} → ${op.newColId}, stored as "${resolvedCol}" (auto-renamed to avoid a collision)`
-          : `Renamed column ${op.tableId}.${op.colId} → ${op.newColId}`,
-        resolvedCol !== op.newColId ? { resolvedColId: resolvedCol } : undefined
-      )
-      return steps
-    }
-
-    case 'remove_column': {
-      const resp = await applyTuples(
-        ctx,
-        targetDocId,
-        [buildRemoveColumnAction(toTableId(op.tableId), toColId(op.colId))],
-        `remove_column ${op.tableId}.${op.colId}`
-      )
-      record(resp, `Removed column ${op.tableId}.${op.colId}`)
-      return steps
-    }
-
-    case 'add_records': {
-      for (const r of op.records) assertNoSentinels(r, `add_records ${op.tableId}`)
-      const types = await columnTypesFor(ctx, targetDocId, op.tableId)
-      const encoded = op.records.map((r) => encodeChecked(r, types, op.tableId))
-      const resp = await applyTuples(
-        ctx,
-        targetDocId,
-        [buildBulkAddRecordAction(toTableId(op.tableId), encoded)],
-        `add_records ${op.tableId}`
-      )
-      record(resp, `Added ${op.records.length} record(s) to ${op.tableId}`)
-      return steps
-    }
-
-    case 'update_records': {
-      for (const u of op.updates) assertNoSentinels(u.fields, `update_records ${op.tableId}`)
-      const types = await columnTypesFor(ctx, targetDocId, op.tableId)
-      // Group by fields-key signature so each BulkUpdateRecord is homogeneous; a unioned action
-      // injects null into columns a row never named and blanks real data (verified live 2026-06-02).
-      const groups = groupUpdateRecords(
-        op.updates.map((u) => ({
-          rowId: toRowId(u.id),
-          fields: encodeChecked(u.fields, types, op.tableId)
-        }))
-      )
-      const resp = await applyTuples(
-        ctx,
-        targetDocId,
-        groups.map((g) =>
-          buildBulkUpdateRecordActionRaw(toTableId(op.tableId), g.rowIds, g.fields)
-        ),
-        `update_records ${op.tableId}`
-      )
-      // BulkUpdateRecord returns null per action — the engine reports no count. The ONLY
-      // wire signal is isModification: false ⇒ every submitted value already matched (the
-      // engine trimmed the no-op). A missing rowId would have hard-errored (HTTP 500), so a
-      // 200 here means real rows; honest summary distinguishes "changed" from "already current".
-      record(
-        resp,
-        resp.isModification
-          ? `Updated ${op.updates.length} record(s) in ${op.tableId}`
-          : `update_records ${op.tableId}: 0 cells changed — submitted values already current for all ${op.updates.length} row(s)`,
-        { modified: resp.isModification }
-      )
-      return steps
-    }
-
-    case 'remove_records': {
-      const resp = await applyTuples(
-        ctx,
-        targetDocId,
-        [buildBulkRemoveRecordAction(toTableId(op.tableId), op.rowIds.map(toRowId))],
-        `remove_records ${op.tableId}`
-      )
-      // BulkRemoveRecord returns null AND silently tolerates already-absent ids (no error,
-      // isModification:true regardless) — so the engine does NOT report how many rows actually
-      // existed. Report the REQUESTED count honestly rather than implying a verified effect.
-      record(
-        resp,
-        `Removed up to ${op.rowIds.length} requested record(s) from ${op.tableId} ` +
-          `(already-absent ids are skipped silently; Grist reports no effect count)`
-      )
-      return steps
-    }
-
-    case 'upsert_records': {
-      if (op.records.some((r) => Object.keys(r.require).length === 0)) {
-        throw new Error(
-          `upsert_records on ${op.tableId}: every record's "require" must be non-empty (the key columns to match on).`
-        )
-      }
-      for (const r of op.records) {
-        assertNoSentinels(r.require, `upsert require ${op.tableId}`)
-        assertNoSentinels(r.fields, `upsert fields ${op.tableId}`)
-      }
-      const types = await columnTypesFor(ctx, targetDocId, op.tableId)
-      // Group by (require-keys : fields-keys) signature so each BulkAddOrUpdateRecord is homogeneous.
-      // A single unioned action injects null into columns a row never named and silently blanks real
-      // data (grist-core TableOperationsImpl.upsert:66-103; verified live 2026-06-02). All groups ride
-      // one /apply → one actionNum/hash → one undo-token step.
-      const groups = groupUpsertRecords(
-        op.records.map((r) => ({
-          require: encodeChecked(r.require, types, op.tableId),
-          fields: encodeChecked(r.fields, types, op.tableId)
-        }))
-      )
-      const resp = await applyTuples(
-        ctx,
-        targetDocId,
-        groups.map((g) =>
-          buildBulkAddOrUpdateRecordAction(
-            toTableId(op.tableId),
-            g.require,
-            g.fields,
-            upsertOptions(op)
-          )
-        ),
-        `upsert_records ${op.tableId}`
-      )
-      // recordIds[i] (parallel to each group's input order) is [] for any record the engine
-      // resolved to NO write — multi-match under onMany:none, or onMissing/onMatch:skip. That
-      // is the silent no-op; surface it as a count rather than letting "0 added, 0 updated" read
-      // as success. The data is already on the wire (verified live 2026-06-02).
-      const { summary, skipped } = summarizeUpsert(resp.retValues, op.records.length)
-      record(
-        resp,
-        `Upserted into ${op.tableId} (${summary})`,
-        skipped > 0 ? { skipped } : undefined
-      )
-      return steps
-    }
-
-    case 'update_where': {
-      assertNoSentinels(op.set, `update_where ${op.tableId}`)
-      // Fetch column types ONCE; the same map serves both the filter (below) and the encode of `set`
-      // on the write path, so threading it avoids a redundant getFreshColumns round-trip.
-      const types = await columnTypesFor(ctx, targetDocId, op.tableId)
-      const matchedIds = await filterRowIds(
-        ctx,
-        targetDocId,
-        op.tableId,
-        op.where,
-        op.maxRows ?? DEFAULT_MAX_ROWS,
-        types
-      )
-      if (op.dryRun) {
-        // Cheap preview: filter ran, nothing written. `dryRun:true` tags it so the top-level
-        // accounting counts it as previewed, never as a 0-match no-op (even when it matched 0).
-        steps.push({
-          opIndex,
-          op: op.op,
-          actionNum: -1,
-          actionHash: null,
-          summary: `update_where ${op.tableId}: dry run — ${matchedIds.length} row(s) match, nothing written`,
-          matched: matchedIds.length,
-          dryRun: true
-        })
-        return steps
-      }
-      if (matchedIds.length === 0) {
-        // Nothing to do — no action recorded. Surface via a synthetic no-op step.
-        steps.push({
-          opIndex,
-          op: op.op,
-          actionNum: -1,
-          actionHash: null,
-          summary: `update_where ${op.tableId}: 0 rows matched (filter values are well-typed, so no row currently holds them — not a type mismatch)`,
-          matched: 0
-        })
-        return steps
-      }
-      const encoded = encodeChecked(op.set, types, op.tableId)
-      // Broadcast one value per matched row → rectangular by construction; brand it so the same
-      // homogeneity gate guards this path as guards the grouped update/upsert paths.
-      const columns: BulkColValues = {}
-      for (const [c, v] of Object.entries(encoded)) columns[c] = matchedIds.map(() => v)
-      const cols = homogeneous(columns, matchedIds.length, `update_where ${op.tableId}`)
-      const resp = await applyTuples(
-        ctx,
-        targetDocId,
-        [buildBulkUpdateRecordActionRaw(toTableId(op.tableId), matchedIds.map(toRowId), cols)],
-        `update_where ${op.tableId}`
-      )
-      record(
-        resp,
-        resp.isModification
-          ? `update_where ${op.tableId}: updated ${matchedIds.length} row(s)`
-          : `update_where ${op.tableId}: matched ${matchedIds.length} row(s) but 0 cells changed — values already current`,
-        { modified: resp.isModification, matched: matchedIds.length }
-      )
-      return steps
-    }
-
-    case 'delete_where': {
-      const matchedIds = await filterRowIds(
-        ctx,
-        targetDocId,
-        op.tableId,
-        op.where,
-        op.maxRows ?? DEFAULT_MAX_ROWS
-      )
-      if (op.dryRun) {
-        steps.push({
-          opIndex,
-          op: op.op,
-          actionNum: -1,
-          actionHash: null,
-          summary: `delete_where ${op.tableId}: dry run — ${matchedIds.length} row(s) match, nothing deleted`,
-          matched: matchedIds.length,
-          dryRun: true
-        })
-        return steps
-      }
-      if (matchedIds.length === 0) {
-        steps.push({
-          opIndex,
-          op: op.op,
-          actionNum: -1,
-          actionHash: null,
-          summary: `delete_where ${op.tableId}: 0 rows matched (filter values are well-typed, so no row currently holds them — not a type mismatch)`,
-          matched: 0
-        })
-        return steps
-      }
-      const resp = await applyTuples(
-        ctx,
-        targetDocId,
-        [buildBulkRemoveRecordAction(toTableId(op.tableId), matchedIds.map(toRowId))],
-        `delete_where ${op.tableId}`
-      )
-      record(resp, `delete_where ${op.tableId}: deleted ${matchedIds.length} row(s)`, {
-        matched: matchedIds.length
-      })
-      return steps
-    }
-
-    case 'rename_page': {
-      // Page name lives on _grist_Views.name → a plain UpdateRecord. The engine does NOT collision-suffix
-      // view names, so there is no resolved-id to read back (unlike rename_table).
-      const resp = await applyTuples(
-        ctx,
-        targetDocId,
-        [buildUpdateMetadataAction('_grist_Views', op.viewRef, { name: op.name })],
-        `rename_page ${op.viewRef}`
-      )
-      record(resp, `Renamed page ${op.viewRef} → "${op.name}"`)
-      return steps
-    }
-
-    case 'remove_page': {
-      // BulkRemoveRecord on _grist_Views; the engine @override_action cascades the tabBar item, every view
-      // section + its fields, and the _grist_Pages entry — ONE action, ONE undo entry (live-verified). The
-      // underlying DATA tables are untouched. _grist_Views is a metadata table, so this is a raw
-      // BulkRemoveRecordAction (the TableId-branded builder rejects the leading underscore).
-      const resp = await applyTuples(
-        ctx,
-        targetDocId,
-        [{ action: 'BulkRemoveRecord', tableId: '_grist_Views', rowIds: [op.viewRef] }],
-        `remove_page ${op.viewRef}`
-      )
-      record(
-        resp,
-        `Removed page ${op.viewRef} and its widgets (engine cascade; underlying data tables untouched). ` +
-          `Reversible only via the undo token.`
-      )
-      return steps
-    }
-
-    case 'create_page': {
-      // strict-mode forbids a schema-level minItems, so the "≥1 widget" rule is enforced here (the
-      // code below dereferences widgets[0]) — a clear error beats a bare "undefined is not an object".
-      if (op.widgets.length === 0)
-        throw new Error(
-          'create_page needs at least one widget. Add one: {tableId:"YourTable", widgetType?:"grid", title?}.'
-        )
-      if (op.layout) assertCreatePageLayout(op.layout, op.widgets.length)
-      // A table created by an earlier op in THIS spec won't be in the tableRef cache yet.
-      ctx.schemaCache.invalidateDocument(toDocId(targetDocId))
-
-      // Apply #1: the first widget with view_ref=0 mints the page (doAddView → _grist_Views + _grist_Pages
-      // + tabBar) AND the first section. Its retValue carries the new viewRef we thread into the rest.
-      const widgets = op.widgets
-      const first = widgets[0] as (typeof widgets)[number]
-      const firstRef = await resolveTableRef(ctx, targetDocId, first.tableId)
-      const r1 = await applyTuples(
-        ctx,
-        targetDocId,
-        [
-          buildCreateViewSectionAction(
-            firstRef,
-            0,
-            WIDGET_PARENT_KEY[first.widgetType ?? 'grid'],
-            null,
-            first.tableId
-          )
-        ],
-        `create_page ${op.name} (widget 1/${widgets.length})`
-      )
-      const rv1 = r1.retValues[0] as { viewRef: number; sectionRef: number }
-      const viewRef = rv1.viewRef
-      const sectionRefs: number[] = [rv1.sectionRef]
-      record(r1, `Created page "${op.name}" (page id ${viewRef}) with its first widget`, {
-        resolvedViewRef: viewRef
-      })
-
-      // Apply #2: the remaining widgets, all referencing the now-known viewRef, in ONE atomic batch.
-      if (widgets.length > 1) {
-        const rest = widgets.slice(1)
-        const restActions = await Promise.all(
-          rest.map(async (w) =>
-            buildCreateViewSectionAction(
-              await resolveTableRef(ctx, targetDocId, w.tableId),
-              viewRef,
-              WIDGET_PARENT_KEY[w.widgetType ?? 'grid'],
-              null,
-              w.tableId
-            )
-          )
-        )
-        const r2 = await applyTuples(
-          ctx,
-          targetDocId,
-          restActions,
-          `create_page ${op.name} (${rest.length} more widget(s))`
-        )
-        for (const rv of r2.retValues) sectionRefs.push((rv as { sectionRef: number }).sectionRef)
-        record(r2, `Added ${rest.length} more widget(s) to page ${viewRef}`)
-      }
-
-      // Apply #3: finalize in one atomic batch — page name, any widget titles, and the layout. A fresh
-      // section is NOT auto-added to the view layout (doAddView seeds none), so writing layoutSpec is
-      // what makes every widget actually render.
-      const finalize: UserActionObject[] = [
-        buildUpdateMetadataAction('_grist_Views', viewRef, { name: op.name })
-      ]
-      widgets.forEach((w, i) => {
-        if (w.title)
-          finalize.push(
-            buildUpdateMetadataAction('_grist_Views_section', sectionRefs[i] as number, {
-              title: w.title
-            })
-          )
-      })
-      const spec = op.layout
-        ? buildLayoutSpec(op.layout, (slot) => sectionRefs[slot] as number)
-        : { children: sectionRefs.map((r) => ({ leaf: r })) }
-      finalize.push(
-        buildUpdateMetadataAction('_grist_Views', viewRef, { layoutSpec: JSON.stringify(spec) })
-      )
-      const titled = widgets.filter((w) => w.title).length
-      const r3 = await applyTuples(ctx, targetDocId, finalize, `create_page ${op.name} finalize`)
-      record(
-        r3,
-        `Finalized page "${op.name}": name, ${titled} title(s), layout (${sectionRefs.length} widgets)`,
-        {
-          resolvedSectionRefs: sectionRefs
-        }
-      )
-      return steps
-    }
-
-    case 'set_layout': {
-      // Validate against live page state: every referenced ref must be a section on THIS page, and the
-      // layout must cover every section (omitting one would orphan a widget — not silently allowed here).
-      const sections = await ctx.schemaCache.getPageSections(toDocId(targetDocId), op.viewRef)
-      if (sections.length === 0)
-        throw new Error(
-          `set_layout: page ${op.viewRef} has no widgets (or does not exist). Check the viewRef via ` +
-            `grist_get_schema with includePages.`
-        )
-      const existing = new Set(sections.map((s) => s.sectionId))
-      const items = layoutItems(op.layout)
-      const unknown = items.filter((i) => !existing.has(i))
-      if (unknown.length > 0)
-        throw new Error(
-          `set_layout references sectionRef ${[...new Set(unknown)].join(', ')} not on page ${op.viewRef}. ` +
-            `Sections on this page: ${[...existing].join(', ')}.`
-        )
-      if (new Set(items).size !== items.length)
-        throw new Error(
-          'set_layout lists a section more than once; reference each section exactly once.'
-        )
-      const missing = [...existing].filter((r) => !items.includes(r))
-      if (missing.length > 0)
-        throw new Error(
-          `set_layout omits sectionRef ${missing.join(', ')} currently on page ${op.viewRef}; include every ` +
-            `section (orphaning a widget is not supported here — use remove_page to drop the whole page).`
-        )
-      const spec = buildLayoutSpec(op.layout, (ref) => ref)
-      const resp = await applyTuples(
-        ctx,
-        targetDocId,
-        [
-          buildUpdateMetadataAction('_grist_Views', op.viewRef, {
-            layoutSpec: JSON.stringify(spec)
-          })
-        ],
-        `set_layout ${op.viewRef}`
-      )
-      record(resp, `Rearranged page ${op.viewRef} (${sections.length} widget(s))`)
-      return steps
-    }
+      op,
+      `Could not resolve colRef for "${tableId}.${colId}" to wire its display.`
+    )
+  }
+  const visibleColRef = refs.get(`${refTableId}.${visibleColId}`)
+  if (visibleColRef === undefined) {
+    throw new OpFailure(
+      opIndex,
+      op,
+      `visibleCol "${visibleColId}" not found in referenced table "${refTableId}" for ` +
+        `"${tableId}.${colId}". Use a real colId from "${refTableId}".`
+    )
+  }
+  const result = await applyOrFail(session, opIndex, op, [
+    ['SetDisplayFormula', tableId, null, colRef, `$${colId}.${visibleColId}`],
+    ['UpdateRecord', '_grist_Tables_column', colRef, { visibleCol: visibleColRef }]
+  ])
+  return {
+    opIndex,
+    op,
+    actionNum: result.actionNum,
+    actionHash: result.actionHash,
+    summary: `Wired readable display ${tableId}.${colId} → ${visibleColId}`
   }
 }
 
-// BulkUpdateRecord with explicit parallel-array columns (the per-row builder in
-// action-builder.ts broadcasts one value to all rows, which we don't want here).
-// `columns` is branded HomogeneousCols — only record-grouping's `homogeneous()` mints it,
-// so a ragged map can't reach this overwrite builder (the blanking bug is a compile error).
-function buildBulkUpdateRecordActionRaw(
-  tableId: ReturnType<typeof toTableId>,
-  rowIds: ReturnType<typeof toRowId>[],
-  columns: HomogeneousCols
-): UserActionObject {
-  return { action: 'BulkUpdateRecord', tableId, rowIds, columns }
+/** The (column, resolved id) pairs of one op that asked for a readable Ref display. */
+function displayTargets(
+  op: PlainSpecOp,
+  rets: unknown[]
+): Array<{ tableId: string; colId: string; type: string; visibleCol: string }> {
+  if (op.op === 'add_table') {
+    const rv = rets[0] as { table_id?: string; columns?: string[] } | undefined
+    const tableId = rv?.table_id ?? op.tableId
+    return op.columns.flatMap((c, i) =>
+      c.visibleCol && c.type
+        ? [{ tableId, colId: rv?.columns?.[i] ?? c.colId, type: c.type, visibleCol: c.visibleCol }]
+        : []
+    )
+  }
+  if (op.op === 'add_column') {
+    const rv = rets[0] as { colId?: string } | undefined
+    const c = op.column
+    return c.visibleCol && c.type
+      ? [
+          {
+            tableId: op.tableId,
+            colId: rv?.colId ?? c.colId,
+            type: c.type,
+            visibleCol: c.visibleCol
+          }
+        ]
+      : []
+  }
+  if (op.op === 'modify_column' && op.changes.visibleCol && op.changes.type) {
+    return [
+      {
+        tableId: op.tableId,
+        colId: op.colId,
+        type: op.changes.type,
+        visibleCol: op.changes.visibleCol
+      }
+    ]
+  }
+  return []
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Per-op reporting
+// ─────────────────────────────────────────────────────────────────────────────
 
 interface UpsertRetVal {
   addRecordIds?: unknown[]
@@ -1353,40 +785,6 @@ const writtenCount = (recordIds: unknown): number =>
   Array.isArray(recordIds)
     ? recordIds.filter((ids) => Array.isArray(ids) && ids.length > 0).length
     : 0
-
-/**
- * Assemble the success result for a completed apply. Separates committed changes, dryRun previews
- * (explicitly tagged), genuine 0-match no-ops, and skipped upsert records into an honest message,
- * and only advertises the undo path when something actually committed.
- */
-function applySuccess(docId: string, applied: AppliedStep[]): ApplySpecOutput {
-  const committed = applied.filter((s) => s.actionNum >= 0 && s.actionHash !== null)
-  // dryRun previews are tagged explicitly, so a 0-match preview is never miscounted as a no-op.
-  const previewed = applied.filter((s) => s.dryRun === true)
-  const noOps = applied.length - committed.length - previewed.length
-  const skipped = applied.reduce((n, s) => n + (s.skipped ?? 0), 0)
-  const caveats =
-    (previewed.length > 0
-      ? `; ${previewed.length} op(s) previewed (dry run, nothing written)`
-      : '') +
-    (noOps > 0 ? `; ${noOps} op(s) matched 0 rows (no change)` : '') +
-    (skipped > 0 ? `; ${skipped} upsert record(s) skipped (no write)` : '')
-  // Only advertise the undo path when there is actually something to revert.
-  const undoHint =
-    committed.length > 0 ? ' Pass the undoToken back with mode:"undo" to best-effort revert.' : ''
-  return {
-    success: true,
-    mode: 'apply',
-    docId,
-    applied,
-    undoToken: {
-      actionNums: committed.map((s) => s.actionNum),
-      actionHashes: committed.map((s) => s.actionHash as string)
-    },
-    atomicityNote: CROSS_APPLY_NOTE,
-    message: `Applied ${committed.length} committed change(s) to ${docId}${caveats}.${undoHint}`
-  }
-}
 
 /**
  * Fold added/updated counts across all grouped BulkAddOrUpdateRecord retValues, and
@@ -1416,43 +814,372 @@ function summarizeUpsert(
   }
 }
 
-async function filterRowIds(
-  ctx: ToolContext,
-  docId: string,
-  tableId: string,
-  where: Record<string, CellValue | CellValue[]>,
-  maxRows: number,
-  types?: Map<string, string>
-): Promise<number[]> {
-  const resolvedTypes = types ?? (await columnTypesFor(ctx, docId, tableId))
-  const resp = await ctx.client.get<{ records: Array<{ id: number }> }>(
-    `/docs/${docId}/tables/${tableId}/records`,
-    {
-      filter: JSON.stringify(buildFilter(where, resolvedTypes, tableId)),
-      limit: maxRows
+/**
+ * Describe one compiled operation from the engine's own answer. `rets` are this op's retValues
+ * (compile.ts keeps opIndexes parallel to actions, which is how they are recovered); `solo` says the
+ * op was alone in its batch, which is the only case where the batch's isModification describes it.
+ *
+ * biome-ignore lint/complexity/noExcessiveCognitiveComplexity: a flat exhaustive switch over the op
+ * union is the intended dispatch; splitting it per-op would scatter one readable table of summaries.
+ */
+function describeOp(
+  op: PlainSpecOp,
+  opIndex: number,
+  result: ApplyResult,
+  rets: unknown[],
+  solo: boolean
+): AppliedStep {
+  const base = { opIndex, op: op.op, actionNum: result.actionNum, actionHash: result.actionHash }
+  switch (op.op) {
+    case 'add_table': {
+      // The engine collision-suffixes a duplicate table name (People → People2) and reports the
+      // resolved id in the retValue; report what was actually created, never what was requested.
+      const resolved = (rets[0] as { table_id?: string } | undefined)?.table_id ?? op.tableId
+      const renamed = resolved !== op.tableId
+      return {
+        ...base,
+        summary: renamed
+          ? `Created table ${op.tableId} as "${resolved}" (auto-renamed to avoid a name collision; ${op.columns.length} columns)`
+          : `Created table ${op.tableId} (${op.columns.length} columns)`,
+        ...(renamed ? { resolvedTableId: resolved } : {})
+      }
     }
-  )
-  return resp.records.map((r) => r.id)
+    case 'rename_table': {
+      const resolved = typeof rets[0] === 'string' ? rets[0] : op.newTableId
+      const renamed = resolved !== op.newTableId
+      return {
+        ...base,
+        summary: renamed
+          ? `Renamed table ${op.tableId} → ${op.newTableId}, stored as "${resolved}" (auto-renamed to avoid a collision)`
+          : `Renamed table ${op.tableId} → ${op.newTableId}`,
+        ...(renamed ? { resolvedTableId: resolved } : {})
+      }
+    }
+    case 'remove_table':
+      return { ...base, summary: `Removed table ${op.tableId}` }
+    case 'add_column': {
+      const resolved = (rets[0] as { colId?: string } | undefined)?.colId ?? op.column.colId
+      const renamed = resolved !== op.column.colId
+      return {
+        ...base,
+        summary: renamed
+          ? `Added column ${op.tableId}.${op.column.colId} as "${resolved}" (auto-renamed to avoid a name collision)`
+          : `Added column ${op.tableId}.${op.column.colId}`,
+        ...(renamed ? { resolvedColId: resolved } : {})
+      }
+    }
+    case 'modify_column':
+      return { ...base, summary: `Modified column ${op.tableId}.${op.colId}` }
+    case 'rename_column': {
+      const resolved = typeof rets[0] === 'string' ? rets[0] : op.newColId
+      const renamed = resolved !== op.newColId
+      return {
+        ...base,
+        summary: renamed
+          ? `Renamed column ${op.tableId}.${op.colId} → ${op.newColId}, stored as "${resolved}" (auto-renamed to avoid a collision)`
+          : `Renamed column ${op.tableId}.${op.colId} → ${op.newColId}`,
+        ...(renamed ? { resolvedColId: resolved } : {})
+      }
+    }
+    case 'remove_column':
+      return { ...base, summary: `Removed column ${op.tableId}.${op.colId}` }
+    case 'add_records':
+      return { ...base, summary: `Added ${op.records.length} record(s) to ${op.tableId}` }
+    case 'update_records':
+      // BulkUpdateRecord returns null per action — the engine reports no count. The only wire signal
+      // is isModification: false ⇒ every submitted value already matched. A missing rowId would have
+      // hard-errored, so a success here means real rows.
+      return solo && !result.isModification
+        ? {
+            ...base,
+            summary: `update_records ${op.tableId}: 0 cells changed — submitted values already current for all ${op.updates.length} row(s)`,
+            modified: false
+          }
+        : {
+            ...base,
+            summary: `Updated ${op.updates.length} record(s) in ${op.tableId}`,
+            ...(solo ? { modified: true } : {})
+          }
+    case 'remove_records':
+      // BulkRemoveRecord returns null AND silently tolerates already-absent ids, so the engine does
+      // not report how many rows existed. Report the REQUESTED count rather than implying an effect.
+      return {
+        ...base,
+        summary:
+          `Removed up to ${op.rowIds.length} requested record(s) from ${op.tableId} ` +
+          '(already-absent ids are skipped silently; Grist reports no effect count)'
+      }
+    case 'upsert_records': {
+      const { summary, skipped } = summarizeUpsert(rets, op.records.length)
+      return {
+        ...base,
+        summary: `Upserted into ${op.tableId} (${summary})`,
+        ...(skipped > 0 ? { skipped } : {})
+      }
+    }
+  }
 }
 
-/** Best-effort compensating undo of already-committed applies (oldest-first). */
-async function compensatingUndo(
-  ctx: ToolContext,
-  docId: string,
-  applied: AppliedStep[]
-): Promise<{ attempted: boolean; reverted: boolean; note: string }> {
-  const real = applied.filter((s) => s.actionNum >= 0 && s.actionHash !== null)
-  if (real.length === 0) return { attempted: false, reverted: false, note: 'nothing to undo' }
-  const actionNums = real.map((s) => s.actionNum)
-  const actionHashes = real.map((s) => s.actionHash as string)
+/** Page ops report the engine-minted ids; the wording mirrors what each one changed. */
+function pagesSummary(op: PagesSpecOp, result: PagesOpResult): string {
+  switch (op.op) {
+    case 'create_page':
+      return `Created page "${op.name}" (page id ${result.resolvedViewRef}) with ${op.widgets.length} widget(s)`
+    case 'rename_page':
+      return `Renamed page ${op.viewRef} → "${op.name}"`
+    case 'remove_page':
+      return (
+        `Removed page ${op.viewRef} and its widgets (engine cascade; underlying data tables ` +
+        'untouched). Reversible only via the undo token.'
+      )
+    case 'set_layout': {
+      const widgets = op.layout.reduce((n, r) => n + ('widget' in r ? 1 : r.columns.length), 0)
+      return `Rearranged page ${op.viewRef} (${widgets} widget(s))`
+    }
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// apply mode — one socket, one bundle, segment by segment
+// ─────────────────────────────────────────────────────────────────────────────
+
+interface RecordedApply {
+  actionNum: number
+  actionHash: string
+}
+
+interface ApplySession {
+  env: GristEnv
+  docId: string
+  doc: DocHandle
+  /** Every write goes through this; it is what makes pages writes part of the undo token. */
+  apply: (actions: UserAction[]) => Promise<ApplyResult>
+  /** Undo entries, oldest-first, across compiled batches AND pages ops. */
+  recorded: RecordedApply[]
+  /** The doc schema, projected forward as the spec's own schema ops are applied. */
+  schema: DocSchema
+}
+
+async function applyOrFail(
+  session: ApplySession,
+  opIndex: number,
+  op: string,
+  actions: UserAction[]
+): Promise<ApplyResult> {
   try {
-    await withDoc(ctx.client.getBaseUrl(), ctx.client.getApiKey(), docId, (docFD, call) =>
-      call('applyUserActionsById', docFD, actionNums, actionHashes, true)
+    return await session.apply(actions)
+  } catch (err) {
+    throw new OpFailure(opIndex, op, (err as Error).message)
+  }
+}
+
+/** Local op indexes in first-emitted order (an op emits 1+ contiguous actions, or none). */
+function opsInBatch(batch: CompiledBatch): number[] {
+  return [...new Set(batch.opIndexes)]
+}
+
+async function applyBatch(
+  session: ApplySession,
+  batch: CompiledBatch,
+  ops: PlainSpecOp[],
+  indexes: number[]
+): Promise<AppliedStep[]> {
+  const locals = opsInBatch(batch)
+  const firstLocal = locals[0] as number
+  const result = await applyOrFail(
+    session,
+    indexes[firstLocal] as number,
+    ops[firstLocal]?.op ?? 'operation',
+    batch.actions
+  )
+
+  const steps: AppliedStep[] = []
+  for (const local of locals) {
+    const op = ops[local] as PlainSpecOp
+    const opIndex = indexes[local] as number
+    const rets = result.retValues.filter((_, k) => batch.opIndexes[k] === local)
+    steps.push(describeOp(op, opIndex, result, rets, locals.length === 1))
+    // visibleCol is wired AFTER the column exists — its colRef is the engine's to hand out.
+    for (const target of displayTargets(op, rets)) {
+      steps.push(
+        await wireDisplay(
+          session,
+          opIndex,
+          op.op,
+          target.tableId,
+          target.colId,
+          target.type,
+          target.visibleCol
+        )
+      )
+    }
+  }
+  return steps
+}
+
+async function runSegment(
+  session: ApplySession,
+  ops: PlainSpecOp[],
+  indexes: number[]
+): Promise<AppliedStep[]> {
+  const batches = compileSegment(ops, indexes, session.schema)
+  const steps: AppliedStep[] = []
+  for (const batch of batches) steps.push(...(await applyBatch(session, batch, ops, indexes)))
+  session.schema = projectSchema(session.schema, ops)
+  return steps
+}
+
+async function runWhereOp(
+  session: ApplySession,
+  op: WhereSpecOp,
+  opIndex: number
+): Promise<AppliedStep> {
+  let matched: number[]
+  try {
+    matched = await resolveWhere(
+      session.env,
+      session.docId,
+      op.tableId,
+      op.where,
+      op.maxRows ?? DEFAULT_MAX_ROWS,
+      session.schema
+    )
+  } catch (err) {
+    throw new OpFailure(opIndex, op.op, (err as Error).message)
+  }
+  const base = { opIndex, op: op.op, actionNum: -1, actionHash: null, matched: matched.length }
+
+  if (op.dryRun) {
+    const verb = op.op === 'delete_where' ? 'nothing deleted' : 'nothing written'
+    return {
+      ...base,
+      summary: `${op.op} ${op.tableId}: dry run — ${matched.length} row(s) match, ${verb}`,
+      dryRun: true
+    }
+  }
+  if (matched.length === 0) {
+    return {
+      ...base,
+      summary:
+        `${op.op} ${op.tableId}: 0 rows matched (filter values are well-typed, so no row ` +
+        'currently holds them — not a type mismatch)'
+    }
+  }
+
+  const batches = compileSegment([whereToCompileOp(op, matched)], [opIndex], session.schema)
+  const result = await applyOrFail(
+    session,
+    opIndex,
+    op.op,
+    batches.flatMap((b) => b.actions)
+  )
+  if (op.op === 'delete_where') {
+    return {
+      ...base,
+      actionNum: result.actionNum,
+      actionHash: result.actionHash,
+      summary: `delete_where ${op.tableId}: deleted ${matched.length} row(s)`
+    }
+  }
+  return {
+    ...base,
+    actionNum: result.actionNum,
+    actionHash: result.actionHash,
+    summary: result.isModification
+      ? `update_where ${op.tableId}: updated ${matched.length} row(s)`
+      : `update_where ${op.tableId}: matched ${matched.length} row(s) but 0 cells changed — values already current`,
+    modified: result.isModification
+  }
+}
+
+async function runPagesOp(
+  session: ApplySession,
+  op: PagesSpecOp,
+  opIndex: number
+): Promise<AppliedStep> {
+  const before = session.recorded.length
+  // The annotation is the seam check: the DSL parses straight into pages.ts's frozen input type.
+  const pagesOp: PagesOperation = op
+  let result: PagesOpResult
+  try {
+    result = await executePagesOp(pagesOp, session.doc, session.apply)
+  } catch (err) {
+    throw new OpFailure(opIndex, op.op, (err as Error).message)
+  }
+  // A pages op may take several applies (create_page threads retValues across three); the step names
+  // the first, and every one of them is already in `recorded` for the undo token.
+  const first = session.recorded[before]
+  return {
+    opIndex,
+    op: op.op,
+    actionNum: first?.actionNum ?? -1,
+    actionHash: first?.actionHash ?? null,
+    summary: pagesSummary(op, result),
+    ...(result.resolvedViewRef !== undefined ? { resolvedViewRef: result.resolvedViewRef } : {}),
+    ...(result.resolvedSectionRefs !== undefined
+      ? { resolvedSectionRefs: result.resolvedSectionRefs }
+      : {})
+  }
+}
+
+/**
+ * Walk the spec. Compilable ops accumulate into a segment that flushes when a pages or where op
+ * needs the engine state they produce — both read the document, so neither can be compiled ahead.
+ */
+async function walkSpec(
+  session: ApplySession,
+  operations: SpecOperation[],
+  applied: AppliedStep[]
+): Promise<void> {
+  let pending: PlainSpecOp[] = []
+  let indexes: number[] = []
+  const flush = async () => {
+    if (pending.length === 0) return
+    applied.push(...(await runSegment(session, pending, indexes)))
+    pending = []
+    indexes = []
+  }
+
+  for (const [i, op] of operations.entries()) {
+    if (isPagesOp(op)) {
+      await flush()
+      applied.push(await runPagesOp(session, op, i))
+    } else if (isWhereOp(op)) {
+      await flush()
+      applied.push(await runWhereOp(session, op, i))
+    } else {
+      pending.push(op)
+      indexes.push(i)
+    }
+  }
+  await flush()
+}
+
+/** The bundle must be closed on every path; its failure never masks the failure that caused it. */
+async function stopBundleQuietly(doc: DocHandle): Promise<void> {
+  try {
+    await doc.stopBundle()
+  } catch {
+    // the bundle dies with the socket anyway
+  }
+}
+
+/** One call undoes every recorded apply, as a single new history action (probe A3). */
+async function compensatingRollback(
+  doc: DocHandle,
+  recorded: RecordedApply[]
+): Promise<{ attempted: boolean; reverted: boolean; note: string }> {
+  if (recorded.length === 0) return { attempted: false, reverted: false, note: 'nothing to undo' }
+  try {
+    await doc.applyUserActionsById(
+      recorded.map((r) => r.actionNum),
+      recorded.map((r) => r.actionHash),
+      true
     )
     return {
       attempted: true,
       reverted: true,
-      note: `best-effort reverted ${real.length} committed apply(ies)`
+      note: `reverted ${recorded.length} committed apply(ies) in one action`
     }
   } catch (err) {
     return {
@@ -1463,161 +1190,246 @@ async function compensatingUndo(
   }
 }
 
-const CROSS_APPLY_NOTE =
-  'Each operation is its own atomic /apply; the spec is not transactional across operations. ' +
-  'On failure, committed operations were best-effort reverted (see `reverted`).'
+/**
+ * Assemble the success result. Separates committed changes, dryRun previews (explicitly tagged),
+ * genuine 0-match no-ops, and skipped upsert records into an honest message, and only advertises the
+ * undo path when something actually committed.
+ */
+function applySuccess(
+  docId: string,
+  applied: AppliedStep[],
+  recorded: RecordedApply[]
+): ApplySpecOutput {
+  const committed = applied.filter((s) => s.actionNum >= 0)
+  const previewed = applied.filter((s) => s.dryRun === true)
+  const noOps = applied.length - committed.length - previewed.length
+  const skipped = applied.reduce((n, s) => n + (s.skipped ?? 0), 0)
+  const caveats =
+    (previewed.length > 0
+      ? `; ${previewed.length} op(s) previewed (dry run, nothing written)`
+      : '') +
+    (noOps > 0 ? `; ${noOps} op(s) matched 0 rows (no change)` : '') +
+    (skipped > 0 ? `; ${skipped} upsert record(s) skipped (no write)` : '')
+  const undoHint =
+    recorded.length > 0 ? ' Pass the undoToken back with mode:"undo" to revert the whole spec.' : ''
+  return {
+    success: true,
+    mode: 'apply',
+    docId,
+    applied,
+    undoToken: {
+      actionNums: recorded.map((r) => r.actionNum),
+      actionHashes: recorded.map((r) => r.actionHash)
+    },
+    atomicityNote: BUNDLE_NOTE,
+    message: `Applied ${committed.length} committed change(s) to ${docId}${caveats}.${undoHint}`
+  }
+}
+
+async function runApply(
+  env: GristEnv,
+  docId: string,
+  operations: SpecOperation[]
+): Promise<ApplySpecOutput> {
+  const conn = await WsConnection.connect(env)
+  try {
+    const doc = await conn.openDoc(docId)
+    const recorded: RecordedApply[] = []
+    const session: ApplySession = {
+      env,
+      docId,
+      doc,
+      recorded,
+      schema: buildDocSchema(doc.meta),
+      apply: async (actions) => {
+        const result = await doc.applyUserActions(actions)
+        // An apply with no hash cannot be undone by id, so it never enters the token.
+        if (result.actionHash !== null) {
+          recorded.push({ actionNum: result.actionNum, actionHash: result.actionHash })
+        }
+        return result
+      }
+    }
+
+    await doc.startBundle()
+    const applied: AppliedStep[] = []
+    try {
+      await walkSpec(session, operations, applied)
+    } catch (err) {
+      await stopBundleQuietly(doc)
+      const failure =
+        err instanceof OpFailure ? err : new OpFailure(-1, 'spec', (err as Error).message)
+      const reverted = await compensatingRollback(doc, recorded)
+      const where =
+        failure.opIndex >= 0 ? `Operation ${failure.opIndex} (${failure.opName})` : 'The spec'
+      return {
+        success: false,
+        mode: 'apply',
+        docId,
+        applied,
+        partial: recorded.length > 0,
+        ...(failure.opIndex >= 0 ? { failedOpIndex: failure.opIndex } : {}),
+        reverted,
+        atomicityNote: BUNDLE_NOTE,
+        message: `${where} failed: ${failure.detail}. ${reverted.note}.`
+      }
+    }
+    await doc.stopBundle()
+    return applySuccess(docId, applied, recorded)
+  } finally {
+    conn.close()
+  }
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Validate mode — fork, run the same ops, scan for formula errors, discard.
+// validate mode — compile the same spec, replay it on a throwaway fork
 // ─────────────────────────────────────────────────────────────────────────────
 
-/** The data table an op touches for the formula-error scan, or null for metadata-only (pages) ops. */
-function touchedDataTable(op: Operation): string | null {
-  if (!('tableId' in op) || typeof op.tableId !== 'string') return null
-  return op.op === 'rename_table' ? op.newTableId : op.tableId
+interface ValidationPlan {
+  batches: UserAction[][]
+  /** Parallel to `batches`: the spec-global index of the op that opens each batch. */
+  owners: number[]
+  structuralError: string | null
+  skippedPagesOps: number
+}
+
+/** A where-op's rows for the replay: none for a dryRun (it writes nothing to replay). */
+async function matchedRowsForValidation(
+  env: GristEnv,
+  docId: string,
+  op: WhereSpecOp,
+  opIndex: number,
+  schema: DocSchema
+): Promise<number[]> {
+  if (op.dryRun) return []
+  try {
+    return await resolveWhere(
+      env,
+      docId,
+      op.tableId,
+      op.where,
+      op.maxRows ?? DEFAULT_MAX_ROWS,
+      schema
+    )
+  } catch (err) {
+    throw new OpFailure(opIndex, op.op, (err as Error).message)
+  }
+}
+
+/**
+ * Compile the spec into fork-replayable batches.
+ *
+ * Pages ops are SKIPPED rather than replayed: they only write view metadata (_grist_Views /
+ * _grist_Views_section), which holds no formulas, so a fork replay can find nothing there that the
+ * apply path would not report anyway — and replaying them would cost three extra applies plus a live
+ * meta read per op. The count is reported so the caller knows what was not exercised.
+ *
+ * where-ops resolve against the TRUNK's current rows. A fork is a file copy, so those row ids are
+ * exactly the ids the replay will see; the only drift would come from an earlier op in the same spec
+ * changing the matched set, which is the same caveat a dryRun preview carries.
+ */
+async function planValidation(
+  env: GristEnv,
+  docId: string,
+  operations: SpecOperation[],
+  initialSchema: DocSchema
+): Promise<ValidationPlan> {
+  const plan: ValidationPlan = {
+    batches: [],
+    owners: [],
+    structuralError: null,
+    skippedPagesOps: 0
+  }
+  let schema = initialSchema
+  let pending: PlainSpecOp[] = []
+  let indexes: number[] = []
+  const push = (ops: CompileOp[], ownerIndexes: number[]) => {
+    for (const batch of compileSegment(ops, ownerIndexes, schema)) {
+      plan.batches.push(batch.actions)
+      plan.owners.push(ownerIndexes[batch.opIndexes[0] as number] as number)
+    }
+  }
+  const flush = () => {
+    if (pending.length === 0) return
+    push(pending, indexes)
+    schema = projectSchema(schema, pending)
+    pending = []
+    indexes = []
+  }
+
+  try {
+    for (const [i, op] of operations.entries()) {
+      if (isPagesOp(op)) {
+        flush()
+        plan.skippedPagesOps++
+        continue
+      }
+      if (!isWhereOp(op)) {
+        pending.push(op)
+        indexes.push(i)
+        continue
+      }
+      flush()
+      const matched = await matchedRowsForValidation(env, docId, op, i, schema)
+      if (matched.length > 0) push([whereToCompileOp(op, matched)], [i])
+    }
+    flush()
+  } catch (err) {
+    plan.structuralError =
+      err instanceof OpFailure
+        ? err.message
+        : `spec could not be compiled: ${(err as Error).message}`
+  }
+  return plan
 }
 
 async function runValidate(
-  ctx: ToolContext,
+  env: GristEnv,
   docId: string,
-  operations: Operation[]
+  operations: SpecOperation[]
 ): Promise<ApplySpecOutput> {
-  const doc = await ctx.client.get<{ workspace?: { id?: number } }>(`/docs/${docId}`)
-  const workspaceId = doc.workspace?.id
-  if (typeof workspaceId !== 'number') {
-    throw new Error(
-      `Could not resolve the document's workspace to create a validation fork (GET /docs/${docId} had no workspace.id).`
-    )
-  }
-  const forkId = await ctx.client.post<string>(`/docs/${docId}/copy`, {
-    documentName: 'grist_apply_spec validation (temporary)',
-    workspaceId,
-    asTemplate: false
-  })
+  const schema = await withDoc(env, docId, async (doc) => buildDocSchema(doc.meta))
+  const plan = await planValidation(env, docId, operations, schema)
 
-  try {
-    let structuralError: string | null = null
-    const touchedTables = new Set<string>()
-    for (const [i, op] of operations.entries()) {
-      // Pages ops touch only metadata tables → no data table to scan (touchedDataTable returns null).
-      const touched = touchedDataTable(op)
-      if (touched !== null) touchedTables.add(touched)
-      try {
-        await runOperation(ctx, forkId, op, i)
-      } catch (err) {
-        structuralError = `operation ${i} (${op.op}): ${(err as Error).message}`
-        break
-      }
-    }
+  let structuralError = plan.structuralError
+  let formulaErrors: FormulaError[] = []
+  let scannedTables: string[] = []
 
-    const formulaErrors = await scanFormulaErrors(ctx, forkId, [...touchedTables])
-    const ok = structuralError === null && formulaErrors.length === 0
-    return {
-      success: true,
-      mode: 'validate',
-      docId,
-      validation: { ok, structuralError, formulaErrors, scannedTables: [...touchedTables] },
-      message: ok
-        ? `Validation passed: ${operations.length} operation(s) applied cleanly on a fork; no structural or formula errors.`
-        : `Validation found issues: ${structuralError ? '1 structural error; ' : ''}${formulaErrors.length} formula error(s). Nothing was written to the real doc.`
-    }
-  } finally {
-    try {
-      await ctx.client.delete(`/docs/${forkId}`)
-    } catch {
-      // Fork teardown is best-effort; a leaked fork is noisy but harmless and self-owned.
+  // Nothing compiled ⇒ nothing to replay; forking would only cost a round-trip.
+  if (plan.batches.length > 0) {
+    const result = await validateActions(env, docId, plan.batches)
+    formulaErrors = result.findings
+    scannedTables = result.scannedTables
+    if (structuralError === null && result.failure !== null) {
+      const owner = plan.owners[result.failure.batchIndex] ?? 0
+      structuralError = `operation ${owner} (${operations[owner]?.op ?? 'operation'}): ${result.failure.message}`
     }
   }
-}
 
-interface ErroredCell {
-  tableId: string
-  colId: string
-  rowId: number
-  name: string
-}
-type FormulaError = ErroredCell & { message: string; traceback: string }
-
-/** Collect the ['E', name] cells in one table's typed read (empty on a missing table). */
-async function erroredCellsInTable(
-  ctx: ToolContext,
-  forkId: string,
-  tableId: string
-): Promise<ErroredCell[]> {
-  let records: Array<{ id: number; fields: Record<string, unknown> }>
-  try {
-    const resp = await ctx.client.get<{
-      records: Array<{ id: number; fields: Record<string, unknown> }>
-    }>(`/docs/${forkId}/tables/${tableId}/records`, { cellFormat: 'typed' })
-    records = resp.records
-  } catch {
-    return [] // table may not exist on the fork (e.g. it was removed by the spec)
-  }
-  const out: ErroredCell[] = []
-  for (const rec of records) {
-    for (const [colId, value] of Object.entries(rec.fields)) {
-      if (Array.isArray(value) && value[0] === 'E') {
-        out.push({
-          tableId,
-          colId,
-          rowId: rec.id,
-          name: typeof value[1] === 'string' ? value[1] : 'Error'
-        })
-      }
-    }
-  }
-  return out
-}
-
-/** getFormulaError returns ["E", name, friendlyMessage, traceback]; pull the last two. */
-function parseFormulaErrorTuple(fe: unknown): { message: string; traceback: string } {
-  if (!Array.isArray(fe)) return { message: '', traceback: '' }
+  const ok = structuralError === null && formulaErrors.length === 0
+  const pagesNote =
+    plan.skippedPagesOps > 0
+      ? ` ${plan.skippedPagesOps} pages op(s) were skipped — they write only view metadata, which holds no formulas to validate.`
+      : ''
   return {
-    message: typeof fe[2] === 'string' ? fe[2] : '',
-    traceback: typeof fe[3] === 'string' ? fe[3] : ''
+    success: true,
+    mode: 'validate',
+    docId,
+    validation: { ok, structuralError, formulaErrors, scannedTables },
+    message:
+      (ok
+        ? `Validation passed: ${operations.length} operation(s) applied cleanly on a fork; no structural or formula errors.`
+        : `Validation found issues: ${structuralError ? '1 structural error; ' : ''}${formulaErrors.length} formula error(s). Nothing was written to the real doc.`) +
+      pagesNote
   }
-}
-
-/** Depth: one WS session, getFormulaError per errored cell → message + traceback (best-effort). */
-function enrichWithTracebacks(
-  ctx: ToolContext,
-  forkId: string,
-  errored: ErroredCell[]
-): Promise<FormulaError[]> {
-  return withDoc(ctx.client.getBaseUrl(), ctx.client.getApiKey(), forkId, async (docFD, call) => {
-    const out: FormulaError[] = []
-    for (const e of errored) {
-      try {
-        const fe = await call('getFormulaError', docFD, e.tableId, e.colId, e.rowId)
-        out.push({ ...e, ...parseFormulaErrorTuple(fe) })
-      } catch (err) {
-        out.push({
-          ...e,
-          message: `(traceback unavailable: ${(err as Error).message})`,
-          traceback: ''
-        })
-      }
-    }
-    return out
-  })
-}
-
-/** Breadth scan (REST typed) for ['E',…] cells across touched tables, then WS depth-enrich. */
-async function scanFormulaErrors(
-  ctx: ToolContext,
-  forkId: string,
-  tables: string[]
-): Promise<FormulaError[]> {
-  const errored = (await Promise.all(tables.map((t) => erroredCellsInTable(ctx, forkId, t)))).flat()
-  return errored.length === 0 ? [] : enrichWithTracebacks(ctx, forkId, errored)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Undo mode
+// undo mode
 // ─────────────────────────────────────────────────────────────────────────────
 
 async function runUndo(
-  ctx: ToolContext,
+  env: GristEnv,
   docId: string,
   token: { actionNums: number[]; actionHashes: string[] }
 ): Promise<ApplySpecOutput> {
@@ -1627,8 +1439,8 @@ async function runUndo(
     )
   }
   if (token.actionNums.length === 0) throw new Error('undoToken is empty — nothing to undo.')
-  await withDoc(ctx.client.getBaseUrl(), ctx.client.getApiKey(), docId, (docFD, call) =>
-    call('applyUserActionsById', docFD, token.actionNums, token.actionHashes, true)
+  await withDoc(env, docId, (doc) =>
+    doc.applyUserActionsById(token.actionNums, token.actionHashes, true)
   )
   return {
     success: true,
@@ -1636,17 +1448,55 @@ async function runUndo(
     docId,
     undoResult: {
       reverted: true,
-      undoSemantics: 'best-effort-inverse-replay',
+      undoSemantics: 'bundled-inverse-replay',
       warning:
-        'Undo replays inverse actions — it is not a transaction. Rows/columns it recreated lose any edits made ' +
-        'after the original apply, and already-deleted rows are skipped. Pass actionNums oldest-first, verbatim.'
+        'Undo replays inverse actions as one history action — it is not a transaction. Rows/columns it ' +
+        'recreated lose any edits made after the original apply, and already-deleted rows are skipped. ' +
+        'Pass actionNums oldest-first, verbatim; the engine verifies every hash.'
     },
-    message: `Best-effort undo of ${token.actionNums.length} action(s) applied to ${docId}.`
+    message: `Undid ${token.actionNums.length} action(s) on ${docId} in one call.`
   }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Tool definition
+// Entry point
+// ─────────────────────────────────────────────────────────────────────────────
+
+export async function runApplySpec(
+  env: GristEnv,
+  params: ApplySpecParams
+): Promise<ApplySpecOutput> {
+  const { docId, mode = 'apply', operations, undoToken } = params
+
+  if (mode === 'undo') {
+    if (!undoToken) {
+      throw new Error(
+        'mode:"undo" requires undoToken (the {actionNums,actionHashes} returned by a prior apply). Pass it back verbatim.'
+      )
+    }
+    if (operations && operations.length > 0) {
+      throw new Error(
+        'mode:"undo" ignores "operations"; it reverts a prior apply by token. Remove "operations" or change mode.'
+      )
+    }
+    return await runUndo(env, docId, undoToken)
+  }
+
+  if (!operations || operations.length === 0) {
+    throw new Error(
+      `grist_apply_spec needs at least one operation for mode "${mode}". Add an op, e.g. {op:"add_records", tableId:"T", records:[{...}]}.`
+    )
+  }
+
+  return mode === 'validate'
+    ? runValidate(env, docId, operations)
+    : runApply(env, docId, operations)
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Tool definition — a thin adapter over runApplySpec. The v5 registry/factory it
+// plugs into is scheduled for deletion (step 7/8); runApplySpec is the surface
+// that survives, and what the tests drive.
 // ─────────────────────────────────────────────────────────────────────────────
 
 export const APPLY_SPEC_TOOL = defineStandardTool<typeof ApplySpecSchema, ApplySpecOutput>({
@@ -1655,11 +1505,11 @@ export const APPLY_SPEC_TOOL = defineStandardTool<typeof ApplySpecSchema, ApplyS
   description:
     'Declarative, validated, reversible document mutation. Run an ordered list of operations (create/modify/remove ' +
     'tables & columns, add/update/remove records, keyed upsert, conditional update/delete, and pages: ' +
-    'create_page/set_layout/rename_page/remove_page) as one call. ' +
+    'create_page/set_layout/rename_page/remove_page) as one call, in one undo bundle. ' +
     'mode:"validate" dry-runs on a throwaway fork and returns real formula-error tracebacks without touching the doc. ' +
-    'mode:"undo" best-effort reverts a prior apply via its undoToken. Readable Ref displays via visibleCol are wired automatically.',
+    'mode:"undo" reverts a prior apply via its undoToken. Readable Ref displays via visibleCol are wired automatically.',
   purpose:
-    'The write/validate primitive: declarative spec → atomic applies, engine-validated, reversible',
+    'The write/validate primitive: declarative spec → bundled applies, engine-validated, reversible',
   category: 'records',
   inputSchema: ApplySpecSchema,
   outputSchema: ApplySpecOutputSchema,
@@ -1670,64 +1520,20 @@ export const APPLY_SPEC_TOOL = defineStandardTool<typeof ApplySpecSchema, ApplyS
     openWorldHint: true
   },
 
-  async execute(ctx, params): Promise<ApplySpecOutput> {
-    const { docId, mode = 'apply', operations, undoToken } = params
-
-    if (mode === 'undo') {
-      if (!undoToken)
-        throw new Error(
-          `mode:"undo" requires undoToken (the {actionNums,actionHashes} returned by a prior apply). Pass it back verbatim.`
-        )
-      if (operations && operations.length > 0) {
-        throw new Error(
-          `mode:"undo" ignores "operations"; it reverts a prior apply by token. Remove "operations" or change mode.`
-        )
-      }
-      return runUndo(ctx, docId, undoToken)
-    }
-
-    if (!operations || operations.length === 0) {
-      throw new Error(
-        `grist_apply_spec needs at least one operation for mode "${mode}". Add an op, e.g. {op:"add_records", tableId:"T", records:[{...}]}.`
-      )
-    }
-
-    if (mode === 'validate') {
-      return runValidate(ctx, docId, operations)
-    }
-
-    // ── apply ──
-    const applied: AppliedStep[] = []
-    for (const [i, op] of operations.entries()) {
-      try {
-        const steps = await runOperation(ctx, docId, op, i)
-        applied.push(...steps)
-      } catch (err) {
-        const reverted = await compensatingUndo(ctx, docId, applied)
-        return {
-          success: false,
-          mode: 'apply',
-          docId,
-          applied,
-          partial: applied.length > 0,
-          failedOpIndex: i,
-          reverted,
-          atomicityNote: CROSS_APPLY_NOTE,
-          message: `Operation ${i} (${op.op}) failed: ${(err as Error).message}. ${reverted.note}.`
-        }
-      }
-    }
-
-    return applySuccess(docId, applied)
+  execute(ctx, params): Promise<ApplySpecOutput> {
+    return runApplySpec(
+      { baseUrl: ctx.client.getBaseUrl(), apiKey: ctx.client.getApiKey() },
+      params
+    )
   },
 
   docs: {
     overview:
-      'A declarative spec compiled to native Grist UserActions over the hardened REST /apply path. Operations run ' +
-      'in order, each as its own atomic apply. The spec is not transactional across operations — a mid-spec failure ' +
-      'triggers best-effort compensating-undo of what committed. mode:"validate" runs the same operations on a fork ' +
-      'and returns classified formula errors (with full Python tracebacks via the WebSocket) without writing. ' +
-      'mode:"undo" replays inverse actions (best-effort, not a rollback) from a prior apply\'s undoToken.',
+      'A declarative spec compiled to native Grist UserActions and applied over one WebSocket session. The whole ' +
+      'spec rides a single undo bundle: its applies chain into one history unit, so the returned undoToken reverts ' +
+      'everything in one call and a mid-spec failure is rolled back the same way (inverse replay, not a database ' +
+      'transaction). mode:"validate" replays the same operations on a throwaway fork and returns classified formula ' +
+      'errors with full Python tracebacks without writing. mode:"undo" reverts a prior apply from its undoToken.',
     examples: [
       {
         desc: 'Create a CRM with a readable reference column, atomically reversible',
@@ -1824,7 +1630,7 @@ export const APPLY_SPEC_TOOL = defineStandardTool<typeof ApplySpecSchema, ApplyS
       {
         error: 'Operation N failed … (partial)',
         solution:
-          'The committed operations were best-effort reverted. Inspect `reverted` and fix the failing op.'
+          'The committed operations were rolled back in one compensating undo. Inspect `reverted` and fix the failing op.'
       },
       {
         error: 'upsert require must be non-empty',
@@ -1835,7 +1641,7 @@ export const APPLY_SPEC_TOOL = defineStandardTool<typeof ApplySpecSchema, ApplyS
         solution: 'Use a real colId from the referenced table; check it via grist_get_schema.'
       },
       {
-        error: 'looks like a Grist wire sentinel',
+        error: 'is a Grist wire sentinel',
         solution:
           'You passed a value read back from Grist (e.g. ["E",…]); provide a real input value.'
       }

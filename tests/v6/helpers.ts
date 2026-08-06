@@ -39,3 +39,56 @@ export async function typedRecords(env: GristEnv, docId: string, tableId: string
     `/docs/${docId}/tables/${tableId}/records?cellFormat=typed`
   )
 }
+
+export interface TestRecord {
+  id: number
+  fields: Record<string, unknown>
+}
+
+/**
+ * Plain record read. Unlike `typedRecords` a Ref cell comes back as its bare row id, which is what
+ * assertions about what was WRITTEN want to compare against.
+ */
+export async function records(
+  env: GristEnv,
+  docId: string,
+  tableId: string
+): Promise<TestRecord[]> {
+  const res = await rest<{ records: TestRecord[] }>(
+    env,
+    'GET',
+    `/docs/${docId}/tables/${tableId}/records`
+  )
+  return res.records ?? []
+}
+
+/** Fixture table over the REST tables endpoint — never through the code under test. */
+export async function createTable(
+  env: GristEnv,
+  docId: string,
+  tableId: string,
+  columns: Array<{ id: string; fields: Record<string, unknown> }>
+): Promise<void> {
+  await rest(env, 'POST', `/docs/${docId}/tables`, { tables: [{ id: tableId, columns }] })
+}
+
+/** Text columns by name, the common fixture shape. */
+export function textColumns(...colIds: string[]) {
+  return colIds.map((id) => ({ id, fields: { type: 'Text', label: id } }))
+}
+
+/** Fixture rows over the REST records endpoint. Returns the new row ids, in order. */
+export async function addRecords(
+  env: GristEnv,
+  docId: string,
+  tableId: string,
+  rows: Array<Record<string, unknown>>
+): Promise<number[]> {
+  const res = await rest<{ records: Array<{ id: number }> }>(
+    env,
+    'POST',
+    `/docs/${docId}/tables/${tableId}/records`,
+    { records: rows.map((fields) => ({ fields })) }
+  )
+  return (res.records ?? []).map((r) => r.id)
+}

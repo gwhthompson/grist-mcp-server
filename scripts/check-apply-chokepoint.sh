@@ -1,69 +1,80 @@
 #!/usr/bin/env bash
-# check-apply-chokepoint.sh — enforce the single REST `/apply` write emitter (FM3).
+# check-apply-chokepoint.sh — enforce the single write emitter (FM3, v6 edition).
 #
-# FM3 was "two divergent write paths": `domain/operations/records.ts:updateRecords` and
-# `tools/bulk-update-where.ts` each hand-built UserAction tuples and POSTed `/apply` on their own,
-# bypassing the structural envelope gate (apply-response.ts). #27a deleted both and folded every write
-# into `applyTuples` (tools/apply-spec.ts) — the ONE funnel that serializes typed UserActionObjects and
-# runs `assertRetValueEnvelope` on the result. That convergence is currently true by construction; this
-# check makes it true by ENFORCEMENT, so a second emitter can't quietly reappear and re-open the class.
+# FM3 was "two divergent write paths": two modules hand-built UserAction tuples and POSTed them on
+# their own, bypassing the shared gate. #27a folded every write into one funnel; v6 moved that funnel
+# from REST `/apply` onto the Comm WebSocket, where it buys something REST structurally cannot — the
+# whole spec rides ONE bundle, so its applies chain into a single undo unit (probe A3).
 #
-# Invariant: across src/, there is exactly ONE `.post(... /apply ...)` call, and it lives in
-# tools/apply-spec.ts (the `applyTuples` chokepoint). Any second emitter — in another file, or a second
-# one inside apply-spec.ts away from the funnel — fails this check.
+# Two invariants, both grep-enforced across src/:
+#
+#   1. NO REST `/apply` emitter survives. The WS lane is the write lane; a REST write would sit
+#      outside the bundle, outside the undoToken, and outside compensating rollback.
+#   2. EXACTLY ONE `.applyUserActions(` call site outside validate.ts, and it is the session recorder
+#      in tools/apply-spec.ts. This is the live seam with tools/pages.ts: pages ops are handed that
+#      recorder and must never call `doc.applyUserActions` themselves, or their writes silently drop
+#      out of the undo token and out of mid-spec rollback.
 #
 # Scope notes (honest):
-#   - src/ ONLY. Integration tests legitimately POST `/apply` to build fixtures/probe the wire; that is
-#     test scaffolding, not a production write path, so policing tests would false-positive.
-#   - This is a grep guard, not a proof: a `/apply` path built into a variable and posted indirectly
-#     would evade it (same inherent limit as check-brand-casts.sh). Combined with the type system —
-#     every write flows through `UserActionObject → serializeUserActions → applyTuples` — it raises the
-#     bar from "discipline" to "you must actively obfuscate to bypass," which is the goal.
-#   - The WS undo path (grist-ws.ts `applyUserActionsById`) is a DIFFERENT transport and the single undo
-#     emitter; it is intentionally out of scope here (not a divergent REST record-write).
+#   - src/ ONLY. Tests legitimately apply actions directly to build fixtures and probe the wire.
+#   - src/validate.ts is exempt from (2) by design: its replay runs on a throwaway FORK, which has no
+#     undo token to join and is deleted seconds later. Different lane, deliberately unbundled.
+#   - `applyUserActionsById` (undo mode + compensating rollback) is a different call and out of scope,
+#     as it was in the REST-era version of this check.
+#   - This is a grep guard, not a proof: a call built through an indirection would evade it. Combined
+#     with the ApplyRecorder type threaded through pages.ts, it raises the bar from "discipline" to
+#     "you must actively obfuscate to bypass", which is the goal.
 #
 # Run by CI; also `npm run lint:apply`.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-
-# A `.post(` call whose URL contains `/apply`: `.post`, an optional `<Generic>`, then `(` … `/apply`.
-# Anchoring on the opening paren matches the real call `.post<ApplyResponse>(\`/docs/${docId}/apply\``
-# while ignoring prose ("POST /apply", no dot) and grist-client's `path.includes('/apply')` error
-# translation (no `.post(`). `.*` (not `[^)]*`) spans the path deliberately: a future
-# `${encodeURIComponent(docId)}/apply` has a `)` before `/apply`, and a guard that errs toward flagging
-# a recoverable false-positive is correct — a false-negative would silently let a divergent path through.
-EMIT_RE='\.post(<[^>]*>)?\(.*/apply'
 CHOKEPOINT='src/tools/apply-spec.ts'
 
-hits=$(grep -rEn "$EMIT_RE" "$ROOT/src" --include="*.ts" --exclude-dir=node_modules 2>/dev/null || true)
+# ── 1. No REST /apply write survives ─────────────────────────────────────────
+# Matches both the v5 client shape (`.post<T>(`…/apply`)`) and the v6 transport shape
+# (`rest(env, 'POST', `…/apply`)`). Prose mentions of "/apply" carry neither, so they don't match.
+REST_RE="(\.post(<[^>]*>)?\(.*/apply)|(rest(<[^>]*>)?\([^)]*['\"]POST['\"].*/apply)"
 
-# Hits outside the chokepoint file = a second, divergent emitter.
-offenders=$(echo "$hits" | grep -v "/tools/apply-spec.ts:" | grep -E "$EMIT_RE" || true)
-if [[ -n "$offenders" ]]; then
-  echo "✗ Raw POST /apply found outside the ${CHOKEPOINT} chokepoint:"
-  echo "$offenders" | sed 's/^/   /'
+rest_hits=$(grep -rEn "$REST_RE" "$ROOT/src" --include="*.ts" --exclude-dir=node_modules 2>/dev/null || true)
+if [[ -n "$rest_hits" ]]; then
+  echo "✗ REST /apply write found — the WS lane is the only write lane in v6:"
+  echo "$rest_hits" | sed 's/^/   /'
   echo ""
-  echo "  Every write must funnel through applyTuples() in ${CHOKEPOINT} so the envelope gate"
-  echo "  (assertRetValueEnvelope) runs on it. Route this op through apply-spec.ts; do not POST /apply"
-  echo "  directly — that re-opens FM3 (two divergent write paths)."
+  echo "  A REST write cannot join the session bundle, so it lands outside the undoToken and outside"
+  echo "  compensating rollback. Route it through the recorder in ${CHOKEPOINT}."
   exit 1
 fi
 
-# Exactly one emitter must exist in the chokepoint — guards against a second `.post(/apply)` sneaking
-# into apply-spec.ts itself (away from the funnel), and against the funnel being deleted entirely.
-chokepoint_count=$(echo "$hits" | grep -c "/tools/apply-spec.ts:" || true)
+# ── 2. One applyUserActions emitter, in the chokepoint ───────────────────────
+WS_RE='\.applyUserActions\('
+
+ws_hits=$(grep -rEn "$WS_RE" "$ROOT/src" --include="*.ts" --exclude-dir=node_modules 2>/dev/null \
+  | grep -v "/src/validate.ts:" || true)
+
+offenders=$(echo "$ws_hits" | grep -v "/tools/apply-spec.ts:" | grep -E "$WS_RE" || true)
+if [[ -n "$offenders" ]]; then
+  echo "✗ applyUserActions called outside the ${CHOKEPOINT} recorder:"
+  echo "$offenders" | sed 's/^/   /'
+  echo ""
+  echo "  Every write must go through the orchestrator's ApplyRecorder so its {actionNum, actionHash}"
+  echo "  enters the spec's one undo token. Pages ops receive that recorder as their \`apply\` argument"
+  echo "  (see the contract header in src/tools/pages.ts); use it instead of doc.applyUserActions."
+  exit 1
+fi
+
+chokepoint_count=$(echo "$ws_hits" | grep -c "/tools/apply-spec.ts:" || true)
 if [[ "$chokepoint_count" -ne 1 ]]; then
-  echo "✗ Expected exactly ONE POST /apply emitter in ${CHOKEPOINT}, found ${chokepoint_count}:"
-  echo "$hits" | grep "/tools/apply-spec.ts:" | sed 's/^/   /' || true
+  echo "✗ Expected exactly ONE applyUserActions emitter in ${CHOKEPOINT}, found ${chokepoint_count}:"
+  echo "$ws_hits" | grep "/tools/apply-spec.ts:" | sed 's/^/   /' || true
   echo ""
   if [[ "$chokepoint_count" -eq 0 ]]; then
-    echo "  The applyTuples() funnel appears to be gone. Writes must flow through a single gated /apply."
+    echo "  The recorder appears to be gone. Writes must flow through a single recording apply."
   else
-    echo "  A second /apply emitter exists inside apply-spec.ts. Collapse it into applyTuples() so the"
-    echo "  envelope gate covers every write (FM3: one write path, not two)."
+    echo "  A second emitter exists inside apply-spec.ts. Collapse it into the session recorder so"
+    echo "  every write is recorded for the undo token (FM3: one write path, not two)."
   fi
   exit 1
 fi
 
-echo "✓ Single POST /apply emitter, confined to applyTuples() in ${CHOKEPOINT} (FM3 closed)."
+echo "✓ No REST /apply writes; single applyUserActions recorder in ${CHOKEPOINT} (FM3 closed)."

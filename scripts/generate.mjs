@@ -1,9 +1,11 @@
 #!/usr/bin/env node
 
 /**
- * Generate manifest.json tools and README.md tools table from ALL_TOOLS.
+ * Generate manifest.json tools and README.md tools table from the five tool
+ * files' exported metadata (there is no registry — src/index.ts wires the same
+ * five by hand, so this list and that one are the only two places they appear).
  *
- * This script reads the compiled tool definitions and updates:
+ * This script reads the compiled tool metadata and updates:
  * - package.json: description with tool count
  * - manifest.json: tools array, description with tool count
  * - README.md: intro line with tool count, tools table between markers
@@ -19,11 +21,25 @@ const __dirname = dirname(fileURLToPath(import.meta.url))
 const ROOT = join(__dirname, '..')
 
 /**
- * Load ALL_TOOLS from compiled output.
+ * Load the five tools' metadata from compiled output, in the order
+ * src/index.ts registers them.
  */
 async function loadTools() {
-  const { ALL_TOOLS } = await import(join(ROOT, 'dist/registry/tool-definitions.js'))
-  return ALL_TOOLS
+  const modules = await Promise.all([
+    import(join(ROOT, 'dist/tools/discovery.js')),
+    import(join(ROOT, 'dist/tools/documents.js')),
+    import(join(ROOT, 'dist/tools/get-schema.js')),
+    import(join(ROOT, 'dist/tools/query.js')),
+    import(join(ROOT, 'dist/tools/apply-spec.js'))
+  ])
+  const [discovery, documents, getSchema, query, applySpec] = modules
+  return [
+    discovery.GET_WORKSPACES_TOOL,
+    documents.CREATE_DOCUMENT_TOOL,
+    getSchema.GET_SCHEMA_TOOL,
+    query.QUERY_TOOL,
+    applySpec.APPLY_SPEC_TOOL
+  ]
 }
 
 /**
@@ -40,7 +56,7 @@ function updatePackageDescription(tools) {
 }
 
 /**
- * Update manifest.json with tools and description from ALL_TOOLS.
+ * Update manifest.json with tools and description from the tool metadata.
  */
 function updateManifest(tools) {
   const manifestPath = join(ROOT, 'manifest.json')
@@ -97,50 +113,9 @@ function updateReadme(tools) {
 }
 
 /**
- * Validate all tools have required documentation.
- * Fails build if any tool is missing overview or examples.
- */
-function validateDocumentation(tools) {
-  const missing = []
-
-  for (const tool of tools) {
-    const issues = []
-
-    if (!tool.docs) {
-      issues.push('missing docs')
-    } else {
-      if (!tool.docs.overview || tool.docs.overview.trim() === '') {
-        issues.push('missing overview')
-      }
-      if (!tool.docs.examples || tool.docs.examples.length === 0) {
-        issues.push('missing examples')
-      }
-      if (!tool.docs.errors || tool.docs.errors.length === 0) {
-        issues.push('missing errors')
-      }
-    }
-
-    if (issues.length > 0) {
-      missing.push({ name: tool.name, issues })
-    }
-  }
-
-  if (missing.length > 0) {
-    console.error('\n✗ Documentation validation failed:')
-    for (const { name, issues } of missing) {
-      console.error(`  ${name}: ${issues.join(', ')}`)
-    }
-    console.error('\nAll tools must have docs.overview, docs.examples, and docs.errors')
-    process.exit(1)
-  }
-
-  console.log(`✓ Documentation validated for ${tools.length} tools`)
-}
-
-/**
  * Update server.json description with tool count (MCP Registry surface).
  * sync-version.mjs owns server.json's version; this owns its tool count so
- * neither the count nor the version can drift from ALL_TOOLS / package.json.
+ * neither the count nor the version can drift from the tools / package.json.
  */
 function updateServerJson(tools) {
   const serverJsonPath = join(ROOT, 'server.json')
@@ -153,13 +128,10 @@ function updateServerJson(tools) {
 
 async function main() {
   try {
-    console.log('Generating from ALL_TOOLS...\n')
+    console.log('Generating from the tool metadata...\n')
 
     const tools = await loadTools()
-    console.log(`Loaded ${tools.length} tools from tool-definitions.js\n`)
-
-    // Validate documentation first (fails build if missing)
-    validateDocumentation(tools)
+    console.log(`Loaded ${tools.length} tools from the tool files\n`)
 
     updatePackageDescription(tools)
     updateManifest(tools)

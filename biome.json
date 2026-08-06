@@ -6,7 +6,7 @@
     "useIgnoreFile": true
   },
   "files": {
-    "includes": ["src/**/*.ts", "tests/**/*.ts", "*.ts", "!src/vendor"]
+    "includes": ["src/**/*.ts", "tests/**/*.ts", "*.ts"]
   },
   "formatter": {
     "enabled": true,
@@ -93,12 +93,7 @@
   },
   "overrides": [
     {
-      "includes": [
-        "src/index.ts",
-        "src/registry/tool-registry.ts",
-        "scripts/**/*.ts",
-        "scripts/**/*.mjs"
-      ],
+      "includes": ["src/index.ts", "scripts/**/*.ts", "scripts/**/*.mjs"],
       "linter": {
         "rules": {
           "suspicious": {

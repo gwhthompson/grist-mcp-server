@@ -13,7 +13,7 @@ const execFileAsync = promisify(execFile)
 // Single boot key for all environments (dev + test)
 const BOOT_KEY = 'grist_mcp_boot_key'
 
-// Docker image — pinned to the contract version (src/vendor/grist-core/UPSTREAM.md).
+// Docker image — pinned to the grist-core tag every wire fact in src/ was probed against.
 // Was ':latest'; pinned so dev + CI test against the exact version the wire-format
 // behaviour is verified against, rather than a moving tag.
 const GRIST_IMAGE = 'gristlabs/grist:1.7.14'

@@ -192,12 +192,12 @@ describe('schema validation', () => {
     expect(CreateDocumentSchema.safeParse({ name: 'Test Doc', workspaceId: 0 }).success).toBe(false)
   })
 
-  test('rejects invalid response_format', () => {
+  test('rejects the retired response_format field', () => {
     expect(
       CreateDocumentSchema.safeParse({
         name: 'Test Doc',
         workspaceId: 1,
-        response_format: 'invalid'
+        response_format: 'json'
       }).success
     ).toBe(false)
   })
@@ -229,10 +229,10 @@ describe('schema validation', () => {
     ).toBe(false)
   })
 
-  test('coerces a string workspaceId and defaults response_format', () => {
+  test('coerces a string workspaceId', () => {
     const parsed = CreateDocumentSchema.safeParse({ name: 'Test Doc', workspaceId: '42' })
 
     expect(parsed.success).toBe(true)
-    expect(parsed.data).toEqual({ name: 'Test Doc', workspaceId: 42, response_format: 'json' })
+    expect(parsed.data).toEqual({ name: 'Test Doc', workspaceId: 42 })
   })
 })

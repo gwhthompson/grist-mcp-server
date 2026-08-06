@@ -1,9 +1,15 @@
 /**
- * Unit tests for discovery.ts tools - schemas and exports
+ * The legacy vitest harness's last inhabitant.
+ *
+ * Every other unit file's subject was deleted with the v5 machinery; this one
+ * survives because GetWorkspacesSchema does. It keeps `vitest run` collecting
+ * something (vitest exits 1 on an empty run) until tests/v6 becomes tests/ and
+ * the vitest config goes with it. The same assertions, plus the live-Grist
+ * ones, already run under bun in tests/v6/get-workspaces.test.ts.
  */
 
 import { describe, expect, it } from 'vitest'
-import { DISCOVERY_TOOLS, GetWorkspacesSchema } from '../../../src/tools/discovery.js'
+import { GET_WORKSPACES_TOOL, GetWorkspacesSchema } from '../../../src/tools/discovery.js'
 
 describe('GetWorkspacesSchema', () => {
   it('allows empty params', () => {
@@ -34,41 +40,16 @@ describe('GetWorkspacesSchema', () => {
     expect(result.success).toBe(true)
   })
 
-  it('accepts response_format', () => {
-    const result = GetWorkspacesSchema.safeParse({
-      response_format: 'json'
-    })
-    expect(result.success).toBe(true)
+  it('rejects the retired response_format field', () => {
+    const result = GetWorkspacesSchema.safeParse({ response_format: 'json' })
+    expect(result.success).toBe(false)
   })
 })
 
-describe('DISCOVERY_TOOLS', () => {
-  it('exports tool definitions', () => {
-    expect(DISCOVERY_TOOLS.length).toBeGreaterThan(0)
-  })
-
-  it('includes grist_get_workspaces tool', () => {
-    const tool = DISCOVERY_TOOLS.find((t) => t.name === 'grist_get_workspaces')
-    expect(tool).toBeDefined()
-    expect(tool?.category).toBe('discovery')
-  })
-
-  it('all tools have documentation', () => {
-    for (const tool of DISCOVERY_TOOLS) {
-      expect(tool.docs.overview).toBeDefined()
-      expect(tool.docs.errors.length).toBeGreaterThanOrEqual(0)
-    }
-  })
-
-  it('all tools have handler functions', () => {
-    for (const tool of DISCOVERY_TOOLS) {
-      expect(typeof tool.handler).toBe('function')
-    }
-  })
-
-  it('all tools have inputSchema', () => {
-    for (const tool of DISCOVERY_TOOLS) {
-      expect(tool.inputSchema).toBeDefined()
-    }
+describe('GET_WORKSPACES_TOOL', () => {
+  it('carries the metadata src/index.ts registers', () => {
+    expect(GET_WORKSPACES_TOOL.name).toBe('grist_get_workspaces')
+    expect(GET_WORKSPACES_TOOL.description).not.toBe('')
+    expect(GET_WORKSPACES_TOOL.annotations.readOnlyHint).toBe(true)
   })
 })

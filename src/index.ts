@@ -2,14 +2,13 @@
 
 /**
  * MCP stdio entrypoint — the v6 bootstrap: five tools served straight from
- * their MCP-free cores. No registry, no factory, no client object; each
- * handler re-parses with the tool's own strict schema (defaults applied),
- * drops the presentation-only `response_format` (the formatter is retired —
- * every response is the core's JSON report), and calls the core with the env.
+ * their MCP-free cores. No registry, no factory, no client object; each handler
+ * re-parses with the tool's own strict schema (defaults applied) and calls the
+ * core with the env. Every response is the core's JSON report — there is no
+ * formatter and no `response_format`.
  *
- * Tool metadata (name/title/description/annotations/inputSchema) is read off
- * the `*_TOOL` exports of the permanent tool files, so this file needs no
- * change when the v5 adapter layer those exports currently wrap is deleted.
+ * Tool metadata (name/title/description/annotations) and the input schema both
+ * come from the tool file itself, so the five files below are the whole server.
  */
 
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
@@ -63,26 +62,19 @@ export function createServer(): McpServer {
     )
   }
 
-  register(GET_WORKSPACES_TOOL, GetWorkspacesSchema, (raw) => {
-    const { response_format: _, ...params } = GetWorkspacesSchema.parse(raw)
-    return getWorkspaces(getEnv(), params)
-  })
-  register(CREATE_DOCUMENT_TOOL, CreateDocumentSchema, (raw) => {
-    const { response_format: _, ...params } = CreateDocumentSchema.parse(raw)
-    return createDocument(getEnv(), params)
-  })
-  register(GET_SCHEMA_TOOL, GetSchemaSchema, (raw) => {
-    const { response_format: _, ...params } = GetSchemaSchema.parse(raw)
-    return getSchema(getEnv(), params)
-  })
-  register(QUERY_TOOL, QuerySchema, (raw) => {
-    const { response_format: _, ...params } = QuerySchema.parse(raw)
-    return runQuery(getEnv(), params)
-  })
-  register(APPLY_SPEC_TOOL, ApplySpecSchema, (raw) => {
-    const { response_format: _, ...params } = ApplySpecSchema.parse(raw)
-    return runApplySpec(getEnv(), params)
-  })
+  register(GET_WORKSPACES_TOOL, GetWorkspacesSchema, (raw) =>
+    getWorkspaces(getEnv(), GetWorkspacesSchema.parse(raw))
+  )
+  register(CREATE_DOCUMENT_TOOL, CreateDocumentSchema, (raw) =>
+    createDocument(getEnv(), CreateDocumentSchema.parse(raw))
+  )
+  register(GET_SCHEMA_TOOL, GetSchemaSchema, (raw) =>
+    getSchema(getEnv(), GetSchemaSchema.parse(raw))
+  )
+  register(QUERY_TOOL, QuerySchema, (raw) => runQuery(getEnv(), QuerySchema.parse(raw)))
+  register(APPLY_SPEC_TOOL, ApplySpecSchema, (raw) =>
+    runApplySpec(getEnv(), ApplySpecSchema.parse(raw))
+  )
 
   return server
 }

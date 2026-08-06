@@ -22,7 +22,22 @@
  */
 
 import { z } from 'zod'
-import { ALL_TOOLS } from '../src/registry/tool-definitions.js'
+import { APPLY_SPEC_TOOL, ApplySpecSchema } from '../src/tools/apply-spec.js'
+import { GET_WORKSPACES_TOOL, GetWorkspacesSchema } from '../src/tools/discovery.js'
+import { CREATE_DOCUMENT_TOOL, CreateDocumentSchema } from '../src/tools/documents.js'
+import { GET_SCHEMA_TOOL, GetSchemaSchema } from '../src/tools/get-schema.js'
+import { QUERY_TOOL, QuerySchema } from '../src/tools/query.js'
+
+// The audited surface: every input schema src/index.ts registers. Listed here
+// rather than read off a registry, because there is no registry — index.ts wires
+// these same five pairs by hand.
+const TOOLS = [
+  { name: GET_WORKSPACES_TOOL.name, inputSchema: GetWorkspacesSchema },
+  { name: CREATE_DOCUMENT_TOOL.name, inputSchema: CreateDocumentSchema },
+  { name: GET_SCHEMA_TOOL.name, inputSchema: GetSchemaSchema },
+  { name: QUERY_TOOL.name, inputSchema: QuerySchema },
+  { name: APPLY_SPEC_TOOL.name, inputSchema: ApplySpecSchema }
+] as const
 
 const DISALLOWED_KEYWORDS = new Set([
   'oneOf',
@@ -87,7 +102,7 @@ function walk(node: unknown, path: string, violations: Violation[], tool: string
 function main(): number {
   const violations: Violation[] = []
 
-  for (const tool of ALL_TOOLS) {
+  for (const tool of TOOLS) {
     const jsonSchema = z.toJSONSchema(tool.inputSchema, {
       reused: 'inline',
       io: 'input',
@@ -97,7 +112,7 @@ function main(): number {
   }
 
   if (violations.length === 0) {
-    console.log(`✓ All ${ALL_TOOLS.length} tool input schemas are strict-mode compatible.`)
+    console.log(`✓ All ${TOOLS.length} tool input schemas are strict-mode compatible.`)
     return 0
   }
 

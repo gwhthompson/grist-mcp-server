@@ -219,8 +219,8 @@ describe('nextSteps hints', () => {
 // The MCP harness is gone, so input rejection is asserted on the audited schema
 // itself — the same contract the v5 anchor drove through callTool.
 describe('schema validation', () => {
-  test('rejects invalid response_format', () => {
-    expect(GetWorkspacesSchema.safeParse({ response_format: 'invalid' }).success).toBe(false)
+  test('rejects the retired response_format field', () => {
+    expect(GetWorkspacesSchema.safeParse({ response_format: 'json' }).success).toBe(false)
   })
 
   test('rejects invalid detail_level', () => {
@@ -250,8 +250,7 @@ describe('schema validation', () => {
     expect(parsed.data).toEqual({
       detail_level: 'summary',
       offset: 0,
-      limit: 100,
-      response_format: 'json'
+      limit: 100
     })
   })
 })

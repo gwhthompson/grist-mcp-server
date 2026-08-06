@@ -52,7 +52,6 @@ import {
   WsConnection,
   withDoc
 } from '../ws.js'
-import { defineStandardTool } from './factory/index.js'
 import { executePagesOp, type PagesOperation, type PagesOpResult } from './pages.js'
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -408,17 +407,13 @@ export const ApplySpecSchema = z.strictObject({
       'Returned by a prior apply. Required when mode is undo. Inverse replay of the bundled actions, ' +
         'not a DB rollback.'
     )
-    .optional(),
-  response_format: z
-    .enum(['json', 'markdown', 'concise'])
-    .default('json')
-    .describe('json: programmatic. markdown: display. concise: IDs only')
+    .optional()
 })
 
 type SpecOperation = z.infer<typeof operation>
 
-/** The parsed tool input, minus the presentation-only `response_format`. */
-export type ApplySpecParams = Omit<z.infer<typeof ApplySpecSchema>, 'response_format'>
+/** The parsed tool input — what runApplySpec takes. */
+export type ApplySpecParams = z.infer<typeof ApplySpecSchema>
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Output schema
@@ -1489,12 +1484,10 @@ export async function runApplySpec(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Tool definition — a thin adapter over runApplySpec. The v5 registry/factory it
-// plugs into is scheduled for deletion (step 7/8); runApplySpec is the surface
-// that survives, and what the tests drive.
+// MCP surface — the metadata src/index.ts advertises alongside ApplySpecSchema.
 // ─────────────────────────────────────────────────────────────────────────────
 
-export const APPLY_SPEC_TOOL = defineStandardTool<typeof ApplySpecSchema, ApplySpecOutput>({
+export const APPLY_SPEC_TOOL = {
   name: 'grist_apply_spec',
   title: 'Apply Spec',
   description:
@@ -1505,141 +1498,10 @@ export const APPLY_SPEC_TOOL = defineStandardTool<typeof ApplySpecSchema, ApplyS
     'mode:"undo" reverts a prior apply via its undoToken. Readable Ref displays via visibleCol are wired automatically.',
   purpose:
     'The write/validate primitive: declarative spec → bundled applies, engine-validated, reversible',
-  category: 'records',
-  inputSchema: ApplySpecSchema,
-  outputSchema: ApplySpecOutputSchema,
   annotations: {
     readOnlyHint: false,
     destructiveHint: true,
     idempotentHint: false,
     openWorldHint: true
-  },
-
-  execute(ctx, params): Promise<ApplySpecOutput> {
-    return runApplySpec(
-      { baseUrl: ctx.client.getBaseUrl(), apiKey: ctx.client.getApiKey() },
-      params
-    )
-  },
-
-  docs: {
-    overview:
-      'A declarative spec compiled to native Grist UserActions and applied over one WebSocket session. The whole ' +
-      'spec rides a single undo bundle: its applies chain into one history unit, so the returned undoToken reverts ' +
-      'everything in one call and a mid-spec failure is rolled back the same way (inverse replay, not a database ' +
-      'transaction). mode:"validate" replays the same operations on a throwaway fork and returns classified formula ' +
-      'errors with full Python tracebacks without writing. mode:"undo" reverts a prior apply from its undoToken.',
-    examples: [
-      {
-        desc: 'Create a CRM with a readable reference column, atomically reversible',
-        input: {
-          docId: 'qBbArddFDSrKd2jpv3uZTj',
-          operations: [
-            {
-              op: 'add_table',
-              tableId: 'People',
-              columns: [
-                { colId: 'Name', type: 'Text' },
-                { colId: 'Email', type: 'Text' }
-              ]
-            },
-            { op: 'add_table', tableId: 'Deals', columns: [{ colId: 'Title', type: 'Text' }] },
-            {
-              op: 'add_column',
-              tableId: 'Deals',
-              column: { colId: 'Owner', type: 'Ref:People', visibleCol: 'Email' }
-            }
-          ]
-        }
-      },
-      {
-        desc: 'Build a page: two grids side-by-side over a full-width card list (reversible)',
-        input: {
-          docId: 'qBbArddFDSrKd2jpv3uZTj',
-          operations: [
-            {
-              op: 'create_page',
-              name: 'Sales',
-              widgets: [
-                { tableId: 'People', widgetType: 'grid', title: 'Contacts' },
-                { tableId: 'Deals', widgetType: 'grid', title: 'Pipeline' },
-                { tableId: 'Deals', widgetType: 'card_list' }
-              ],
-              layout: [{ columns: [0, 1] }, { widget: 2 }]
-            }
-          ]
-        }
-      },
-      {
-        desc: 'Validate a formula before writing it (returns the real traceback if broken)',
-        input: {
-          docId: 'qBbArddFDSrKd2jpv3uZTj',
-          mode: 'validate',
-          operations: [
-            {
-              op: 'add_column',
-              tableId: 'Deals',
-              column: { colId: 'Margin', type: 'Numeric', formula: '$Revenue / $Cost' }
-            }
-          ]
-        }
-      },
-      {
-        desc: 'Keyed upsert — insert or update by a business key',
-        input: {
-          docId: 'qBbArddFDSrKd2jpv3uZTj',
-          operations: [
-            {
-              op: 'upsert_records',
-              tableId: 'People',
-              records: [{ require: { Email: 'a@x.com' }, fields: { Name: 'Alice' } }]
-            }
-          ]
-        }
-      },
-      {
-        desc: 'Conditional bulk edit by filter (no row IDs needed); preview first with dryRun',
-        input: {
-          docId: 'qBbArddFDSrKd2jpv3uZTj',
-          operations: [
-            {
-              op: 'update_where',
-              tableId: 'Invoices',
-              where: { Status: 'Overdue' },
-              set: { Flag: true },
-              dryRun: true
-            }
-          ]
-        }
-      },
-      {
-        desc: 'Undo a prior apply',
-        input: {
-          docId: 'qBbArddFDSrKd2jpv3uZTj',
-          mode: 'undo',
-          undoToken: { actionNums: [12, 13], actionHashes: ['ab12…', 'cd34…'] }
-        }
-      }
-    ],
-    errors: [
-      {
-        error: 'Operation N failed … (partial)',
-        solution:
-          'The committed operations were rolled back in one compensating undo. Inspect `reverted` and fix the failing op.'
-      },
-      {
-        error: 'upsert require must be non-empty',
-        solution: "Provide the key column(s) in each record's `require` to match existing rows."
-      },
-      {
-        error: 'visibleCol not found in referenced table',
-        solution: 'Use a real colId from the referenced table; check it via grist_get_schema.'
-      },
-      {
-        error: 'is a Grist wire sentinel',
-        solution:
-          'You passed a value read back from Grist (e.g. ["E",…]); provide a real input value.'
-      }
-    ]
   }
-})
+}

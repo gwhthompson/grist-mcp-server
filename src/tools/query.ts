@@ -49,7 +49,6 @@ import { join } from 'node:path'
 import { z } from 'zod'
 import type { GristEnv } from '../env.js'
 import { RestError, rest } from '../rest.js'
-import { defineStandardTool } from './factory/index.js'
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Input schema. Strict-mode rules (scripts/lint-strict-mode-schemas.ts): no
@@ -137,15 +136,11 @@ export const QuerySchema = z.strictObject({
     .describe(
       'SQL lane only. Scalar values bound to the `?` placeholders, in order — the safe way to pass ' +
         'user input into a statement.'
-    ),
-  response_format: z
-    .enum(['json', 'markdown', 'concise'])
-    .default('json')
-    .describe('json: programmatic. markdown: display. concise: IDs only')
+    )
 })
 
-/** The parsed tool input, minus the presentation-only `response_format`. */
-export type QueryParams = Omit<z.infer<typeof QuerySchema>, 'response_format'>
+/** The parsed tool input — what runQuery takes. */
+export type QueryParams = z.infer<typeof QuerySchema>
 
 const QueryOutputSchema = z.object({
   success: z.boolean(),
@@ -495,12 +490,10 @@ export async function runQuery(env: GristEnv, params: QueryParams): Promise<Quer
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Tool definition — a thin adapter over runQuery. The v5 registry/factory it
-// plugs into is scheduled for deletion (step 7/8); runQuery is the surface that
-// survives, and what the tests drive.
+// MCP surface — the metadata src/index.ts advertises alongside QuerySchema.
 // ─────────────────────────────────────────────────────────────────────────────
 
-export const QUERY_TOOL = defineStandardTool<typeof QuerySchema, QueryOutput>({
+export const QUERY_TOOL = {
   name: 'grist_query',
   title: 'Query Records',
   description:
@@ -511,99 +504,10 @@ export const QUERY_TOOL = defineStandardTool<typeof QuerySchema, QueryOutput>({
     '(PRAGMA/EXPLAIN, or anything past its 1s SQL timeout) are answered from a temporary local copy. ' +
     'The response always reports which lane answered in `via`. Use grist_get_schema for ids and types.',
   purpose: 'The read primitive: typed table reads, or SQL over the whole document',
-  category: 'reading',
-  inputSchema: QuerySchema,
-  outputSchema: QueryOutputSchema,
   annotations: {
     readOnlyHint: true,
     destructiveHint: false,
     idempotentHint: true,
     openWorldHint: true
-  },
-
-  execute(ctx, params): Promise<QueryOutput> {
-    return runQuery({ baseUrl: ctx.client.getBaseUrl(), apiKey: ctx.client.getApiKey() }, params)
-  },
-
-  docs: {
-    overview:
-      'Two ways to read, one disclosed answer. The records lane (`tableId`) reads a single table with an ' +
-      'equality/IN filter, optional column selection, sorting and pagination, and returns natural values: ' +
-      'it asks Grist for the self-describing typed format, so dates come back as ISO strings, references ' +
-      'as row ids, lists as plain arrays, and a broken formula as {"error":"ZeroDivisionError"} rather ' +
-      'than a silent null. The sql lane (`sql`) runs a read-only SELECT against the document — joins, ' +
-      'aggregates, GROUP BY, the _grist_ metatables — and returns rows exactly as SQLite stores them ' +
-      '(no decoding; manualSort and gristHelper_ columns are yours to leave out). Grist caps server-side ' +
-      'SQL at one second and refuses statements it cannot wrap in `select * from (…)`; those fall back ' +
-      'to a temporary local copy of the document, reported as via:"local" with a note. Writes are ' +
-      'refused here — use grist_apply_spec.',
-    examples: [
-      {
-        desc: 'First page of all rows, decoded',
-        input: { docId: 'qBbArddFDSrKd2jpv3uZTj', tableId: 'Contacts' }
-      },
-      {
-        desc: 'Filter + select + sort',
-        input: {
-          docId: 'qBbArddFDSrKd2jpv3uZTj',
-          tableId: 'Invoices',
-          where: { Status: 'Overdue' },
-          columns: ['Customer', 'Amount'],
-          sort: ['-Amount']
-        }
-      },
-      {
-        desc: 'IN filter + pagination',
-        input: {
-          docId: 'qBbArddFDSrKd2jpv3uZTj',
-          tableId: 'Invoices',
-          where: { Status: ['Paid', 'Pending'] },
-          limit: 50,
-          offset: 50
-        }
-      },
-      {
-        desc: 'Aggregate across a reference — a join the records lane cannot express',
-        input: {
-          docId: 'qBbArddFDSrKd2jpv3uZTj',
-          sql: 'select p.Name, count(*) as invoices, sum(i.Amount) as total from Invoices i join People p on p.id = i.Owner group by p.Name order by total desc'
-        }
-      },
-      {
-        desc: 'Bound parameters instead of string interpolation',
-        input: {
-          docId: 'qBbArddFDSrKd2jpv3uZTj',
-          sql: 'select Customer, Amount from Invoices where Status = ? and Amount > ?',
-          sqlArgs: ['Overdue', 100]
-        }
-      }
-    ],
-    errors: [
-      {
-        error: 'Column not found',
-        solution:
-          'Check column ids via grist_get_schema; where/columns/sort use case-sensitive Python identifiers'
-      },
-      { error: 'Table not found', solution: 'Verify tableId via grist_get_schema' },
-      {
-        error: 'Grist rejected the SQL: SQLITE_ERROR: no such table',
-        solution:
-          'SQL uses the Grist table/column ids exactly as grist_get_schema reports them (case-sensitive)'
-      },
-      {
-        error: 'Send ONE statement',
-        solution:
-          'The endpoint wraps your statement in `select * from (…)`; split multi-statement input into separate calls'
-      },
-      {
-        error: 'The sql lane is read-only',
-        solution: 'Use grist_apply_spec for inserts, updates, deletes and schema changes'
-      },
-      {
-        error: '"sql" cannot be combined with …',
-        solution:
-          'The two lanes are exclusive: put filtering/sorting/limits in the SELECT, or drop sql and use tableId'
-      }
-    ]
   }
-})
+}

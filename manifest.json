@@ -90,20 +90,20 @@
       "description": "List workspaces with their documents"
     },
     {
+      "name": "grist_create_document",
+      "description": "Create new Grist documents or copy existing ones"
+    },
+    {
       "name": "grist_get_schema",
-      "description": "Typed Python schema view (fetchPythonCode + synthesized stubs)"
+      "description": "Typed Python schema view (engine Python + synthesized stubs)"
     },
     {
       "name": "grist_query",
-      "description": "Typed filter/select/sort/paginate read of table records"
+      "description": "The read primitive: typed table reads, or SQL over the whole document"
     },
     {
       "name": "grist_apply_spec",
-      "description": "The write/validate primitive: declarative spec → atomic applies, engine-validated, reversible"
-    },
-    {
-      "name": "grist_create_document",
-      "description": "Create new Grist documents or copy existing ones"
+      "description": "The write/validate primitive: declarative spec → bundled applies, engine-validated, reversible"
     }
   ],
   "tools_generated": true

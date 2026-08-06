@@ -16,9 +16,7 @@
 
 import { z } from 'zod'
 import type { GristEnv } from '../env.js'
-import { READ_ONLY_ANNOTATIONS, type ToolDefinition } from '../registry/types.js'
 import { rest } from '../rest.js'
-import { defineStandardTool } from './factory/index.js'
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Wire shapes — the fields of the home API this tool reads (v1.7.14)
@@ -141,10 +139,9 @@ export async function getWorkspaces(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Tool definition — a thin adapter over getWorkspaces. Schemas are defined here
-// so the tool carries no dependency on the v5 schema layer (deleted at step 8);
-// the describe() text and validation messages are the audited product surface
-// and are preserved verbatim.
+// MCP surface — the input schema src/index.ts registers, plus the metadata it
+// advertises. The describe() text and validation messages are the audited
+// product surface and are preserved verbatim.
 // ─────────────────────────────────────────────────────────────────────────────
 
 export const GetWorkspacesSchema = z.strictObject({
@@ -170,72 +167,18 @@ export const GetWorkspacesSchema = z.strictObject({
     .int()
     .default(DEFAULT_LIMIT)
     .describe('Page size; must be between 1 and 1000')
-    .refine((n) => n >= 1 && n <= 1000, { error: 'limit must be between 1 and 1000' }),
-  response_format: z
-    .enum(['json', 'markdown', 'concise'])
-    .default('json')
-    .describe('json: programmatic. markdown: display. concise: IDs only')
+    .refine((n) => n >= 1 && n <= 1000, { error: 'limit must be between 1 and 1000' })
 })
 
-const GetWorkspacesOutputSchema = z.object({
-  items: z.array(
-    z.object({
-      id: z.number(),
-      name: z.string(),
-      org: z.string(),
-      orgDomain: z.string().optional(),
-      docCount: z.number(),
-      docs: z
-        .array(z.object({ docId: z.string(), name: z.string() }))
-        .describe('documents in this workspace (docId + name)'),
-      access: z.string(),
-      createdAt: z.iso.datetime().optional(),
-      updatedAt: z.iso.datetime().optional()
-    })
-  ),
-  total: z.number(),
-  offset: z.number(),
-  limit: z.number(),
-  hasMore: z.boolean(),
-  nextOffset: z.number().nullable(),
-  nextSteps: z.array(z.string()).optional().describe('suggested next actions')
-})
-
-export const GET_WORKSPACES_TOOL = defineStandardTool<
-  typeof GetWorkspacesSchema,
-  GetWorkspacesOutput
->({
+export const GET_WORKSPACES_TOOL = {
   name: 'grist_get_workspaces',
   title: 'Get Workspaces',
   description: 'List and search Grist workspaces and their documents to find a docId',
   purpose: 'List workspaces with their documents',
-  category: 'discovery',
-  inputSchema: GetWorkspacesSchema,
-  outputSchema: GetWorkspacesOutputSchema,
-  annotations: READ_ONLY_ANNOTATIONS,
-  core: true,
-
-  execute(ctx, params): Promise<GetWorkspacesOutput> {
-    return getWorkspaces(
-      { baseUrl: ctx.client.getBaseUrl(), apiKey: ctx.client.getApiKey() },
-      params
-    )
-  },
-
-  docs: {
-    overview:
-      'List workspaces with their documents (docId + name) so you can pick a docId in one call. Use browse mode ({limit: 20}) to see all, or search mode ({name_contains: "Sales"}) to filter. Detail levels: summary (~50 tokens/ws) or detailed (+ timestamps).',
-    examples: [
-      { desc: 'List all workspaces + docs', input: { limit: 20, detail_level: 'summary' } },
-      { desc: 'Search by name', input: { name_contains: 'Sales', limit: 5 } }
-    ],
-    errors: [
-      {
-        error: 'No workspaces found matching "X"',
-        solution: 'Remove name_contains to see all accessible workspaces'
-      }
-    ]
+  annotations: {
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: true
   }
-})
-
-export const DISCOVERY_TOOLS: ReadonlyArray<ToolDefinition> = [GET_WORKSPACES_TOOL] as const
+}

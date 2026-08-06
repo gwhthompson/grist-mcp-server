@@ -75,10 +75,10 @@ Add to your MCP config:
 | Tool | Purpose |
 |------|---------|
 | `grist_get_workspaces` | List workspaces with their documents |
-| `grist_get_schema` | Typed Python schema view (fetchPythonCode + synthesized stubs) |
-| `grist_query` | Typed filter/select/sort/paginate read of table records |
-| `grist_apply_spec` | The write/validate primitive: declarative spec → atomic applies, engine-validated, reversible |
 | `grist_create_document` | Create new Grist documents or copy existing ones |
+| `grist_get_schema` | Typed Python schema view (engine Python + synthesized stubs) |
+| `grist_query` | The read primitive: typed table reads, or SQL over the whole document |
+| `grist_apply_spec` | The write/validate primitive: declarative spec → bundled applies, engine-validated, reversible |
 <!-- TOOLS_TABLE_END -->
 
 ## Examples

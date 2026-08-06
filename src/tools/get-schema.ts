@@ -23,7 +23,6 @@
 import { z } from 'zod'
 import type { GristEnv } from '../env.js'
 import { type CellValue, type TableDataAction, withDoc } from '../ws.js'
-import { defineStandardTool } from './factory/index.js'
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Meta reading — openDoc's payload is column-major TableData per `_grist_` table
@@ -265,9 +264,8 @@ export function getSchema(env: GristEnv, params: GetSchemaParams): Promise<GetSc
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Tool definition — a thin adapter over getSchema. The v5 registry/factory it
-// plugs into is scheduled for deletion (step 7/8); getSchema is what survives.
-// Schemas are defined here so the tool keeps no dependency on the v5 schema layer.
+// MCP surface — the input schema src/index.ts registers, plus the metadata it
+// advertises. The describe() text is the audited product surface.
 // ─────────────────────────────────────────────────────────────────────────────
 
 const DOC_ID_RE = /^[1-9A-HJ-NP-Za-km-z]{22}$/
@@ -290,43 +288,10 @@ export const GetSchemaSchema = z.strictObject({
         'title). Needed to drive grist_apply_spec’s set_layout / rename_page / remove_page, which ' +
         'reference these ids. Default false.'
     )
-    .optional(),
-  response_format: z
-    .enum(['json', 'markdown', 'concise'])
-    .default('json')
-    .describe('json: programmatic. markdown: display. concise: IDs only')
+    .optional()
 })
 
-const PageWidgetSchema = z.object({
-  sectionRef: z.number(),
-  tableId: z.string(),
-  widgetType: z.string(),
-  title: z.string(),
-  summarySourceTable: z.string().optional()
-})
-
-const GetSchemaOutputSchema = z.object({
-  success: z.boolean(),
-  docId: z.string(),
-  python: z.string().describe('Verbatim Python compiled by the Grist data engine'),
-  stubs: z.string().describe('Synthesized .pyi-style typed stubs with Literal/Ref types'),
-  tableCount: z.number(),
-  pages: z
-    .array(
-      z.object({
-        viewRef: z.number(),
-        name: z.string(),
-        widgets: z.array(PageWidgetSchema)
-      })
-    )
-    .describe(
-      'Present only when includePages:true — pages with their widgets (ids for layout ops).'
-    )
-    .optional(),
-  message: z.string()
-})
-
-export const GET_SCHEMA_TOOL = defineStandardTool<typeof GetSchemaSchema, GetSchemaOutput>({
+export const GET_SCHEMA_TOOL = {
   name: 'grist_get_schema',
   title: 'Get Document Schema',
   description:
@@ -335,49 +300,10 @@ export const GET_SCHEMA_TOOL = defineStandardTool<typeof GetSchemaSchema, GetSch
     'includePages adds the page/widget ids that grist_apply_spec’s layout ops take. ' +
     'Use this before generating formulas, SQL, or schema-changing operations.',
   purpose: 'Typed Python schema view (engine Python + synthesized stubs)',
-  category: 'reading',
-  inputSchema: GetSchemaSchema,
-  outputSchema: GetSchemaOutputSchema,
   annotations: {
     readOnlyHint: true,
     destructiveHint: false,
     idempotentHint: true,
     openWorldHint: true
-  },
-
-  execute(ctx, params): Promise<GetSchemaOutput> {
-    return getSchema({ baseUrl: ctx.client.getBaseUrl(), apiKey: ctx.client.getApiKey() }, params)
-  },
-
-  docs: {
-    overview:
-      'Returns a typed Python view of a Grist document for grounding code generation: the data ' +
-      "engine's verbatim compiled Python (formula bodies, Reference targets) and synthesized .pyi " +
-      'stubs with Literal[...] choices, Ref class names, and lookupRecords signatures. The choices ' +
-      'exist only in the stubs — the engine emits a bare grist.Choice(). With includePages it also ' +
-      'returns each page’s viewRef and its widgets’ sectionRefs, which are the ids ' +
-      'rename_page / remove_page / set_layout take. Call this once per task that touches formulas, ' +
-      'SQL, or schema changes.',
-    examples: [
-      { desc: 'Full schema for a doc', input: { docId: 'qBbArddFDSrKd2jpv3uZTj' } },
-      {
-        desc: 'Specific tables only',
-        input: { docId: 'qBbArddFDSrKd2jpv3uZTj', tables: ['Contacts', 'Orders'] }
-      },
-      {
-        desc: 'Schema plus the page/widget ids needed for layout ops',
-        input: { docId: 'qBbArddFDSrKd2jpv3uZTj', includePages: true }
-      }
-    ],
-    errors: [
-      {
-        error: 'Document not found',
-        solution: 'Verify docId via grist_get_workspaces'
-      },
-      {
-        error: 'WebSocket connection failed',
-        solution: 'Check that the Grist instance is reachable and the API key has read access'
-      }
-    ]
   }
-})
+}

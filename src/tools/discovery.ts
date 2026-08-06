@@ -1,23 +1,151 @@
-import { z } from 'zod'
-import { READ_ONLY_ANNOTATIONS, type ToolDefinition } from '../registry/types.js'
-import {
-  DetailLevelWorkspaceSchema,
-  PaginationSchema,
-  ResponseFormatSchema
-} from '../schemas/common.js'
-import { GetWorkspacesOutputSchema } from '../schemas/output-schemas.js'
-import type { WorkspaceInfo } from '../types.js'
-import { log } from '../utils/logger.js'
-import { definePaginatedTool } from './factory/index.js'
-import { nextSteps } from './utils/next-steps.js'
+/**
+ * grist_get_workspaces — pre-doc discovery, and the first half of the REST
+ * residue.
+ *
+ * There is no WebSocket lane for this: hosted grist-core registers only
+ * `openDoc` on the Comm socket (FlexServer.ts:1611-1613), so every home-API
+ * question is irreducibly REST. Two hops: GET /orgs, then
+ * GET /orgs/:id/workspaces per org. The second response already carries each
+ * workspace's `docs[]`, so a docId costs one tool call and the former separate
+ * document-listing step is absorbed here.
+ *
+ * The workspace payload has no `org`/`orgName` of its own (probed on 1.7.14 —
+ * it carries only `orgDomain`), so the org name is threaded down from the
+ * /orgs row that produced it.
+ */
 
-// =============================================================================
-// Get Workspaces Tool
-//
-// The sole discovery tool: returns the workspace hierarchy with each workspace's
-// documents (id + name) inlined, so the model can obtain a docId in one call and
-// proceed directly to grist_get_schema. (Absorbs the former separate document-listing step.)
-// =============================================================================
+import { z } from 'zod'
+import type { GristEnv } from '../env.js'
+import { READ_ONLY_ANNOTATIONS, type ToolDefinition } from '../registry/types.js'
+import { rest } from '../rest.js'
+import { defineStandardTool } from './factory/index.js'
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Wire shapes — the fields of the home API this tool reads (v1.7.14)
+// ─────────────────────────────────────────────────────────────────────────────
+
+interface OrgRow {
+  id: number
+  name: string
+}
+
+interface WorkspaceRow {
+  id: number
+  name: string
+  access: string
+  orgDomain?: string
+  docs?: Array<{ id: string; name: string }>
+  createdAt?: string
+  updatedAt?: string
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Core — MCP-free; the surface the tests drive
+// ─────────────────────────────────────────────────────────────────────────────
+
+export interface WorkspaceDoc {
+  docId: string
+  name: string
+}
+
+export interface WorkspaceSummary {
+  id: number
+  name: string
+  org: string
+  docCount: number
+  docs: WorkspaceDoc[]
+  access: string
+  /** detail_level 'detailed' only. */
+  orgDomain?: string
+  createdAt?: string
+  updatedAt?: string
+}
+
+export interface GetWorkspacesParams {
+  name_contains?: string
+  detail_level?: 'summary' | 'detailed'
+  offset?: number
+  limit?: number
+}
+
+export interface GetWorkspacesOutput {
+  items: WorkspaceSummary[]
+  total: number
+  offset: number
+  limit: number
+  hasMore: boolean
+  nextOffset: number | null
+  nextSteps?: string[]
+}
+
+const DEFAULT_LIMIT = 100
+
+export async function getWorkspaces(
+  env: GristEnv,
+  params: GetWorkspacesParams = {}
+): Promise<GetWorkspacesOutput> {
+  const detailed = params.detail_level === 'detailed'
+  const orgs = await rest<OrgRow[]>(env, 'GET', '/orgs')
+
+  const perOrg = await Promise.all(
+    orgs.map(async (org) => {
+      const workspaces = await rest<WorkspaceRow[]>(env, 'GET', `/orgs/${org.id}/workspaces`)
+      return workspaces.map((ws): WorkspaceSummary => {
+        const docs = (ws.docs ?? []).map((doc) => ({ docId: doc.id, name: doc.name }))
+        return {
+          id: ws.id,
+          name: ws.name,
+          org: org.name,
+          docCount: docs.length,
+          docs,
+          access: ws.access,
+          ...(detailed
+            ? { orgDomain: ws.orgDomain, createdAt: ws.createdAt, updatedAt: ws.updatedAt }
+            : {})
+        }
+      })
+    })
+  )
+
+  const search = params.name_contains?.toLowerCase()
+  const matched = search
+    ? perOrg.flat().filter((ws) => ws.name.toLowerCase().includes(search))
+    : perOrg.flat()
+
+  const offset = params.offset ?? 0
+  const limit = params.limit ?? DEFAULT_LIMIT
+  const items = matched.slice(offset, offset + limit)
+  const hasMore = offset + limit < matched.length
+  const nextOffset = hasMore ? offset + limit : null
+
+  const firstDoc = items.flatMap((ws) => ws.docs)[0]
+  const nextSteps: string[] = []
+  if (firstDoc) {
+    nextSteps.push(
+      `Use grist_get_schema with docId="${firstDoc.docId}" to inspect "${firstDoc.name}"`
+    )
+  } else if (items.length > 0) {
+    nextSteps.push('No documents yet — use grist_create_document to create one')
+  }
+  if (nextOffset !== null) nextSteps.push(`Use offset=${nextOffset} to get more workspaces`)
+
+  return {
+    items,
+    total: matched.length,
+    offset,
+    limit,
+    hasMore,
+    nextOffset,
+    ...(nextSteps.length > 0 ? { nextSteps } : {})
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Tool definition — a thin adapter over getWorkspaces. Schemas are defined here
+// so the tool carries no dependency on the v5 schema layer (deleted at step 8);
+// the describe() text and validation messages are the audited product surface
+// and are preserved verbatim.
+// ─────────────────────────────────────────────────────────────────────────────
 
 export const GetWorkspacesSchema = z.strictObject({
   name_contains: z
@@ -27,53 +155,56 @@ export const GetWorkspacesSchema = z.strictObject({
     .refine((v) => v === undefined || (v.length > 0 && v.length <= 100), {
       error: 'name_contains must be 1-100 characters'
     }),
-  detail_level: DetailLevelWorkspaceSchema,
-  response_format: ResponseFormatSchema,
-  ...PaginationSchema.shape
+  detail_level: z
+    .enum(['summary', 'detailed'])
+    .default('summary')
+    .describe('summary: basic. detailed: +permissions, timestamps'),
+  offset: z
+    .number()
+    .int()
+    .default(0)
+    .describe('Pagination offset; must be >= 0')
+    .refine((n) => n >= 0, { error: 'offset must be >= 0' }),
+  limit: z
+    .number()
+    .int()
+    .default(DEFAULT_LIMIT)
+    .describe('Page size; must be between 1 and 1000')
+    .refine((n) => n >= 1 && n <= 1000, { error: 'limit must be between 1 and 1000' }),
+  response_format: z
+    .enum(['json', 'markdown', 'concise'])
+    .default('json')
+    .describe('json: programmatic. markdown: display. concise: IDs only')
 })
 
-interface WorkspaceDoc {
-  docId: string
-  name: string
-}
+const GetWorkspacesOutputSchema = z.object({
+  items: z.array(
+    z.object({
+      id: z.number(),
+      name: z.string(),
+      org: z.string(),
+      orgDomain: z.string().optional(),
+      docCount: z.number(),
+      docs: z
+        .array(z.object({ docId: z.string(), name: z.string() }))
+        .describe('documents in this workspace (docId + name)'),
+      access: z.string(),
+      createdAt: z.iso.datetime().optional(),
+      updatedAt: z.iso.datetime().optional()
+    })
+  ),
+  total: z.number(),
+  offset: z.number(),
+  limit: z.number(),
+  hasMore: z.boolean(),
+  nextOffset: z.number().nullable(),
+  nextSteps: z.array(z.string()).optional().describe('suggested next actions')
+})
 
-interface FormattedWorkspace {
-  id: string | number
-  name: string
-  org: string | number | undefined
-  orgDomain?: string
-  docCount: number
-  docs: WorkspaceDoc[]
-  access: string
-  createdAt?: string
-  updatedAt?: string
-}
-
-function formatWorkspace(ws: WorkspaceInfo, detailLevel: string): FormattedWorkspace {
-  const docs: WorkspaceDoc[] = (ws.docs ?? []).map((doc) => ({ docId: doc.id, name: doc.name }))
-
-  const base = {
-    id: ws.id,
-    name: ws.name,
-    org: ws.orgName || ws.org,
-    docCount: docs.length,
-    docs,
-    access: ws.access
-  }
-
-  if (detailLevel === 'detailed') {
-    return {
-      ...base,
-      orgDomain: ws.orgDomain,
-      createdAt: ws.createdAt,
-      updatedAt: ws.updatedAt
-    }
-  }
-
-  return base
-}
-
-const GET_WORKSPACES_TOOL = definePaginatedTool<typeof GetWorkspacesSchema, FormattedWorkspace>({
+export const GET_WORKSPACES_TOOL = defineStandardTool<
+  typeof GetWorkspacesSchema,
+  GetWorkspacesOutput
+>({
   name: 'grist_get_workspaces',
   title: 'Get Workspaces',
   description: 'List and search Grist workspaces and their documents to find a docId',
@@ -84,57 +215,11 @@ const GET_WORKSPACES_TOOL = definePaginatedTool<typeof GetWorkspacesSchema, Form
   annotations: READ_ONLY_ANNOTATIONS,
   core: true,
 
-  async fetchItems(ctx, params) {
-    const maxWorkspaces = 1000
-
-    const orgs = await ctx.client.get<Array<{ id: number; name: string; domain: string }>>('/orgs')
-
-    const allWorkspaces: WorkspaceInfo[] = []
-    for (const org of orgs) {
-      if (allWorkspaces.length >= maxWorkspaces) {
-        log.warn('GetWorkspaces reached max workspaces during fetch', {
-          fetched: allWorkspaces.length,
-          max: maxWorkspaces
-        })
-        break
-      }
-
-      const workspacesResponse = await ctx.client.get<WorkspaceInfo[]>(`/orgs/${org.id}/workspaces`)
-
-      const wsToAdd = workspacesResponse.slice(0, maxWorkspaces - allWorkspaces.length)
-      allWorkspaces.push(...wsToAdd)
-    }
-
-    return allWorkspaces.map((ws) => formatWorkspace(ws, params.detail_level))
-  },
-
-  filterItems(items, params) {
-    if (!params.name_contains) {
-      return items
-    }
-
-    const searchTerm = params.name_contains.toLowerCase()
-    return items.filter((ws) => ws.name.toLowerCase().includes(searchTerm))
-  },
-
-  // biome-ignore lint/suspicious/useAwait: Factory type requires async return
-  async afterExecute(result, _params, _ctx) {
-    const firstDoc = result.items.flatMap((ws) => ws.docs)[0]
-
-    return {
-      ...result,
-      nextSteps: nextSteps()
-        .addIf(
-          !!firstDoc,
-          `Use grist_get_schema with docId="${firstDoc?.docId}" to inspect "${firstDoc?.name}"`
-        )
-        .addIf(
-          result.items.length > 0 && !firstDoc,
-          'No documents yet — use grist_create_document to create one'
-        )
-        .addPaginationHint(result, 'workspaces')
-        .build()
-    }
+  execute(ctx, params): Promise<GetWorkspacesOutput> {
+    return getWorkspaces(
+      { baseUrl: ctx.client.getBaseUrl(), apiKey: ctx.client.getApiKey() },
+      params
+    )
   },
 
   docs: {
@@ -152,9 +237,5 @@ const GET_WORKSPACES_TOOL = definePaginatedTool<typeof GetWorkspacesSchema, Form
     ]
   }
 })
-
-// =============================================================================
-// Tool Definitions Export
-// =============================================================================
 
 export const DISCOVERY_TOOLS: ReadonlyArray<ToolDefinition> = [GET_WORKSPACES_TOOL] as const

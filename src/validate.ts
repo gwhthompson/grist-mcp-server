@@ -1,0 +1,173 @@
+/**
+ * Validate lane — replay a spec on a throwaway fork and report what the engine
+ * actually says, without touching the real document.
+ *
+ * One socket does the whole job (wire facts locked live on v1.7.14, probe V4 in
+ * .claude/research/v6-probe-results.md):
+ *
+ *   openDoc(trunk) → fork() → openDoc(fork) → replay batches → fetchTable scan
+ *   → getFormulaError per error cell → closeDoc(fork) → REST DELETE.
+ *
+ * - A fork is a file copy plus one DB row: no workspace to choose, creator is
+ *   auto-owner, formulas recompute normally, the trunk never sees the batches.
+ * - The engine rejects forking a fork, so a fork docId is refused upfront.
+ * - Error cells are self-describing (`['E', name, …]`), so the scan needs no
+ *   schema — but the names are terse, and getFormulaError supplies the message
+ *   and traceback. It runs sequentially: WS calls are metered per doc.
+ * - Teardown order is load-bearing: closeDoc BEFORE the REST delete. Deleting a
+ *   doc this socket still holds open hangs the socket.
+ * - A `[Sandbox] …` throw mid-replay is a validation RESULT, not an outage: the
+ *   rejected batch is reported, replay stops, and the scan still runs over
+ *   everything that did apply.
+ *
+ * Helper columns (`gristHelper_Display…`) are scanned like any other: a broken
+ * display formula is a real defect in the spec, and hiding it would report a
+ * clean bill of health for a doc the user cannot read.
+ *
+ * The replay is deliberately unbundled — the fork is discarded, so the undo
+ * coherence bundling buys on a real doc is worth nothing here.
+ */
+
+import type { GristEnv } from './env.js'
+import { rest } from './rest.js'
+import { type DocHandle, type TableDataAction, type UserAction, WsConnection } from './ws.js'
+
+export interface ValidationFinding {
+  tableId: string
+  colId: string
+  rowId: number
+  /** Exception class, straight off the `['E', name]` cell — always present. */
+  name: string
+  /** Full message from getFormulaError; a note if the engine refused to explain. */
+  message: string
+  traceback: string
+}
+
+export interface ValidationResult {
+  ok: boolean
+  /** The batch the engine rejected. Replay stopped there; later batches never ran. */
+  failure: { batchIndex: number; message: string } | null
+  findings: ValidationFinding[]
+  /** Touched tables that still existed to be scanned, in first-touch order. */
+  scannedTables: string[]
+  /** The throwaway fork the batches ran on. Deleted before this returns. */
+  forkDocId: string
+}
+
+/** Data tables a batch touches. Meta (`_grist_*`) tables hold no formulas we author. */
+function collectTouched(actions: UserAction[], into: Set<string>): void {
+  for (const [name, first, second] of actions) {
+    const tableId = name === 'RenameTable' ? second : first
+    if (typeof tableId === 'string' && !tableId.startsWith('_grist_')) into.add(tableId)
+  }
+}
+
+/** getFormulaError → `['E', name, message, traceback]`; on-demand tables throw instead. */
+async function explain(
+  doc: DocHandle,
+  tableId: string,
+  colId: string,
+  rowId: number
+): Promise<{ message: string; traceback: string }> {
+  try {
+    const fe = await doc.getFormulaError(tableId, colId, rowId)
+    if (!Array.isArray(fe)) return { message: String(fe), traceback: '' }
+    return {
+      message: typeof fe[2] === 'string' ? fe[2] : '',
+      traceback: typeof fe[3] === 'string' ? fe[3] : ''
+    }
+  } catch (err) {
+    return { message: `(traceback unavailable: ${(err as Error).message})`, traceback: '' }
+  }
+}
+
+/** Explained error cells in one table, or null if the batches left no such table. */
+async function scanTable(doc: DocHandle, tableId: string): Promise<ValidationFinding[] | null> {
+  let table: TableDataAction
+  try {
+    table = await doc.fetchTable(tableId)
+  } catch {
+    return null
+  }
+  const [, , rowIds, colValues] = table
+  const findings: ValidationFinding[] = []
+  for (const [colId, values] of Object.entries(colValues)) {
+    for (const [i, cell] of values.entries()) {
+      if (!Array.isArray(cell) || cell[0] !== 'E') continue
+      const rowId = rowIds[i] as number
+      findings.push({
+        tableId,
+        colId,
+        rowId,
+        name: typeof cell[1] === 'string' ? cell[1] : 'Error',
+        ...(await explain(doc, tableId, colId, rowId))
+      })
+    }
+  }
+  return findings
+}
+
+/**
+ * Dry-run `batches` (each one applyUserActions) on a fork of `docId` and report
+ * every formula error they produce. The real document is never touched.
+ */
+export async function validateActions(
+  env: GristEnv,
+  docId: string,
+  batches: UserAction[][]
+): Promise<ValidationResult> {
+  if (docId.includes('~')) {
+    throw new Error(
+      `Cannot validate against '${docId}': it is already a fork (fork ids contain '~'), and Grist ` +
+        `refuses to fork a fork. Validate against the trunk document instead — the id before the ` +
+        `first '~', here '${docId.split('~')[0]}'.`
+    )
+  }
+
+  const conn = await WsConnection.connect(env)
+  let fork: DocHandle | null = null
+  let forkDocId = ''
+  try {
+    const trunk = await conn.openDoc(docId)
+    forkDocId = (await trunk.fork()).docId
+    fork = await conn.openDoc(forkDocId)
+
+    const touched = new Set<string>()
+    let failure: ValidationResult['failure'] = null
+    for (const [batchIndex, batch] of batches.entries()) {
+      try {
+        await fork.applyUserActions(batch)
+      } catch (err) {
+        failure = { batchIndex, message: (err as Error).message }
+        break
+      }
+      collectTouched(batch, touched)
+    }
+
+    const findings: ValidationFinding[] = []
+    const scannedTables: string[] = []
+    for (const tableId of touched) {
+      const found = await scanTable(fork, tableId)
+      if (found === null) continue
+      scannedTables.push(tableId)
+      findings.push(...found)
+    }
+
+    return {
+      ok: failure === null && findings.length === 0,
+      failure,
+      findings,
+      scannedTables,
+      forkDocId
+    }
+  } finally {
+    try {
+      if (fork) await fork.closeDoc()
+      if (forkDocId) await rest(env, 'DELETE', `/docs/${forkDocId}`)
+    } catch {
+      // A leaked fork is invisible (no workspace), self-owned and Housekeeper-GC'd
+      // after 30 days — never let teardown mask the result or the real error.
+    }
+    conn.close()
+  }
+}

@@ -1,0 +1,785 @@
+/**
+ * compile.ts — the pure write compiler: spec operations → Grist UserAction tuples.
+ *
+ * PURE by construction: no I/O, no fetch, no zod. The interfaces below ARE the
+ * write contract; step 4's Zod DSL parses user input into them and the
+ * orchestrator applies the compiled batches over `ws.ts`.
+ *
+ * Contract decisions worth knowing before you build on this:
+ *
+ * - `compileOps(ops, schema)` returns `CompiledBatch[]`, one applyUserActions
+ *   call each. `opIndexes` is PARALLEL TO `actions`: `opIndexes[k]` is the index
+ *   of the Operation that emitted `actions[k]`. That single fact serves both
+ *   error attribution AND retValue mapping — `retValues[k]` belongs to op
+ *   `opIndexes[k]`, which is how the caller recovers AddTable's resolved
+ *   table_id, AddColumn's colRef, and the per-group upsert counts. One op may
+ *   emit several actions (grouped update/upsert) and an op that resolves to no
+ *   rows emits NONE, so an op index can appear many times or not at all.
+ *
+ * - Batches alternate by kind. `BulkAddOrUpdateRecord` cannot share an apply
+ *   with schema actions, so consecutive same-kind ops merge and a kind change
+ *   starts a new batch. Op order is preserved, so a schema op a later data op
+ *   depends on always lands in an earlier batch.
+ *
+ * - `schema` is the doc's tableId → colId → type view (the caller builds it from
+ *   the openDoc meta tables). compileOps PROJECTS schema ops onto a private copy
+ *   as it walks, so `add_table T` followed by `add_records T` in one spec
+ *   type-checks against the table the spec is about to create. The projection
+ *   assumes the engine keeps the requested ids; if the engine collision-suffixes
+ *   (People → People2) a later data op in the same spec targets the requested id
+ *   and fails at the wire — same failure mode as v5's per-op fresh reads.
+ *
+ * - What deliberately stays OUT: matched-row resolution for update_where /
+ *   delete_where (their inputs carry pre-resolved `matchedRowIds`), and the
+ *   visibleCol display wiring (SetDisplayFormula needs colRefs the engine only
+ *   reveals after AddColumn). Compile validates `visibleCol` pairs with a Ref
+ *   type and leaves the wiring to the orchestrator, which reads `op` itself.
+ *
+ * Wire facts that bind the guard (live-locked, .claude/research/v6-probe-results.md):
+ * the WS lane applies with parseStrings:true, so parseable strings ("$5",
+ * "1,234") into Numeric are FINE and must never be rejected. The guard exists
+ * only for values no parser can save — digitless string → Numeric, arbitrary
+ * string → Ref, ≥2^31 → Int, junk → Bool — which Grist stores as hidden AltText:
+ * a cell that looks set but will not compute, sort or filter.
+ */
+
+import type { CellValue, UserAction } from './ws.js'
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Public contract — operation inputs
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** Column-named NATURAL values: `{Name:"Alice", Tags:["a","b"]}` — never wire-encoded form. */
+export type RecordFields = Record<string, unknown>
+
+export interface ColumnSpec {
+  colId: string
+  /** Text, Numeric, Int, Bool, Date, DateTime, Choice, ChoiceList, Ref:T, RefList:T, Attachments. */
+  type?: string
+  label?: string
+  formula?: string
+  isFormula?: boolean
+  /** Choice/ChoiceList allowed values; folded into widgetOptions.choices. */
+  choices?: string[]
+  /** Ref/RefList only. Not emitted here — the orchestrator wires the display after AddColumn. */
+  visibleCol?: string
+  widgetOptions?: Record<string, unknown>
+}
+
+export interface UpsertRecord {
+  /** Key columns matched against existing rows. Must be non-empty. */
+  require: RecordFields
+  /** Columns written on insert or update. */
+  fields: RecordFields
+}
+
+export type Operation =
+  | { op: 'add_table'; tableId: string; columns: ColumnSpec[] }
+  | { op: 'rename_table'; tableId: string; newTableId: string }
+  | { op: 'remove_table'; tableId: string }
+  | { op: 'add_column'; tableId: string; column: ColumnSpec }
+  | { op: 'modify_column'; tableId: string; colId: string; changes: Partial<ColumnSpec> }
+  | { op: 'rename_column'; tableId: string; colId: string; newColId: string }
+  | { op: 'remove_column'; tableId: string; colId: string }
+  | { op: 'add_records'; tableId: string; records: RecordFields[] }
+  | { op: 'update_records'; tableId: string; updates: Array<{ id: number; fields: RecordFields }> }
+  | { op: 'remove_records'; tableId: string; rowIds: number[] }
+  | {
+      op: 'upsert_records'
+      tableId: string
+      records: UpsertRecord[]
+      onMissing?: 'add' | 'skip'
+      onMatch?: 'update' | 'skip'
+      onMany?: 'none' | 'first' | 'all'
+    }
+  /** `matchedRowIds` is pre-resolved by the orchestrator's filtered read (I/O). */
+  | { op: 'update_where'; tableId: string; matchedRowIds: number[]; set: RecordFields }
+  | { op: 'delete_where'; tableId: string; matchedRowIds: number[] }
+
+/** colId → Grist type, for one table. */
+export type ColumnTypes = ReadonlyMap<string, string>
+/** tableId → its columns. Built by the caller from the openDoc meta tables. */
+export type DocSchema = ReadonlyMap<string, ColumnTypes>
+
+export interface CompiledBatch {
+  kind: 'schema' | 'data'
+  actions: UserAction[]
+  /** Parallel to `actions`: the index of the Operation that emitted each action. */
+  opIndexes: number[]
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Coerce guard — rejects ONLY values live Grist stores as silent AltText
+// ─────────────────────────────────────────────────────────────────────────────
+
+const LIST_TYPES = new Set(['ChoiceList', 'RefList', 'Attachments'])
+const REF_TYPE_RE = /^(?:Ref|RefList):.+$/
+/** GristObjCode markers — a value read back FROM Grist, never valid input. */
+const GRIST_OBJ_CODE = /^[ELRrOPUVSCDd]$/
+/** Bool words Grist coerces (case-insensitive, trimmed). Anything else → silent AltText. */
+const BOOL_WORDS = new Set(['true', 'false', 'yes', 'no', '1', '0', ''])
+const INT32_MIN = -(2 ** 31)
+/** Exclusive upper bound: a value === 2**31 already overflows. */
+const INT32_MAX = 2 ** 31
+const DIGIT_RE = /[0-9]/
+
+/** `Ref:People` → `Ref`; `DateTime:UTC` → `DateTime`. */
+function baseType(columnType: string): string {
+  return columnType.split(':')[0] ?? columnType
+}
+
+/** A non-empty string with no digit cannot be a number under any locale ("$5"/"1,234" parse). */
+function isDigitlessString(value: unknown): value is string {
+  return typeof value === 'string' && value !== '' && !DIGIT_RE.test(value)
+}
+
+/**
+ * Where the value is headed: a write silently coerces a bad value to hidden AltText; a filter
+ * silently matches zero rows (it compares against the STORED value). Same rejects, different fix.
+ */
+type GuardContext = 'write' | 'filter'
+
+function rejectNumeric(colId: string, value: unknown, base: string, context: GuardContext): void {
+  if (isDigitlessString(value)) {
+    const tail =
+      context === 'filter'
+        ? `A ${base} column stores numbers and the filter compares against them, so this value can ` +
+          'never match — a silent 0-match. Fix: filter by a number (e.g. 42), or filter a Text column.'
+        : "Grist would store it as hidden AltText (it looks set but won't compute, sort, or filter). " +
+          'Fix: pass a number (e.g. 42), a numeric string ("42", "$5" and "1,234" all parse), or change ' +
+          'the column to Text to store arbitrary text.'
+    throw new Error(
+      `Column "${colId}" has type ${base} but received the string ${JSON.stringify(value)}, which ` +
+        `contains no digits and is not a number. ${tail}`
+    )
+  }
+  if (base === 'Int' && typeof value === 'number' && (value < INT32_MIN || value >= INT32_MAX)) {
+    const tail =
+      context === 'filter'
+        ? 'No Int cell can hold a value that large, so the filter can never match it.'
+        : 'Grist would store it as hidden AltText. Fix: use a Numeric column for values this large.'
+    throw new Error(
+      `Column "${colId}" has type Int but received ${value}, which is outside Grist's 32-bit integer ` +
+        `range (−2147483648 … 2147483647). ${tail}`
+    )
+  }
+}
+
+function rejectBool(colId: string, value: unknown, context: GuardContext): void {
+  if (typeof value === 'string' && !BOOL_WORDS.has(value.trim().toLowerCase())) {
+    const tail =
+      context === 'filter'
+        ? 'A Bool column stores true/false and the filter compares against them, so this string can ' +
+          'never match. Fix: filter by true or false.'
+        : 'Anything else is stored as hidden AltText. Fix: pass a boolean (true/false) or 0/1.'
+    throw new Error(
+      `Column "${colId}" has type Bool but received the string ${JSON.stringify(value)}. Grist ` +
+        `recognizes only true/false/yes/no/1/0 (any case) for Bool. ${tail}`
+    )
+  }
+}
+
+function rejectRef(colId: string, value: unknown, columnType: string, context: GuardContext): void {
+  const bad =
+    (typeof value === 'string' && value !== '') ||
+    (typeof value === 'number' && !Number.isInteger(value))
+  if (bad) {
+    const tail =
+      context === 'filter'
+        ? 'The filter compares against that stored row id, so a display value can never match — a ' +
+          "silent 0-match. Fix: filter by the target's numeric row id, or filter a column of the " +
+          'referenced table directly.'
+        : 'There is NO lookup by display value on write, so this would be stored as hidden AltText. ' +
+          `Fix: pass the target's numeric row id, or use upsert_records with ` +
+          `require:{<keyColumn>: ${JSON.stringify(value)}} to match by a key column.`
+    throw new Error(
+      `Column "${colId}" is a reference (${columnType}) but received ${JSON.stringify(value)}. A Grist ` +
+        `reference stores the numeric row id of the target row. ${tail}`
+    )
+  }
+}
+
+function rejectRefList(
+  colId: string,
+  value: unknown,
+  columnType: string,
+  context: GuardContext
+): void {
+  if (typeof value === 'string' && value !== '') {
+    const tail =
+      context === 'filter'
+        ? 'The filter compares against those stored ids, so a display value can never match. ' +
+          'Fix: filter by a numeric row id.'
+        : 'There is NO lookup by display value on write, so this would be stored as hidden AltText. ' +
+          'Fix: pass an array of numeric row ids (e.g. [1, 2]).'
+    throw new Error(
+      `Column "${colId}" is a reference list (${columnType}) but received the string ` +
+        `${JSON.stringify(value)}. A reference list stores an array of numeric row ids. ${tail}`
+    )
+  }
+}
+
+/**
+ * Throw if `value` would be silently mishandled in a `columnType` column. Statically-decidable
+ * cases only: no-op for null/undefined and for types with no zero-false-positive rule (Text,
+ * Choice, Date, DateTime, Any, ChoiceList, Attachments) — those are left to the engine and
+ * surface through mode:"validate".
+ */
+function coerceGuard(
+  colId: string,
+  value: unknown,
+  columnType: string,
+  context: GuardContext
+): void {
+  if (value === null || value === undefined) return
+  const base = baseType(columnType)
+  if (base === 'Numeric' || base === 'Int') rejectNumeric(colId, value, base, context)
+  else if (base === 'Bool') rejectBool(colId, value, context)
+  else if (base === 'Ref') rejectRef(colId, value, columnType, context)
+  else if (base === 'RefList') rejectRefList(colId, value, columnType, context)
+}
+
+/**
+ * Reject a value that is already in Grist's wire form. On a list column only `["L",…]` is a
+ * mistake (double-encoding) — every other leading letter is legitimate choice data. On any
+ * other column an object-code tuple is a value copied straight out of a read.
+ */
+function assertNotWireValue(colId: string, value: unknown, base: string): void {
+  if (!Array.isArray(value) || typeof value[0] !== 'string') return
+  const marker: string = value[0]
+  if (LIST_TYPES.has(base)) {
+    if (marker === 'L') {
+      throw new Error(
+        `Column "${colId}" received an already-encoded list ${JSON.stringify(value)}. Pass the ` +
+          'natural form instead — ["a","b"], not ["L","a","b"]; the tool adds the marker.'
+      )
+    }
+    return
+  }
+  if (GRIST_OBJ_CODE.test(marker)) {
+    throw new Error(
+      `Column "${colId}" received ${JSON.stringify(value)}, which is a Grist wire sentinel ` +
+        `(marker "${marker}") — a value read back FROM Grist (e.g. ["E",…] error or ["C"] censored), ` +
+        'not an input. Provide a real value.'
+    )
+  }
+}
+
+/** Wire-encode one natural value: lists take the `["L", …]` form, everything else passes through. */
+function encodeCell(value: unknown, base: string): CellValue {
+  if (value === null || value === undefined) return null
+  if (LIST_TYPES.has(base) && Array.isArray(value)) return ['L', ...value]
+  return value as CellValue
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Schema lookup
+// ─────────────────────────────────────────────────────────────────────────────
+
+type WorkingSchema = Map<string, Map<string, string>>
+
+function tableColumns(schema: DocSchema, tableId: string): ColumnTypes {
+  const cols = schema.get(tableId)
+  if (cols === undefined) {
+    throw new Error(
+      `Table "${tableId}" does not exist in this document. Known tables: ` +
+        `${[...schema.keys()].join(', ') || '(none)'}. Table ids are case-sensitive — create it ` +
+        'first with an add_table op earlier in this spec, or check it with grist_get_schema.'
+    )
+  }
+  return cols
+}
+
+/** Resolve a column's type, THROWING on an unknown id rather than defaulting to Text (a typo'd
+ *  column otherwise writes to nothing, or — on the filter path — silently 0-matches). */
+function columnTypeOf(cols: ColumnTypes, colId: string, tableId: string): string {
+  const type = cols.get(colId)
+  if (type === undefined) {
+    throw new Error(
+      `Column "${colId}" does not exist in table "${tableId}". Known columns: ` +
+        `${[...cols.keys()].join(', ') || '(none)'}. Column ids are case-sensitive — check them ` +
+        'with grist_get_schema.'
+    )
+  }
+  return type
+}
+
+/** Validate + wire-encode every field of one record against its column's type. */
+function encodeFields(
+  fields: RecordFields,
+  cols: ColumnTypes,
+  tableId: string
+): Record<string, CellValue> {
+  const out: Record<string, CellValue> = {}
+  for (const [colId, value] of Object.entries(fields)) {
+    const type = columnTypeOf(cols, colId, tableId)
+    const base = baseType(type)
+    assertNotWireValue(colId, value, base)
+    coerceGuard(colId, value, type, 'write')
+    out[colId] = encodeCell(value, base)
+  }
+  return out
+}
+
+/**
+ * Encode a `where` clause into Grist's records filter (`{col: [values]}`), guarding each value in
+ * FILTER context: the filter compares against the STORED value, so a display string against a Ref
+ * column (or a digitless string against Numeric) can never match — a silent 0-match that reads
+ * like "no such rows". Exported because the orchestrator must build this filter BEFORE it can
+ * resolve `matchedRowIds`; the encode itself is pure and belongs with the guard it shares.
+ */
+export function encodeFilter(
+  tableId: string,
+  where: Record<string, unknown>,
+  schema: DocSchema
+): Record<string, CellValue[]> {
+  const cols = tableColumns(schema, tableId)
+  const filter: Record<string, CellValue[]> = {}
+  for (const [colId, raw] of Object.entries(where)) {
+    const type = columnTypeOf(cols, colId, tableId)
+    const values = Array.isArray(raw) ? raw : [raw]
+    filter[colId] = values.map((value) => {
+      coerceGuard(colId, value, type, 'filter')
+      return encodeCell(value, baseType(type))
+    })
+  }
+  return filter
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Record grouping (#17) — a heterogeneous bulk action blanks real data
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Assert a column map is rectangular: every column array holds exactly `rows` values. Grouping
+ * makes that true by construction, so this only trips on a bug in the grouper — at which point we
+ * throw rather than let a short column array blank a column the caller never named (#17).
+ */
+export function assertRectangular(
+  columns: Record<string, CellValue[]>,
+  rows: number,
+  where: string
+): void {
+  for (const [colId, col] of Object.entries(columns)) {
+    if (col.length !== rows) {
+      throw new Error(
+        `Internal: ${where} produced a non-homogeneous batch — column "${colId}" carries ` +
+          `${col.length} value(s) for ${rows} row(s). A ragged batch blanks unspecified columns. ` +
+          'This is a compiler bug — please report it.'
+      )
+    }
+  }
+}
+
+/**
+ * Transpose records into Grist's parallel-array form over `keys`. Callers bucket by key-signature
+ * first, so every record carries every `k`; a record MISSING `k` is the blanking hazard itself, so
+ * this throws rather than fabricate a null for it (an explicit `{k: null}` is a real value).
+ */
+function transpose(
+  records: Array<Record<string, CellValue>>,
+  keys: string[],
+  where: string
+): Record<string, CellValue[]> {
+  const out: Record<string, CellValue[]> = {}
+  for (const key of keys) {
+    out[key] = records.map((record) => {
+      if (!(key in record)) {
+        throw new Error(
+          `Internal: ${where} transposed a record missing key "${key}" — fabricating a null here ` +
+            'would blank a column the caller never named. This is a grouper bug — please report it.'
+        )
+      }
+      return record[key] ?? null
+    })
+  }
+  assertRectangular(out, records.length, where)
+  return out
+}
+
+/** Deterministic, signature-sorted group order (stable across runs with the same input). */
+function ordered<T>(buckets: Map<string, T>): T[] {
+  return [...buckets.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([, b]) => b)
+}
+
+interface UpsertGroup {
+  require: Record<string, CellValue[]>
+  fields: Record<string, CellValue[]>
+}
+
+/**
+ * Group upsert records sharing the same `(require-keys : fields-keys)` signature. A single unioned
+ * BulkAddOrUpdateRecord injects null into every column a row did not name and the engine writes
+ * that null — silently blanking real data (grist-core TableOperationsImpl.upsert; verified live).
+ */
+function groupUpsert(
+  records: Array<{ require: Record<string, CellValue>; fields: Record<string, CellValue> }>,
+  where: string
+): UpsertGroup[] {
+  const buckets = new Map<
+    string,
+    {
+      requireKeys: string[]
+      fieldsKeys: string[]
+      members: Array<{ require: Record<string, CellValue>; fields: Record<string, CellValue> }>
+    }
+  >()
+  for (const record of records) {
+    const requireKeys = Object.keys(record.require).sort()
+    const fieldsKeys = Object.keys(record.fields).sort()
+    const key = `${requireKeys.join(',')}:${fieldsKeys.join(',')}`
+    let bucket = buckets.get(key)
+    if (!bucket) {
+      bucket = { requireKeys, fieldsKeys, members: [] }
+      buckets.set(key, bucket)
+    }
+    bucket.members.push(record)
+  }
+  return ordered(buckets).map((b) => ({
+    require: transpose(
+      b.members.map((m) => m.require),
+      b.requireKeys,
+      where
+    ),
+    fields: transpose(
+      b.members.map((m) => m.fields),
+      b.fieldsKeys,
+      where
+    )
+  }))
+}
+
+interface UpdateGroup {
+  rowIds: number[]
+  fields: Record<string, CellValue[]>
+}
+
+/** Group updates by fields-key signature, for the same reason `groupUpsert` exists. */
+function groupUpdate(
+  updates: Array<{ rowId: number; fields: Record<string, CellValue> }>,
+  where: string
+): UpdateGroup[] {
+  const buckets = new Map<
+    string,
+    { fieldsKeys: string[]; members: Array<Record<string, CellValue>>; rowIds: number[] }
+  >()
+  for (const update of updates) {
+    const fieldsKeys = Object.keys(update.fields).sort()
+    const key = fieldsKeys.join(',')
+    let bucket = buckets.get(key)
+    if (!bucket) {
+      bucket = { fieldsKeys, members: [], rowIds: [] }
+      buckets.set(key, bucket)
+    }
+    bucket.members.push(update.fields)
+    bucket.rowIds.push(update.rowId)
+  }
+  return ordered(buckets).map((b) => ({
+    rowIds: b.rowIds,
+    fields: transpose(b.members, b.fieldsKeys, where)
+  }))
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Column definitions
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Structural widgetOptions guard, successor to the 412-LOC per-type Zod schema: Grist stores
+ * widgetOptions as a JSON string and validates the contents itself, so we check the shape (plain
+ * object), catch the one trap our own API creates (visibleCol nested inside), and pass every
+ * top-level key through untouched.
+ */
+function widgetOptionsJson(
+  raw: unknown,
+  choices: string[] | undefined,
+  colId: string
+): string | undefined {
+  if (raw !== undefined && (typeof raw !== 'object' || raw === null || Array.isArray(raw))) {
+    throw new Error(
+      `Column "${colId}": widgetOptions must be a plain object of Grist widget settings ` +
+        `(e.g. {"alignment":"right"}), received ${JSON.stringify(raw)}.`
+    )
+  }
+  const options: Record<string, unknown> = { ...(raw as Record<string, unknown> | undefined) }
+  if ('visibleCol' in options) {
+    throw new Error(
+      `Column "${colId}": visibleCol is a top-level column property, not a widgetOptions key. ` +
+        'Move it out: {colId:"Owner", type:"Ref:People", visibleCol:"Email"}.'
+    )
+  }
+  if (choices !== undefined) options.choices = choices
+  return Object.keys(options).length > 0 ? JSON.stringify(options) : undefined
+}
+
+/** visibleCol only means anything on a reference column — catch the mismatch before the wire. */
+function assertVisibleColType(spec: Partial<ColumnSpec>, colId: string): void {
+  if (spec.visibleCol === undefined) return
+  if (spec.type === undefined) {
+    throw new Error(
+      `Column "${colId}" sets visibleCol "${spec.visibleCol}" but no type. visibleCol names a ` +
+        'column of the REFERENCED table, so the column must be a reference — add ' +
+        'type:"Ref:TargetTable" (or "RefList:TargetTable").'
+    )
+  }
+  if (!REF_TYPE_RE.test(spec.type)) {
+    throw new Error(
+      `Column "${colId}" sets visibleCol "${spec.visibleCol}" but its type is "${spec.type}". ` +
+        'visibleCol applies only to Ref:TableId / RefList:TableId columns.'
+    )
+  }
+}
+
+/** The colInfo payload shared by AddColumn and ModifyColumn (AddTable adds `id` + a type default). */
+function colInfo(spec: Partial<ColumnSpec>, colId: string): Record<string, unknown> {
+  assertVisibleColType(spec, colId)
+  const info: Record<string, unknown> = {}
+  if (spec.type !== undefined) info.type = spec.type
+  if (spec.label !== undefined) info.label = spec.label
+  if (spec.formula !== undefined) info.formula = spec.formula
+  if (spec.isFormula !== undefined) info.isFormula = spec.isFormula
+  const options = widgetOptionsJson(spec.widgetOptions, spec.choices, colId)
+  if (options !== undefined) info.widgetOptions = options
+  return info
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Emitters
+// ─────────────────────────────────────────────────────────────────────────────
+
+type SchemaOperation = Extract<
+  Operation,
+  {
+    op:
+      | 'add_table'
+      | 'rename_table'
+      | 'remove_table'
+      | 'add_column'
+      | 'modify_column'
+      | 'rename_column'
+      | 'remove_column'
+  }
+>
+type DataOperation = Exclude<Operation, SchemaOperation>
+
+const SCHEMA_OPS = new Set<Operation['op']>([
+  'add_table',
+  'rename_table',
+  'remove_table',
+  'add_column',
+  'modify_column',
+  'rename_column',
+  'remove_column'
+])
+
+function isSchemaOp(op: Operation): op is SchemaOperation {
+  return SCHEMA_OPS.has(op.op)
+}
+
+function emitSchema(op: SchemaOperation): UserAction[] {
+  switch (op.op) {
+    case 'add_table': {
+      if (op.columns.length === 0) {
+        throw new Error(
+          `add_table "${op.tableId}" needs at least one column, e.g. ` +
+            'columns:[{colId:"Name", type:"Text"}]. Do not include manualSort — Grist adds it.'
+        )
+      }
+      // Grist's AddTable takes `id`, not `colId`, and defaults an unspecified type to Text.
+      const columns = op.columns.map((c) => ({
+        id: c.colId,
+        ...colInfo(c, c.colId),
+        type: c.type ?? 'Text'
+      }))
+      return [['AddTable', op.tableId, columns]]
+    }
+    case 'rename_table':
+      return [['RenameTable', op.tableId, op.newTableId]]
+    case 'remove_table':
+      return [['RemoveTable', op.tableId]]
+    case 'add_column':
+      return [['AddColumn', op.tableId, op.column.colId, colInfo(op.column, op.column.colId)]]
+    case 'modify_column': {
+      if (op.changes.colId !== undefined && op.changes.colId !== op.colId) {
+        throw new Error(
+          `modify_column on "${op.tableId}.${op.colId}" cannot change the colId to ` +
+            `"${op.changes.colId}" — use a rename_column op for that.`
+        )
+      }
+      return [['ModifyColumn', op.tableId, op.colId, colInfo(op.changes, op.colId)]]
+    }
+    case 'rename_column':
+      return [['RenameColumn', op.tableId, op.colId, op.newColId]]
+    case 'remove_column':
+      return [['RemoveColumn', op.tableId, op.colId]]
+  }
+}
+
+function emitAddRecords(op: Extract<Operation, { op: 'add_records' }>, cols: ColumnTypes) {
+  const encoded = op.records.map((r) => encodeFields(r, cols, op.tableId))
+  // Union the keys across ALL records — null-fill is correct here and ONLY here: these are new
+  // rows, so a column a record never named should be empty.
+  const columns: Record<string, CellValue[]> = {}
+  for (const colId of new Set(encoded.flatMap((r) => Object.keys(r)))) {
+    columns[colId] = encoded.map((r) => r[colId] ?? null)
+  }
+  assertRectangular(columns, encoded.length, `add_records ${op.tableId}`)
+  return ['BulkAddRecord', op.tableId, encoded.map(() => null), columns] satisfies UserAction
+}
+
+function emitUpsert(op: Extract<Operation, { op: 'upsert_records' }>, cols: ColumnTypes) {
+  if (op.records.some((r) => Object.keys(r.require).length === 0)) {
+    throw new Error(
+      `upsert_records on "${op.tableId}": every record needs a non-empty "require" — the key ` +
+        'columns to match existing rows on, e.g. {require:{Email:"a@x.com"}, fields:{Name:"Alice"}}.'
+    )
+  }
+  const options = {
+    add: (op.onMissing ?? 'add') === 'add',
+    update: (op.onMatch ?? 'update') === 'update',
+    on_many: op.onMany ?? 'none'
+  }
+  const groups = groupUpsert(
+    op.records.map((r) => ({
+      require: encodeFields(r.require, cols, op.tableId),
+      fields: encodeFields(r.fields, cols, op.tableId)
+    })),
+    `upsert_records ${op.tableId}`
+  )
+  return groups.map(
+    (g) => ['BulkAddOrUpdateRecord', op.tableId, g.require, g.fields, options] satisfies UserAction
+  )
+}
+
+function emitData(op: DataOperation, schema: DocSchema): UserAction[] {
+  // Neither needs column types — resolving them would reject a table the caller never reads.
+  if (op.op === 'remove_records') {
+    return op.rowIds.length > 0 ? [['BulkRemoveRecord', op.tableId, op.rowIds]] : []
+  }
+  if (op.op === 'delete_where') {
+    return op.matchedRowIds.length > 0 ? [['BulkRemoveRecord', op.tableId, op.matchedRowIds]] : []
+  }
+
+  const cols = tableColumns(schema, op.tableId)
+  switch (op.op) {
+    case 'add_records':
+      return op.records.length > 0 ? [emitAddRecords(op, cols)] : []
+    case 'update_records': {
+      const groups = groupUpdate(
+        op.updates.map((u) => ({
+          rowId: u.id,
+          fields: encodeFields(u.fields, cols, op.tableId)
+        })),
+        `update_records ${op.tableId}`
+      )
+      return groups.map((g) => ['BulkUpdateRecord', op.tableId, g.rowIds, g.fields])
+    }
+    case 'upsert_records':
+      return op.records.length > 0 ? emitUpsert(op, cols) : []
+    case 'update_where': {
+      if (op.matchedRowIds.length === 0) return []
+      // One value broadcast per matched row → rectangular by construction, asserted anyway.
+      const encoded = encodeFields(op.set, cols, op.tableId)
+      const columns: Record<string, CellValue[]> = {}
+      for (const [colId, value] of Object.entries(encoded)) {
+        columns[colId] = op.matchedRowIds.map(() => value)
+      }
+      assertRectangular(columns, op.matchedRowIds.length, `update_where ${op.tableId}`)
+      return [['BulkUpdateRecord', op.tableId, op.matchedRowIds, columns]]
+    }
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Schema projection + batching
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** Apply a schema op to the working schema so later ops in the same spec see its effect. */
+function project(schema: WorkingSchema, op: SchemaOperation): void {
+  switch (op.op) {
+    case 'add_table':
+      schema.set(op.tableId, new Map(op.columns.map((c) => [c.colId, c.type ?? 'Text'])))
+      return
+    case 'rename_table':
+      schema.set(op.newTableId, schema.get(op.tableId) ?? new Map())
+      schema.delete(op.tableId)
+      return
+    case 'remove_table':
+      schema.delete(op.tableId)
+      return
+    case 'add_column':
+      schema.get(op.tableId)?.set(op.column.colId, op.column.type ?? 'Text')
+      return
+    case 'modify_column':
+      if (op.changes.type !== undefined) schema.get(op.tableId)?.set(op.colId, op.changes.type)
+      return
+    case 'rename_column': {
+      const cols = schema.get(op.tableId)
+      const type = cols?.get(op.colId)
+      if (cols !== undefined && type !== undefined) {
+        cols.delete(op.colId)
+        cols.set(op.newColId, type)
+      }
+      return
+    }
+    case 'remove_column':
+      schema.get(op.tableId)?.delete(op.colId)
+      return
+  }
+}
+
+function cloneSchema(schema: DocSchema): WorkingSchema {
+  return new Map([...schema].map(([tableId, cols]) => [tableId, new Map(cols)]))
+}
+
+/**
+ * The schema as it stands AFTER `ops` are applied. `compileOps` projects internally for its own
+ * run, so a caller only needs this when it compiles a spec in SEGMENTS — which the orchestrator
+ * does, because pages ops interleave with these and compile elsewhere. Without it, the segment
+ * after a pages op would not see a table an earlier segment created.
+ */
+export function projectSchema(schema: DocSchema, ops: Operation[]): DocSchema {
+  const working = cloneSchema(schema)
+  for (const op of ops) {
+    if (isSchemaOp(op)) project(working, op)
+  }
+  return working
+}
+
+/**
+ * Compile an ordered spec into applyUserActions batches.
+ *
+ * Consecutive ops of the same kind merge into one batch; a schema↔data change starts a new one,
+ * which is what keeps `BulkAddOrUpdateRecord` out of any apply that also carries schema actions.
+ * Ops that resolve to nothing (no matched rows, no records) emit no actions and appear in no
+ * batch — the caller reports those from its own inputs.
+ */
+export function compileOps(ops: Operation[], schema: DocSchema): CompiledBatch[] {
+  const working = cloneSchema(schema)
+  const batches: CompiledBatch[] = []
+  let current: CompiledBatch | undefined
+
+  for (const [index, op] of ops.entries()) {
+    const schemaOp = isSchemaOp(op)
+    let actions: UserAction[]
+    try {
+      if (schemaOp) {
+        actions = emitSchema(op)
+        project(working, op)
+      } else {
+        actions = emitData(op, working)
+      }
+    } catch (err) {
+      throw new Error(`operation ${index} (${op.op}): ${(err as Error).message}`, { cause: err })
+    }
+    if (actions.length === 0) continue
+    const kind = schemaOp ? 'schema' : 'data'
+    if (current === undefined || current.kind !== kind) {
+      current = { kind, actions: [], opIndexes: [] }
+      batches.push(current)
+    }
+    current.actions.push(...actions)
+    current.opIndexes.push(...actions.map(() => index))
+  }
+  return batches
+}

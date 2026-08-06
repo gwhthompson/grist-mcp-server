@@ -1,0 +1,666 @@
+/**
+ * Golden tests for the pure write compiler (src/compile.ts). No Docker, no wire.
+ *
+ * Three things are locked here, in rising order of how much damage they prevent:
+ *  1. Exact UserAction tuples for all 13 non-pages ops — the wire contract.
+ *  2. The coerce-guard truth table — every reject is a value live Grist stores as
+ *     hidden AltText, every accept is a value the engine's parser genuinely saves
+ *     ("$5", "1,234"). Ported from tests/unit/schemas/cell-codecs.test.ts.
+ *  3. Record grouping (#17) — a heterogeneous bulk action injects fabricated nulls
+ *     and silently blanks real data. Ported from tests/unit/services/record-grouping.test.ts.
+ */
+
+import { describe, expect, test } from 'bun:test'
+import {
+  assertRectangular,
+  compileOps,
+  type DocSchema,
+  encodeFilter,
+  type Operation,
+  projectSchema,
+  type RecordFields
+} from '../../src/compile.js'
+import type { UserAction } from '../../src/ws.js'
+
+function docSchema(tables: Record<string, Record<string, string>>): DocSchema {
+  return new Map(Object.entries(tables).map(([id, cols]) => [id, new Map(Object.entries(cols))]))
+}
+
+const SCHEMA = docSchema({
+  T: {
+    Name: 'Text',
+    Age: 'Numeric',
+    Count: 'Int',
+    Done: 'Bool',
+    Owner: 'Ref:People',
+    Watchers: 'RefList:People',
+    Tags: 'ChoiceList',
+    Files: 'Attachments',
+    Due: 'Date',
+    Note: 'Any'
+  },
+  People: { Name: 'Text', Email: 'Text' }
+})
+
+/** Compile ops expected to produce exactly one action, and return that action. */
+function only(ops: Operation[], schema: DocSchema = SCHEMA): UserAction {
+  const actions = compileOps(ops, schema).flatMap((b) => b.actions)
+  if (actions.length !== 1) {
+    throw new Error(`expected exactly one compiled action, got ${actions.length}`)
+  }
+  return actions[0] as UserAction
+}
+
+/** The column map of a one-record add_records — the write path's encode output. */
+function encodeWrite(fields: RecordFields): Record<string, unknown> {
+  const action = only([{ op: 'add_records', tableId: 'T', records: [fields] }])
+  return action[3] as Record<string, unknown>
+}
+
+const write = (fields: RecordFields) => () => encodeWrite(fields)
+
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('coerce guard — rejects only what Grist stores as silent AltText', () => {
+  test('Numeric/Int accept every string the engine parser saves', () => {
+    // Live-probed: "$5", "1,234" and "" all coerce with parseStrings:true.
+    expect(encodeWrite({ Age: '$5' })).toEqual({ Age: ['$5'] })
+    expect(encodeWrite({ Age: '1,234' })).toEqual({ Age: ['1,234'] })
+    expect(encodeWrite({ Count: '1,234' })).toEqual({ Count: ['1,234'] })
+    expect(encodeWrite({ Age: '123' })).toEqual({ Age: ['123'] })
+    expect(encodeWrite({ Age: '' })).toEqual({ Age: [''] })
+    expect(encodeWrite({ Age: null })).toEqual({ Age: [null] })
+  })
+
+  test('Numeric/Int reject a digitless string', () => {
+    expect(write({ Age: 'banana' })).toThrow(/no digits and is not a number/)
+    expect(write({ Age: 'Infinity' })).toThrow(/no digits and is not a number/)
+    expect(write({ Count: 'banana' })).toThrow(/type Int but received the string/)
+  })
+
+  test('Int rejects 32-bit overflow but keeps floats (the engine truncates)', () => {
+    expect(write({ Count: 2_147_483_648 })).toThrow(/32-bit/)
+    expect(write({ Count: -2_147_483_649 })).toThrow(/32-bit/)
+    expect(encodeWrite({ Count: 2_147_483_647 })).toEqual({ Count: [2_147_483_647] })
+    expect(encodeWrite({ Count: 3.7 })).toEqual({ Count: [3.7] })
+  })
+
+  test('Bool accepts the recognized word set and numbers, rejects the rest', () => {
+    for (const value of ['true', 'false', 'yes', 'no', '1', '0', '', 'TRUE', ' Yes ']) {
+      expect(encodeWrite({ Done: value })).toEqual({ Done: [value] })
+    }
+    expect(encodeWrite({ Done: true })).toEqual({ Done: [true] })
+    expect(encodeWrite({ Done: 2 })).toEqual({ Done: [2] })
+    expect(write({ Done: 'banana' })).toThrow(/only true\/false\/yes\/no\/1\/0/)
+    expect(write({ Done: 'on' })).toThrow(/only true\/false\/yes\/no\/1\/0/)
+  })
+
+  test('Ref rejects display strings and non-integers; row ids and "" pass', () => {
+    expect(write({ Owner: 'Alice' })).toThrow(/numeric row id/)
+    expect(write({ Owner: 'Alice' })).toThrow(/upsert_records/)
+    expect(write({ Owner: 1.5 })).toThrow(/numeric row id/)
+    expect(encodeWrite({ Owner: 7 })).toEqual({ Owner: [7] })
+    expect(encodeWrite({ Owner: '' })).toEqual({ Owner: [''] })
+  })
+
+  test('RefList rejects a bare display string', () => {
+    expect(write({ Watchers: 'Alice' })).toThrow(/array of numeric row ids/)
+    expect(encodeWrite({ Watchers: [1, 2] })).toEqual({ Watchers: [['L', 1, 2]] })
+  })
+
+  test('types with no zero-false-positive rule are left to the engine', () => {
+    expect(encodeWrite({ Due: 'not-a-date' })).toEqual({ Due: ['not-a-date'] })
+    expect(encodeWrite({ Name: 123 })).toEqual({ Name: [123] })
+    expect(encodeWrite({ Note: 'anything' })).toEqual({ Note: ['anything'] })
+  })
+
+  test('list columns take the ["L", …] wire form; scalars pass through', () => {
+    expect(encodeWrite({ Tags: ['a', 'b'] })).toEqual({ Tags: [['L', 'a', 'b']] })
+    expect(encodeWrite({ Tags: [] })).toEqual({ Tags: [['L']] })
+    expect(encodeWrite({ Files: [10, 20] })).toEqual({ Files: [['L', 10, 20]] })
+    expect(encodeWrite({ Name: 'plain' })).toEqual({ Name: ['plain'] })
+  })
+
+  test('an already-encoded or read-back wire value is rejected, single-letter choices are not', () => {
+    expect(write({ Tags: ['L', 'a'] })).toThrow(/already-encoded list/)
+    expect(write({ Name: ['E', 'ValueError', 'boom'] })).toThrow(/wire sentinel/)
+    expect(write({ Age: ['C'] })).toThrow(/wire sentinel/)
+    // A ChoiceList whose choices happen to be single letters is real data, not a sentinel.
+    expect(encodeWrite({ Tags: ['E', 'D'] })).toEqual({ Tags: [['L', 'E', 'D']] })
+  })
+
+  test('an unknown column throws instead of silently writing nowhere', () => {
+    expect(write({ Naem: 'Acme' })).toThrow(/does not exist in table "T"/)
+    expect(write({ Naem: 'Acme' })).toThrow(/Known columns: Name, Age/)
+  })
+
+  test('errors carry the failing operation index and op name', () => {
+    const ops: Operation[] = [
+      { op: 'add_records', tableId: 'T', records: [{ Name: 'ok' }] },
+      { op: 'add_records', tableId: 'T', records: [{ Age: 'banana' }] }
+    ]
+    expect(() => compileOps(ops, SCHEMA)).toThrow(/^operation 1 \(add_records\):/)
+  })
+})
+
+describe('encodeFilter — same guard, 0-match framing', () => {
+  test('encodes scalars and IN-lists against column types', () => {
+    expect(encodeFilter('T', { Name: 'a', Age: [1, 2] }, SCHEMA)).toEqual({
+      Name: ['a'],
+      Age: [1, 2]
+    })
+  })
+
+  test('a filter that can never match is rejected with the 0-match hint', () => {
+    expect(() => encodeFilter('T', { Owner: 'Alice' }, SCHEMA)).toThrow(/never match/)
+    expect(() => encodeFilter('T', { Age: 'banana' }, SCHEMA)).toThrow(/never match/)
+    expect(() => encodeFilter('T', { Done: 'banana' }, SCHEMA)).toThrow(/never match/)
+    expect(() => encodeFilter('T', { Watchers: 'Alice' }, SCHEMA)).toThrow(/never match/)
+  })
+
+  test('an unknown filter column throws rather than 0-matching silently', () => {
+    expect(() => encodeFilter('T', { Naem: 'a' }, SCHEMA)).toThrow(/does not exist in table "T"/)
+    expect(() => encodeFilter('Nope', { Name: 'a' }, SCHEMA)).toThrow(/Known tables: T, People/)
+  })
+})
+
+describe('record grouping (#17) — no fabricated nulls', () => {
+  test('a heterogeneous upsert splits into rectangular homogeneous batches', () => {
+    // r1 updates Name only, r2 adds Email only — the live-confirmed data-loss case: unioned,
+    // the transpose would write null into r1.Email and blank it.
+    const batches = compileOps(
+      [
+        {
+          op: 'upsert_records',
+          tableId: 'People',
+          records: [
+            { require: { Email: 'a@x.com' }, fields: { Name: 'AliceUpd' } },
+            { require: { Name: 'Bob' }, fields: { Email: 'b@x.com' } }
+          ]
+        }
+      ],
+      SCHEMA
+    )
+    const actions = batches[0]?.actions ?? []
+    expect(actions).toHaveLength(2)
+    // Deterministic signature-sorted order: "Email:Name" before "Name:Email".
+    expect(actions[0]).toEqual([
+      'BulkAddOrUpdateRecord',
+      'People',
+      { Email: ['a@x.com'] },
+      { Name: ['AliceUpd'] },
+      { add: true, update: true, on_many: 'none' }
+    ])
+    expect(actions[1]).toEqual([
+      'BulkAddOrUpdateRecord',
+      'People',
+      { Name: ['Bob'] },
+      { Email: ['b@x.com'] },
+      { add: true, update: true, on_many: 'none' }
+    ])
+    for (const action of actions) {
+      for (const cols of [action[2], action[3]] as Array<Record<string, unknown[]>>) {
+        for (const col of Object.values(cols)) expect(col).not.toContain(null)
+      }
+    }
+  })
+
+  test('same-shape upsert records coalesce into one action, order preserved', () => {
+    const action = only([
+      {
+        op: 'upsert_records',
+        tableId: 'People',
+        records: [
+          { require: { Email: 'a@x.com' }, fields: { Name: 'Alice' } },
+          { require: { Email: 'b@x.com' }, fields: { Name: 'Bob' } }
+        ]
+      }
+    ])
+    expect(action[2]).toEqual({ Email: ['a@x.com', 'b@x.com'] })
+    expect(action[3]).toEqual({ Name: ['Alice', 'Bob'] })
+  })
+
+  test('field-key ORDER is not part of the signature', () => {
+    const action = only([
+      {
+        op: 'upsert_records',
+        tableId: 'People',
+        records: [
+          { require: { Email: 'a@x.com' }, fields: { Name: 'Alice', Email: 'a@x.com' } },
+          { require: { Email: 'b@x.com' }, fields: { Email: 'b@x.com', Name: 'Bob' } }
+        ]
+      }
+    ])
+    expect(action[3]).toEqual({ Name: ['Alice', 'Bob'], Email: ['a@x.com', 'b@x.com'] })
+  })
+
+  test('a heterogeneous update splits into groups that carry their own rowIds', () => {
+    const batches = compileOps(
+      [
+        {
+          op: 'update_records',
+          tableId: 'T',
+          updates: [
+            { id: 1, fields: { Name: 'AliceUpd' } },
+            { id: 2, fields: { Age: 30 } }
+          ]
+        }
+      ],
+      SCHEMA
+    )
+    expect(batches[0]?.actions).toEqual([
+      ['BulkUpdateRecord', 'T', [2], { Age: [30] }],
+      ['BulkUpdateRecord', 'T', [1], { Name: ['AliceUpd'] }]
+    ])
+  })
+
+  test('same-shape updates coalesce into one BulkUpdateRecord', () => {
+    const action = only([
+      {
+        op: 'update_records',
+        tableId: 'T',
+        updates: [
+          { id: 1, fields: { Name: 'Alice', Age: 1 } },
+          { id: 2, fields: { Name: 'Bob', Age: 2 } }
+        ]
+      }
+    ])
+    expect(action).toEqual([
+      'BulkUpdateRecord',
+      'T',
+      [1, 2],
+      { Name: ['Alice', 'Bob'], Age: [1, 2] }
+    ])
+  })
+
+  test('an explicit null is a real value and survives grouping', () => {
+    const action = only([
+      { op: 'update_records', tableId: 'T', updates: [{ id: 1, fields: { Name: null } }] }
+    ])
+    expect(action[3]).toEqual({ Name: [null] })
+  })
+
+  test('upsert requires non-empty require keys', () => {
+    expect(() =>
+      compileOps(
+        [
+          {
+            op: 'upsert_records',
+            tableId: 'People',
+            records: [{ require: {}, fields: { Name: 'Alice' } }]
+          }
+        ],
+        SCHEMA
+      )
+    ).toThrow(/non-empty "require"/)
+  })
+
+  test('the homogeneity assert trips on fabricated drift', () => {
+    expect(() => assertRectangular({ A: [1, 2], B: [3, 4] }, 2, 'test')).not.toThrow()
+    // Hand-corrupted: B is one value short, which would blank row 2's B on the wire.
+    expect(() => assertRectangular({ A: [1, 2], B: [3] }, 2, 'test')).toThrow(
+      /non-homogeneous batch — column "B" carries 1 value\(s\) for 2 row\(s\)/
+    )
+    expect(() => assertRectangular({ A: [1, 2, 3] }, 2, 'test')).toThrow(/compiler bug/)
+  })
+})
+
+describe('golden emits — schema ops', () => {
+  test('add_table folds choices into widgetOptions and defaults type to Text', () => {
+    const action = only([
+      {
+        op: 'add_table',
+        tableId: 'Tasks',
+        columns: [
+          { colId: 'Name', type: 'Text', label: 'Task name' },
+          { colId: 'Status', type: 'Choice', choices: ['Open', 'Closed'] },
+          { colId: 'Doubled', formula: '$Age * 2', isFormula: true },
+          { colId: 'Owner', type: 'Ref:People', visibleCol: 'Email' }
+        ]
+      }
+    ])
+    expect(action).toEqual([
+      'AddTable',
+      'Tasks',
+      [
+        { id: 'Name', type: 'Text', label: 'Task name' },
+        { id: 'Status', type: 'Choice', widgetOptions: '{"choices":["Open","Closed"]}' },
+        { id: 'Doubled', type: 'Text', formula: '$Age * 2', isFormula: true },
+        // visibleCol needs the new column's colRef, so the orchestrator wires it afterwards.
+        { id: 'Owner', type: 'Ref:People' }
+      ]
+    ])
+  })
+
+  test('add_table rejects an empty column list', () => {
+    expect(() => compileOps([{ op: 'add_table', tableId: 'X', columns: [] }], SCHEMA)).toThrow(
+      /needs at least one column/
+    )
+  })
+
+  test('rename_table / remove_table', () => {
+    expect(only([{ op: 'rename_table', tableId: 'T', newTableId: 'T2' }])).toEqual([
+      'RenameTable',
+      'T',
+      'T2'
+    ])
+    expect(only([{ op: 'remove_table', tableId: 'T' }])).toEqual(['RemoveTable', 'T'])
+  })
+
+  test('add_column emits colInfo without the id and without visibleCol', () => {
+    expect(
+      only([{ op: 'add_column', tableId: 'T', column: { colId: 'Notes', type: 'Text' } }])
+    ).toEqual(['AddColumn', 'T', 'Notes', { type: 'Text' }])
+    expect(
+      only([
+        {
+          op: 'add_column',
+          tableId: 'T',
+          column: { colId: 'Lead', type: 'Ref:People', visibleCol: 'Email' }
+        }
+      ])
+    ).toEqual(['AddColumn', 'T', 'Lead', { type: 'Ref:People' }])
+  })
+
+  test('add_column passes arbitrary widgetOptions keys through as JSON', () => {
+    const action = only([
+      {
+        op: 'add_column',
+        tableId: 'T',
+        column: { colId: 'Price', type: 'Numeric', widgetOptions: { numMode: 'currency' } }
+      }
+    ])
+    expect(action[3]).toEqual({ type: 'Numeric', widgetOptions: '{"numMode":"currency"}' })
+  })
+
+  test('modify_column / rename_column / remove_column', () => {
+    expect(
+      only([{ op: 'modify_column', tableId: 'T', colId: 'Age', changes: { type: 'Int' } }])
+    ).toEqual(['ModifyColumn', 'T', 'Age', { type: 'Int' }])
+    expect(only([{ op: 'rename_column', tableId: 'T', colId: 'Age', newColId: 'Years' }])).toEqual([
+      'RenameColumn',
+      'T',
+      'Age',
+      'Years'
+    ])
+    expect(only([{ op: 'remove_column', tableId: 'T', colId: 'Age' }])).toEqual([
+      'RemoveColumn',
+      'T',
+      'Age'
+    ])
+  })
+
+  test('modify_column refuses to rename a column', () => {
+    expect(() =>
+      compileOps(
+        [{ op: 'modify_column', tableId: 'T', colId: 'Age', changes: { colId: 'Years' } }],
+        SCHEMA
+      )
+    ).toThrow(/use a rename_column op/)
+  })
+
+  test('visibleCol must pair with a reference type', () => {
+    const bad = (column: { colId: string; type?: string; visibleCol?: string }) => () =>
+      compileOps([{ op: 'add_column', tableId: 'T', column }], SCHEMA)
+    expect(bad({ colId: 'X', visibleCol: 'Email' })).toThrow(/but no type/)
+    expect(bad({ colId: 'X', type: 'Text', visibleCol: 'Email' })).toThrow(
+      /applies only to Ref:TableId/
+    )
+  })
+
+  test('widgetOptions must be a plain object and must not nest visibleCol', () => {
+    const withOptions = (widgetOptions: unknown) => () =>
+      compileOps(
+        [
+          {
+            op: 'add_column',
+            tableId: 'T',
+            column: {
+              colId: 'X',
+              type: 'Ref:People',
+              widgetOptions: widgetOptions as Record<string, unknown>
+            }
+          }
+        ],
+        SCHEMA
+      )
+    expect(withOptions('{"a":1}')).toThrow(/must be a plain object/)
+    expect(withOptions(['a'])).toThrow(/must be a plain object/)
+    expect(withOptions({ visibleCol: 3 })).toThrow(/top-level column property/)
+  })
+})
+
+describe('golden emits — data ops', () => {
+  test('add_records unions column keys and null-fills (legal only for new rows)', () => {
+    const action = only([
+      {
+        op: 'add_records',
+        tableId: 'T',
+        records: [{ Name: 'a', Age: 1 }, { Name: 'b' }]
+      }
+    ])
+    expect(action).toEqual([
+      'BulkAddRecord',
+      'T',
+      [null, null],
+      { Name: ['a', 'b'], Age: [1, null] }
+    ])
+  })
+
+  test('remove_records emits the rowIds verbatim', () => {
+    expect(only([{ op: 'remove_records', tableId: 'T', rowIds: [1, 2] }])).toEqual([
+      'BulkRemoveRecord',
+      'T',
+      [1, 2]
+    ])
+  })
+
+  test('upsert_records maps onMissing/onMatch/onMany to engine options', () => {
+    const action = only([
+      {
+        op: 'upsert_records',
+        tableId: 'People',
+        records: [{ require: { Email: 'a@x.com' }, fields: { Name: 'Alice' } }],
+        onMissing: 'skip',
+        onMatch: 'skip',
+        onMany: 'all'
+      }
+    ])
+    expect(action[4]).toEqual({ add: false, update: false, on_many: 'all' })
+  })
+
+  test('update_where broadcasts one value per pre-resolved matched row', () => {
+    expect(
+      only([{ op: 'update_where', tableId: 'T', matchedRowIds: [3, 4], set: { Name: 'x' } }])
+    ).toEqual(['BulkUpdateRecord', 'T', [3, 4], { Name: ['x', 'x'] }])
+  })
+
+  test('delete_where emits the pre-resolved matched rows', () => {
+    expect(only([{ op: 'delete_where', tableId: 'T', matchedRowIds: [5, 6] }])).toEqual([
+      'BulkRemoveRecord',
+      'T',
+      [5, 6]
+    ])
+  })
+
+  test('ops that resolve to nothing emit no actions at all', () => {
+    const ops: Operation[] = [
+      { op: 'update_where', tableId: 'T', matchedRowIds: [], set: { Name: 'x' } },
+      { op: 'delete_where', tableId: 'T', matchedRowIds: [] },
+      { op: 'remove_records', tableId: 'T', rowIds: [] },
+      { op: 'add_records', tableId: 'T', records: [] },
+      { op: 'upsert_records', tableId: 'T', records: [] }
+    ]
+    expect(compileOps(ops, SCHEMA)).toEqual([])
+  })
+
+  test('a data op against an unknown table names the tables it does know', () => {
+    expect(() =>
+      compileOps([{ op: 'add_records', tableId: 'Nope', records: [{ Name: 'a' }] }], SCHEMA)
+    ).toThrow(/Known tables: T, People/)
+  })
+})
+
+describe('batching', () => {
+  test('a schema+data spec splits, keeping the upsert out of any schema apply', () => {
+    const ops: Operation[] = [
+      { op: 'add_table', tableId: 'Tasks', columns: [{ colId: 'Name', type: 'Text' }] },
+      { op: 'add_records', tableId: 'Tasks', records: [{ Name: 'a' }] },
+      {
+        op: 'upsert_records',
+        tableId: 'Tasks',
+        records: [{ require: { Name: 'a' }, fields: { Name: 'b' } }]
+      },
+      { op: 'add_column', tableId: 'Tasks', column: { colId: 'Age', type: 'Numeric' } }
+    ]
+    const batches = compileOps(ops, SCHEMA)
+
+    expect(batches.map((b) => b.kind)).toEqual(['schema', 'data', 'schema'])
+    expect(batches.map((b) => b.actions.map((a) => a[0]))).toEqual([
+      ['AddTable'],
+      ['BulkAddRecord', 'BulkAddOrUpdateRecord'],
+      ['AddColumn']
+    ])
+    // The invariant: no apply carries BulkAddOrUpdateRecord alongside a schema action.
+    for (const batch of batches) {
+      const names = batch.actions.map((a) => a[0])
+      if (names.includes('BulkAddOrUpdateRecord')) expect(batch.kind).toBe('data')
+    }
+  })
+
+  test('opIndexes is parallel to actions, so retValues map back to ops', () => {
+    const ops: Operation[] = [
+      { op: 'add_records', tableId: 'T', records: [{ Name: 'a' }] },
+      {
+        op: 'update_records',
+        tableId: 'T',
+        updates: [
+          { id: 1, fields: { Name: 'x' } },
+          { id: 2, fields: { Age: 3 } }
+        ]
+      }
+    ]
+    const batches = compileOps(ops, SCHEMA)
+    expect(batches).toHaveLength(1)
+    const batch = batches[0] as (typeof batches)[number]
+    expect(batch.opIndexes).toHaveLength(batch.actions.length)
+    // op 1 grouped into two actions, so its index appears twice.
+    expect(batch.opIndexes).toEqual([0, 1, 1])
+  })
+
+  test('consecutive same-kind ops merge into one apply', () => {
+    const ops: Operation[] = [
+      { op: 'add_table', tableId: 'A', columns: [{ colId: 'Name', type: 'Text' }] },
+      { op: 'add_table', tableId: 'B', columns: [{ colId: 'Name', type: 'Text' }] },
+      { op: 'add_column', tableId: 'A', column: { colId: 'Age', type: 'Numeric' } }
+    ]
+    const batches = compileOps(ops, SCHEMA)
+    expect(batches).toHaveLength(1)
+    expect(batches[0]?.opIndexes).toEqual([0, 1, 2])
+  })
+})
+
+describe('schema projection', () => {
+  test('records can target a table the same spec creates', () => {
+    const ops: Operation[] = [
+      {
+        op: 'add_table',
+        tableId: 'Tasks',
+        columns: [
+          { colId: 'Title', type: 'Text' },
+          { colId: 'Est', type: 'Numeric' }
+        ]
+      },
+      { op: 'add_records', tableId: 'Tasks', records: [{ Title: 'a', Est: '$5' }] }
+    ]
+    const batches = compileOps(ops, docSchema({}))
+    expect(batches[1]?.actions[0]).toEqual([
+      'BulkAddRecord',
+      'Tasks',
+      [null],
+      { Title: ['a'], Est: ['$5'] }
+    ])
+  })
+
+  test('the projected types still guard: a bad value into a just-created column throws', () => {
+    const ops: Operation[] = [
+      { op: 'add_table', tableId: 'Tasks', columns: [{ colId: 'Est', type: 'Numeric' }] },
+      { op: 'add_records', tableId: 'Tasks', records: [{ Est: 'banana' }] }
+    ]
+    expect(() => compileOps(ops, docSchema({}))).toThrow(/no digits and is not a number/)
+  })
+
+  test('a column added, renamed or removed mid-spec is visible to later ops', () => {
+    const added: Operation[] = [
+      { op: 'add_column', tableId: 'People', column: { colId: 'Age', type: 'Numeric' } },
+      { op: 'add_records', tableId: 'People', records: [{ Age: 3 }] }
+    ]
+    expect(compileOps(added, SCHEMA)[1]?.actions[0]).toEqual([
+      'BulkAddRecord',
+      'People',
+      [null],
+      { Age: [3] }
+    ])
+
+    const renamed: Operation[] = [
+      { op: 'rename_column', tableId: 'People', colId: 'Email', newColId: 'Contact' },
+      { op: 'add_records', tableId: 'People', records: [{ Contact: 'a@x.com' }] }
+    ]
+    expect(compileOps(renamed, SCHEMA)[1]?.actions[0]).toEqual([
+      'BulkAddRecord',
+      'People',
+      [null],
+      { Contact: ['a@x.com'] }
+    ])
+
+    const removed: Operation[] = [
+      { op: 'remove_column', tableId: 'People', colId: 'Email' },
+      { op: 'add_records', tableId: 'People', records: [{ Email: 'a@x.com' }] }
+    ]
+    expect(() => compileOps(removed, SCHEMA)).toThrow(/does not exist in table "People"/)
+  })
+
+  test('a renamed table carries its columns to the new id', () => {
+    const ops: Operation[] = [
+      { op: 'rename_table', tableId: 'People', newTableId: 'Humans' },
+      { op: 'add_records', tableId: 'Humans', records: [{ Email: 'a@x.com' }] },
+      { op: 'add_records', tableId: 'People', records: [{ Email: 'a@x.com' }] }
+    ]
+    expect(() => compileOps(ops, SCHEMA)).toThrow(/operation 2 \(add_records\)/)
+    expect(() => compileOps(ops.slice(0, 2), SCHEMA)).not.toThrow()
+  })
+
+  test('projectSchema carries the projection across a segmented compile', () => {
+    // The orchestrator compiles the runs either side of a pages op separately; without carrying
+    // the projection, the second run would not know about the table the first run creates.
+    const first: Operation[] = [
+      { op: 'add_table', tableId: 'Tasks', columns: [{ colId: 'Title', type: 'Text' }] }
+    ]
+    const second: Operation[] = [{ op: 'add_records', tableId: 'Tasks', records: [{ Title: 'a' }] }]
+    const start = docSchema({})
+    compileOps(first, start)
+    expect(() => compileOps(second, start)).toThrow(/Known tables: \(none\)/)
+
+    const carried = projectSchema(start, first)
+    expect(compileOps(second, carried)[0]?.actions[0]).toEqual([
+      'BulkAddRecord',
+      'Tasks',
+      [null],
+      { Title: ['a'] }
+    ])
+    expect([...start.keys()]).toEqual([])
+  })
+
+  test('the caller’s schema map is never mutated', () => {
+    const schema = docSchema({ People: { Name: 'Text' } })
+    compileOps(
+      [
+        { op: 'add_column', tableId: 'People', column: { colId: 'Age', type: 'Numeric' } },
+        { op: 'add_table', tableId: 'New', columns: [{ colId: 'X', type: 'Text' }] }
+      ],
+      schema
+    )
+    expect([...schema.keys()]).toEqual(['People'])
+    expect([...(schema.get('People') ?? new Map()).keys()]).toEqual(['Name'])
+  })
+})

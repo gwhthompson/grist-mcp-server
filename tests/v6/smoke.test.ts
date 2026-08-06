@@ -4,13 +4,16 @@
  */
 
 import { beforeAll, describe, expect, test } from 'bun:test'
-import { createTestDoc, createTestWorkspace, deleteWorkspace, rest } from './helpers.js'
-import { ensureGrist, type GristEnv } from './preload.js'
+import { type GristEnv, getEnv } from '../../src/env.js'
+import { rest } from '../../src/rest.js'
+import { createTestDoc, createTestWorkspace, deleteWorkspace } from './helpers.js'
+import { ensureGrist } from './preload.js'
 
 let env: GristEnv
 
 beforeAll(async () => {
-  env = await ensureGrist()
+  await ensureGrist()
+  env = getEnv()
 }, 120_000)
 
 describe('v6 harness', () => {

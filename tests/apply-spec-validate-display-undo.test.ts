@@ -322,20 +322,26 @@ describe('mode:"undo"', () => {
     })
     expect(applied.success).toBe(true)
     const token = applied.undoToken as { actionNums: number[]; actionHashes: string[] }
-    expect(token.actionNums.length).toBe(2) // schema batch + data batch, oldest-first
-    expect(await tableIds(docId)).toContain('Undoable')
+    // schema batch + data batch + pristine-Table1 drop (fresh doc), oldest-first
+    expect(token.actionNums.length).toBe(3)
+    expect(applied.message).toContain('stock empty Table1 was removed')
+    expect(await tableIds(docId)).toEqual(['Undoable'])
 
     const undone = await runApplySpec(env, { docId, mode: 'undo', undoToken: token })
     expect(undone.success).toBe(true)
     expect(undone.undoResult?.reverted).toBe(true)
-    expect(await tableIds(docId)).not.toContain('Undoable')
+    // The one-call undo reverts the drop with everything else: Table1 is back.
+    expect(await tableIds(docId)).toEqual(['Table1'])
 
     // The engine verifies every hash: a doctored token is refused, not partially applied.
     expect(
       runApplySpec(env, {
         docId,
         mode: 'undo',
-        undoToken: { actionNums: token.actionNums, actionHashes: ['0'.repeat(64), '0'.repeat(64)] }
+        undoToken: {
+          actionNums: token.actionNums,
+          actionHashes: token.actionHashes.map(() => '0'.repeat(64))
+        }
       })
     ).rejects.toThrow(/Hash mismatch/)
 

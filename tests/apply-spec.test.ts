@@ -500,4 +500,131 @@ describe('pages seam through runApplySpec', () => {
     expect(tables.some((t) => t.id === 'SeamA')).toBe(true)
     expect(tables.some((t) => t.id === 'SeamB')).toBe(true)
   }, 90_000)
+
+  test('set_page joins the same undo bundle: one token restores the page it reconciled', async () => {
+    await createTable(env, docId, 'SeamKeep', textColumns('Name'))
+    await createTable(env, docId, 'SeamDrop', textColumns('Name'))
+    await createTable(env, docId, 'SeamNew', textColumns('Name'))
+
+    /** The page's live widgets, straight from the meta tables — the ground truth for the undo. */
+    const widgetsOn = async (viewRef: number) => {
+      const res = await rest<{ records: Array<{ fields: { id: number; title: string } }> }>(
+        env,
+        'POST',
+        `/docs/${docId}/sql`,
+        {
+          sql: 'SELECT id, title FROM _grist_Views_section WHERE parentId = ? ORDER BY id',
+          args: [viewRef]
+        }
+      )
+      return res.records.map((r) => r.fields)
+    }
+
+    const created = await apply([
+      {
+        op: 'create_page',
+        name: 'SeamSet',
+        widgets: [
+          { tableId: 'SeamKeep', title: 'Keep' },
+          { tableId: 'SeamDrop', title: 'Drop' }
+        ]
+      }
+    ])
+    const viewRef = created.applied?.find((s) => s.resolvedViewRef)?.resolvedViewRef as number
+    const before = await widgetsOn(viewRef)
+    expect(before).toHaveLength(2)
+
+    // One reconcile: rename the page, retitle one widget, drop another, add a third.
+    const reconciled = await apply([
+      {
+        op: 'set_page',
+        viewRef,
+        name: 'SeamSetReconciled',
+        widgets: [
+          { sectionRef: before[0]?.id as number, tableId: 'SeamKeep', title: 'Kept' },
+          { tableId: 'SeamNew' }
+        ]
+      }
+    ])
+    expect(reconciled.success).toBe(true)
+    const step = reconciled.applied?.[0]
+    expect(step?.op).toBe('set_page')
+    expect(step?.summary).toMatch(/1 widget\(s\) added, 1 changed, 1 removed/)
+    expect(step?.resolvedSectionRefs).toHaveLength(2)
+
+    const after = await widgetsOn(viewRef)
+    expect(after.map((w) => w.title)).toEqual(['Kept', ''])
+    expect(after.some((w) => w.id === before[1]?.id)).toBe(false)
+
+    // The reconcile spans two applies (mint, then the atomic batch); both must be in the token.
+    const token = reconciled.undoToken as { actionNums: number[]; actionHashes: string[] }
+    expect(token.actionNums.length).toBeGreaterThanOrEqual(2)
+
+    const undone = await runApplySpec(env, { docId, mode: 'undo', undoToken: token })
+    expect(undone.success).toBe(true)
+    expect(await pagesNamed('SeamSetReconciled')).toEqual([])
+    expect(await pagesNamed('SeamSet')).toHaveLength(1)
+    expect(await widgetsOn(viewRef)).toEqual(before)
+  }, 120_000)
+})
+
+describe('pristine-Table1 auto-drop', () => {
+  async function tableIds(dId: string): Promise<string[]> {
+    const { tables } = await rest<{ tables: Array<{ id: string }> }>(
+      env,
+      'GET',
+      `/docs/${dId}/tables`
+    )
+    return tables.map((t) => t.id).sort()
+  }
+
+  test('first add_table on a fresh doc drops the stock Table1, undoably', async () => {
+    const fresh = await createTestDoc(env, wsId, 'T1Drop')
+    const r = await runApplySpec(env, {
+      docId: fresh,
+      operations: [{ op: 'add_table', tableId: 'Real', columns: [{ colId: 'Name', type: 'Text' }] }]
+    })
+    expect(r.success).toBe(true)
+    expect(r.message).toContain('stock empty Table1 was removed')
+    expect(await tableIds(fresh)).toEqual(['Real'])
+
+    const undone = await runApplySpec(env, { docId: fresh, mode: 'undo', undoToken: r.undoToken })
+    expect(undone.success).toBe(true)
+    expect(await tableIds(fresh)).toEqual(['Table1'])
+  }, 60_000)
+
+  test('a touched Table1 (any record) is never dropped', async () => {
+    const fresh = await createTestDoc(env, wsId, 'T1Keep')
+    await addRecords(env, fresh, 'Table1', [{ A: 'kept' }])
+    const r = await runApplySpec(env, {
+      docId: fresh,
+      operations: [{ op: 'add_table', tableId: 'Real', columns: [{ colId: 'Name', type: 'Text' }] }]
+    })
+    expect(r.success).toBe(true)
+    expect(r.message).not.toContain('Table1')
+    expect(await tableIds(fresh)).toEqual(['Real', 'Table1'])
+  }, 60_000)
+
+  test('a spec that references Table1 keeps it (conservative scan)', async () => {
+    const fresh = await createTestDoc(env, wsId, 'T1Ref')
+    const r = await runApplySpec(env, {
+      docId: fresh,
+      operations: [
+        { op: 'add_table', tableId: 'Real', columns: [{ colId: 'Name', type: 'Text' }] },
+        { op: 'add_records', tableId: 'Table1', records: [{ A: 1 }] }
+      ]
+    })
+    expect(r.success).toBe(true)
+    expect(await tableIds(fresh)).toEqual(['Real', 'Table1'])
+  }, 60_000)
+
+  test('a spec that creates no table never drops anything', async () => {
+    const fresh = await createTestDoc(env, wsId, 'T1NoAdd')
+    const r = await runApplySpec(env, {
+      docId: fresh,
+      operations: [{ op: 'add_records', tableId: 'Table1', records: [{ A: 1 }] }]
+    })
+    expect(r.success).toBe(true)
+    expect(await tableIds(fresh)).toEqual(['Table1'])
+  }, 60_000)
 })

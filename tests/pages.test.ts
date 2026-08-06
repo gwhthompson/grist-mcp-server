@@ -1,16 +1,27 @@
 /**
- * Live pages-lane tests (step 4a) — src/tools/pages.ts against Docker Grist
- * 1.7.14. The nine v5 pages-ops anchors, ported onto the direct lane:
+ * Live pages-lane tests — src/tools/pages.ts against Docker Grist 1.7.14.
  * executePagesOp is driven with a real DocHandle and a recording applier,
- * exactly as the apply-spec orchestrator will drive it.
+ * exactly as the apply-spec orchestrator drives it.
  *
  * The recorder is the point: every write MUST arrive through it, which the undo
  * test proves — replaying the recorded {actionNum, actionHash} pairs backwards
  * has to erase the whole page, so a write that bypassed `apply` would survive.
+ *
+ * Three wire facts are regression-locked here, because the engine will not do
+ * any of them for us (.claude/research/pages-phase-a-probes.md):
+ *   - P-P2: removing a section leaves layoutSpec STALE. A set_page removal that
+ *     forgot to rewrite it would leave a leaf pointing at a dead section.
+ *   - P-P1: parentKey is mutable, so a widget type change is an in-place update
+ *     and the sectionRef survives it.
+ *   - Section-removal link cascade (probed 2026-08-06): the engine DOES reset a
+ *     dangling linkSrcSectionRef to 0, which is why set_page does not clear it.
+ *
+ * tests/pages-diff.test.ts owns the pure matching rules; this file owns the wire.
  */
 
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { type GristEnv, getEnv } from '../src/env.js'
+import { rest } from '../src/rest.js'
 import { executePagesOp, type PagesOperation, type PagesOpResult } from '../src/tools/pages.js'
 import { type ApplyResult, type DocHandle, WsConnection } from '../src/ws.js'
 import {
@@ -30,13 +41,36 @@ let doc: DocHandle
 let wsId: number
 let docId: string
 
+const refCol = (id: string, target: string) => ({
+  id,
+  fields: { type: `Ref:${target}`, label: id }
+})
+
 beforeAll(async () => {
   await ensureGrist()
   env = getEnv()
   wsId = await createTestWorkspace(env, 'WsPages')
   docId = await createTestDoc(env, wsId)
+
   await createTable(env, docId, 'People', textColumns('Name', 'Email'))
-  await createTable(env, docId, 'Deals', textColumns('Title', 'Stage'))
+  // Deals.Owner is the ONE Ref:People column — the unambiguous linkTo case.
+  await createTable(env, docId, 'Deals', [
+    ...textColumns('Title', 'Stage'),
+    refCol('Owner', 'People')
+  ])
+  // Tasks has TWO, so linking Tasks → People must demand linkVia.
+  await createTable(env, docId, 'Tasks', [
+    ...textColumns('Label'),
+    refCol('Owner', 'People'),
+    refCol('Reviewer', 'People')
+  ])
+  // Notes has none, so linking Notes → anything must say so.
+  await createTable(env, docId, 'Notes', textColumns('Body'))
+  // Closes a People ⇄ Deals reference loop, which is what makes a link CYCLE expressible.
+  await rest(env, 'POST', `/docs/${docId}/tables/People/columns`, {
+    columns: [refCol('TopDeal', 'Deals')]
+  })
+
   await addRecords(env, docId, 'People', [
     { Name: 'Alice', Email: 'a@x.com' },
     { Name: 'Bob', Email: 'b@x.com' }
@@ -81,19 +115,45 @@ async function metaRows(tableId: string): Promise<Array<Record<string, unknown>>
   })
 }
 
+interface Box {
+  leaf?: number
+  size?: number
+  children?: Box[]
+}
+
 const pageRow = async (viewRef: number) =>
   (await metaRows('_grist_Views')).find((v) => v.id === viewRef)
 
 const sectionsOf = async (viewRef: number) =>
   (await metaRows('_grist_Views_section')).filter((s) => s.parentId === viewRef)
 
+/** The page's live sectionRefs, ascending — the order-free "which widgets are on it" check. */
+const sectionIdsOf = async (viewRef: number) =>
+  (await sectionsOf(viewRef)).map((s) => s.id as number).sort((a, b) => a - b)
+
+const ascending = (refs: readonly number[]) => [...refs].sort((a, b) => a - b)
+
+const sectionRow = async (sectionRef: number) =>
+  (await metaRows('_grist_Views_section')).find((s) => s.id === sectionRef)
+
 const tableIds = async () => (await metaRows('_grist_Tables')).map((t) => String(t.tableId)).sort()
 
 const layoutOf = async (viewRef: number) =>
-  JSON.parse(String((await pageRow(viewRef))?.layoutSpec ?? '{}')) as {
-    leaf?: number
-    children?: Array<{ leaf?: number; children?: Array<{ leaf?: number }> }>
-  }
+  JSON.parse(String((await pageRow(viewRef))?.layoutSpec ?? '{}')) as Box
+
+/** Every leaf in a box tree, depth-first — what actually renders on the page. */
+function leaves(box: Box): number[] {
+  if (box.leaf !== undefined) return [box.leaf]
+  return (box.children ?? []).flatMap(leaves)
+}
+
+async function colRefOf(tableId: string, colId: string): Promise<number> {
+  const tableRef = (await metaRows('_grist_Tables')).find((t) => t.tableId === tableId)?.id
+  const column = (await metaRows('_grist_Tables_column')).find(
+    (c) => c.parentId === tableRef && c.colId === colId
+  )
+  return column?.id as number
+}
 
 /** create_page, returning the refs the later ops need. */
 async function createPage(op: Omit<Extract<PagesOperation, { op: 'create_page' }>, 'op'>) {
@@ -131,7 +191,7 @@ describe('create_page', () => {
     expect(section?.title).toBe('Everyone')
 
     // The section must appear in the box tree, else the widget would not render.
-    expect(JSON.stringify(await layoutOf(viewRef))).toContain(`"leaf":${refs[0]}`)
+    expect(leaves(await layoutOf(viewRef))).toEqual(refs)
 
     // No stray table auto-created by a 0/NaN tableRef.
     expect(await tableIds()).toEqual(before)
@@ -182,6 +242,23 @@ describe('create_page', () => {
     expect(byRef.map((s) => s?.title)).toEqual(['', '', '', ''])
   }, 60_000)
 
+  test('size weights ride into the box tree, on rows and on columns alike', async () => {
+    const { viewRef, refs } = await createPage({
+      name: 'Weighted',
+      widgets: [{ tableId: 'People' }, { tableId: 'Deals' }, { tableId: 'Notes' }],
+      layout: [
+        { columns: [0, 1], sizes: [2, 1] },
+        { widget: 2, size: 3 }
+      ]
+    })
+    const spec = await layoutOf(viewRef)
+    expect(spec.children?.[0]?.children).toEqual([
+      { leaf: refs[0] as number, size: 2 },
+      { leaf: refs[1] as number, size: 1 }
+    ])
+    expect(spec.children?.[1]).toEqual({ leaf: refs[2] as number, size: 3 })
+  }, 60_000)
+
   test('an empty widgets list is a clear, actionable error (not a crash)', async () => {
     const err = await failure({ op: 'create_page', name: 'Empty', widgets: [] })
     expect(err.message).toMatch(/at least one widget/)
@@ -217,7 +294,7 @@ describe('create_page', () => {
     expect((await metaRows('_grist_Views')).length).toBe(pagesBefore)
   }, 60_000)
 
-  test('a layout that orphans or out-of-ranges a widget is rejected before writing', async () => {
+  test('a layout that orphans, duplicates, out-of-ranges or mis-sizes a widget is rejected before writing', async () => {
     const pagesBefore = (await metaRows('_grist_Views')).length
 
     const orphan = await failure({
@@ -236,73 +313,457 @@ describe('create_page', () => {
     })
     expect(oob.message).toMatch(/only 1 widget/)
 
+    const dup = await failure({
+      op: 'create_page',
+      name: 'BadLayout3',
+      widgets: [{ tableId: 'People' }, { tableId: 'Deals' }],
+      layout: [{ columns: [0, 1] }, { widget: 1 }]
+    })
+    expect(dup.message).toMatch(/more than once/)
+
+    const sizes = await failure({
+      op: 'create_page',
+      name: 'BadLayout4',
+      widgets: [{ tableId: 'People' }, { tableId: 'Deals' }],
+      layout: [{ columns: [0, 1], sizes: [1] }]
+    })
+    expect(sizes.message).toMatch(/2 column\(s\) but 1 size\(s\)/)
+
     expect((await metaRows('_grist_Views')).length).toBe(pagesBefore)
   }, 60_000)
 })
 
-describe('set_layout', () => {
-  test('round-trips a rearranged box, and refuses to orphan, duplicate or invent a section', async () => {
+describe('widget links', () => {
+  test('linkTo wires the child to the source section through its one Ref column (P-L1)', async () => {
     const { viewRef, refs } = await createPage({
-      name: 'Reorder',
+      name: 'Linked',
       widgets: [
-        { tableId: 'People', widgetType: 'grid' },
-        { tableId: 'Deals', widgetType: 'grid' }
+        { tableId: 'People', title: 'Who' },
+        { tableId: 'Deals', linkTo: 0 }
       ]
     })
+    const child = (await sectionsOf(viewRef)).find((s) => s.id === refs[1])
+    expect(child?.linkSrcSectionRef).toBe(refs[0] as number)
+    expect(child?.linkSrcColRef).toBe(0)
+    expect(child?.linkTargetColRef).toBe(await colRefOf('Deals', 'Owner'))
 
-    const { applies } = await run({
-      op: 'set_layout',
-      viewRef,
-      layout: [{ widget: refs[1] as number }, { widget: refs[0] as number }]
+    // The source itself is left unlinked — linking is one-directional.
+    const source = (await sectionsOf(viewRef)).find((s) => s.id === refs[0])
+    expect(source?.linkSrcSectionRef).toBe(0)
+  }, 60_000)
+
+  test('a forward reference resolves — widget 0 may link to a widget minted after it', async () => {
+    const { viewRef, refs } = await createPage({
+      name: 'Forward',
+      widgets: [{ tableId: 'Deals', linkTo: 1 }, { tableId: 'People' }]
     })
+    const child = (await sectionsOf(viewRef)).find((s) => s.id === refs[0])
+    expect(child?.linkSrcSectionRef).toBe(refs[1] as number)
+  }, 60_000)
+
+  test('linkVia picks between several qualifying Ref columns, and its absence is an error listing them', async () => {
+    const ambiguous = await failure({
+      op: 'create_page',
+      name: 'Ambiguous',
+      widgets: [{ tableId: 'People' }, { tableId: 'Tasks', linkTo: 0 }]
+    })
+    expect(ambiguous.message).toMatch(/through 2 different columns \(Owner, Reviewer\)/)
+    expect(ambiguous.message).toMatch(/Set linkVia/)
+
+    const { viewRef, refs } = await createPage({
+      name: 'Via',
+      widgets: [{ tableId: 'People' }, { tableId: 'Tasks', linkTo: 0, linkVia: 'Reviewer' }]
+    })
+    const child = (await sectionsOf(viewRef)).find((s) => s.id === refs[1])
+    expect(child?.linkTargetColRef).toBe(await colRefOf('Tasks', 'Reviewer'))
+  }, 60_000)
+
+  test('a table with no Ref column to the source says so, and says how to fix it', async () => {
+    const err = await failure({
+      op: 'create_page',
+      name: 'NoRef',
+      widgets: [{ tableId: 'People' }, { tableId: 'Notes', linkTo: 0 }]
+    })
+    expect(err.message).toMatch(/Notes has no Ref:People column to filter by/)
+    expect(err.message).toMatch(/add_column/)
+  }, 60_000)
+
+  test('a linkVia naming a column that is not a Ref to the source is rejected', async () => {
+    const err = await failure({
+      op: 'create_page',
+      name: 'BadVia',
+      widgets: [{ tableId: 'People' }, { tableId: 'Deals', linkTo: 0, linkVia: 'Stage' }]
+    })
+    expect(err.message).toMatch(/Deals\.Stage is not a Ref:People column/)
+    expect(err.message).toMatch(/Owner/)
+  }, 60_000)
+
+  test('self-links, cycles, out-of-range indexes and a lone linkVia are all refused before writing', async () => {
+    const pagesBefore = (await metaRows('_grist_Views')).length
+
+    const self = await failure({
+      op: 'create_page',
+      name: 'Self',
+      widgets: [{ tableId: 'Deals', linkTo: 0 }]
+    })
+    expect(self.message).toMatch(/links to itself/)
+
+    // People.TopDeal ↔ Deals.Owner close the reference loop, so both halves resolve and only
+    // the cycle check can catch this.
+    const cycle = await failure({
+      op: 'create_page',
+      name: 'Cycle',
+      widgets: [
+        { tableId: 'People', linkTo: 1 },
+        { tableId: 'Deals', linkTo: 0 }
+      ]
+    })
+    expect(cycle.message).toMatch(/is circular/)
+
+    const oob = await failure({
+      op: 'create_page',
+      name: 'OobLink',
+      widgets: [{ tableId: 'People' }, { tableId: 'Deals', linkTo: 7 }]
+    })
+    expect(oob.message).toMatch(/only 2 widget\(s\)/)
+
+    const lonely = await failure({
+      op: 'create_page',
+      name: 'LoneVia',
+      widgets: [{ tableId: 'People' }, { tableId: 'Deals', linkVia: 'Owner' }]
+    })
+    expect(lonely.message).toMatch(/linkVia "Owner" without linkTo/)
+
+    expect((await metaRows('_grist_Views')).length).toBe(pagesBefore)
+  }, 60_000)
+})
+
+describe('set_page — rename', () => {
+  test('{viewRef, name} is a pure rename: one apply, widgets and layout untouched', async () => {
+    const { viewRef, refs } = await createPage({
+      name: 'OldName',
+      widgets: [{ tableId: 'People', title: 'Keep me' }, { tableId: 'Deals' }],
+      layout: [{ columns: [0, 1] }]
+    })
+    const layoutBefore = await layoutOf(viewRef)
+
+    const { result, applies } = await run({ op: 'set_page', viewRef, name: 'NewName' })
     expect(applies).toHaveLength(1)
-    expect((await layoutOf(viewRef)).children?.map((c) => c.leaf)).toEqual([refs[1], refs[0]])
+    expect((await pageRow(viewRef))?.name).toBe('NewName')
+    expect(result.resolvedSectionRefs).toEqual(ascending(refs))
 
-    // Omitting a section would orphan its widget.
-    const orphan = await failure({
-      op: 'set_layout',
-      viewRef,
-      layout: [{ widget: refs[0] as number }]
-    })
-    expect(orphan.message).toMatch(/omits sectionRef/)
+    expect((await sectionsOf(viewRef)).map((s) => s.id)).toHaveLength(2)
+    expect((await sectionRow(refs[0] as number))?.title).toBe('Keep me')
+    expect(await layoutOf(viewRef)).toEqual(layoutBefore)
+  }, 60_000)
 
-    // A section that is not on this page.
-    const bogus = await failure({
-      op: 'set_layout',
-      viewRef,
-      layout: [{ widget: refs[0] as number }, { widget: 999999 }]
-    })
-    expect(bogus.message).toMatch(/not on page/)
-
-    // The same section twice.
-    const dup = await failure({
-      op: 'set_layout',
-      viewRef,
-      layout: [{ widget: refs[0] as number }, { widget: refs[0] as number }]
-    })
-    expect(dup.message).toMatch(/more than once/)
-
-    // Rejections wrote nothing: the round-tripped order still stands.
-    expect((await layoutOf(viewRef)).children?.map((c) => c.leaf)).toEqual([refs[1], refs[0]])
+  test('renaming to the name it already has writes nothing', async () => {
+    const { viewRef } = await createPage({ name: 'Same', widgets: [{ tableId: 'People' }] })
+    const { applies } = await run({ op: 'set_page', viewRef, name: 'Same' })
+    expect(applies).toHaveLength(0)
   }, 60_000)
 
   test('an unknown viewRef is rejected, naming the pages that do exist', async () => {
     const { viewRef } = await createPage({ name: 'Exists', widgets: [{ tableId: 'People' }] })
-    const err = await failure({ op: 'set_layout', viewRef: 999999, layout: [{ widget: 1 }] })
-    expect(err.message).toMatch(/page 999999 has no widgets \(or does not exist\)/)
+    const err = await failure({ op: 'set_page', viewRef: 999999, name: 'Nope' })
+    expect(err.message).toMatch(/page 999999 does not exist/)
     expect(err.message).toMatch(new RegExp(`${viewRef} \\("Exists"\\)`))
+  }, 60_000)
+
+  test('an op that changes nothing at all is refused rather than silently doing nothing', async () => {
+    const { viewRef } = await createPage({ name: 'Idle', widgets: [{ tableId: 'People' }] })
+    const err = await failure({ op: 'set_page', viewRef })
+    expect(err.message).toMatch(/nothing to change on page/)
   }, 60_000)
 })
 
-describe('rename_page / remove_page', () => {
-  test('rename_page changes the page name', async () => {
-    const { viewRef } = await createPage({ name: 'OldName', widgets: [{ tableId: 'People' }] })
-    const { applies } = await run({ op: 'rename_page', viewRef, name: 'NewName' })
+describe('set_page — widget reconcile', () => {
+  test('retitles a widget by sectionRef, and a faithful re-declaration writes nothing', async () => {
+    const { viewRef, refs } = await createPage({
+      name: 'Retitle',
+      widgets: [{ tableId: 'People', title: 'Before' }, { tableId: 'Deals' }]
+    })
+
+    const { result, applies } = await run({
+      op: 'set_page',
+      viewRef,
+      widgets: [
+        { sectionRef: refs[0] as number, tableId: 'People', title: 'After' },
+        { sectionRef: refs[1] as number, tableId: 'Deals' }
+      ]
+    })
     expect(applies).toHaveLength(1)
-    expect((await pageRow(viewRef))?.name).toBe('NewName')
+    expect(result.changed).toEqual({ created: 0, updated: 1, removed: 0 })
+    expect(result.resolvedSectionRefs).toEqual(refs)
+    expect((await sectionRow(refs[0] as number))?.title).toBe('After')
+    // The untouched widget keeps the engine default, not a blanked-out value.
+    expect((await sectionRow(refs[1] as number))?.title).toBe('')
+
+    const again = await run({
+      op: 'set_page',
+      viewRef,
+      widgets: [
+        { sectionRef: refs[0] as number, tableId: 'People', title: 'After' },
+        { sectionRef: refs[1] as number, tableId: 'Deals' }
+      ]
+    })
+    expect(again.applies).toHaveLength(0)
+    expect(again.result.changed).toEqual({ created: 0, updated: 0, removed: 0 })
   }, 60_000)
 
-  test('remove_page cascades the whole view but leaves the underlying data table intact', async () => {
+  test('adds a widget: the existing arrangement survives and the new one is appended', async () => {
+    const { viewRef, refs } = await createPage({
+      name: 'Grow',
+      widgets: [{ tableId: 'People' }, { tableId: 'Deals' }],
+      layout: [{ columns: [0, 1] }]
+    })
+
+    const { result } = await run({
+      op: 'set_page',
+      viewRef,
+      widgets: [
+        { sectionRef: refs[0] as number, tableId: 'People' },
+        { sectionRef: refs[1] as number, tableId: 'Deals' },
+        { tableId: 'Notes', title: 'Scratch' }
+      ]
+    })
+    const added = (result.resolvedSectionRefs as number[])[2] as number
+    expect(result.changed).toEqual({ created: 1, updated: 0, removed: 0 })
+    expect(added).toBeGreaterThan(0)
+
+    const spec = await layoutOf(viewRef)
+    // The side-by-side row is preserved verbatim; the newcomer becomes a full-width row.
+    expect(spec.children?.[0]?.children?.map((c) => c.leaf)).toEqual([refs[0], refs[1]])
+    expect(spec.children?.[1]).toEqual({ leaf: added })
+    expect((await sectionRow(added))?.title).toBe('Scratch')
+    expect(await sectionIdsOf(viewRef)).toEqual(ascending([...refs, added]))
+  }, 60_000)
+
+  test('removes an undeclared widget: fields cascade AND the stale layout leaf is rewritten (P-P2)', async () => {
+    const { viewRef, refs } = await createPage({
+      name: 'Shrink',
+      widgets: [{ tableId: 'People' }, { tableId: 'Deals' }, { tableId: 'Notes' }]
+    })
+    const doomed = refs[1] as number
+    expect(
+      (await metaRows('_grist_Views_section_field')).filter((f) => f.parentId === doomed).length
+    ).toBeGreaterThan(0)
+
+    const { result } = await run({
+      op: 'set_page',
+      viewRef,
+      widgets: [
+        { sectionRef: refs[0] as number, tableId: 'People' },
+        { sectionRef: refs[2] as number, tableId: 'Notes' }
+      ]
+    })
+    expect(result.changed).toEqual({ created: 0, updated: 0, removed: 1 })
+
+    expect((await sectionsOf(viewRef)).map((s) => s.id)).toEqual([refs[0], refs[2]])
+    // The engine cascades the section's fields…
+    expect(
+      (await metaRows('_grist_Views_section_field')).filter((f) => f.parentId === doomed)
+    ).toHaveLength(0)
+    // …but NOT its layout leaf, which is the whole reason set_page rewrites layoutSpec.
+    expect(leaves(await layoutOf(viewRef))).toEqual([refs[0] as number, refs[2] as number])
+  }, 60_000)
+
+  test('changes a widget type in place — same sectionRef, new parentKey (P-P1)', async () => {
+    const { viewRef, refs } = await createPage({
+      name: 'Retype',
+      widgets: [{ tableId: 'People', widgetType: 'grid' }]
+    })
+    const { result } = await run({
+      op: 'set_page',
+      viewRef,
+      widgets: [{ sectionRef: refs[0] as number, tableId: 'People', widgetType: 'card' }]
+    })
+    expect(result.changed).toEqual({ created: 0, updated: 1, removed: 0 })
+    expect(result.resolvedSectionRefs).toEqual(refs)
+    expect((await sectionRow(refs[0] as number))?.parentKey).toBe('single')
+    // No remove/re-add: the widget kept its identity, so the layout never had to move.
+    expect(leaves(await layoutOf(viewRef))).toEqual(refs)
+  }, 60_000)
+
+  test('add, remove and retitle land together in one reconcile', async () => {
+    const { viewRef, refs } = await createPage({
+      name: 'Reconcile',
+      widgets: [{ tableId: 'People', title: 'Old' }, { tableId: 'Deals' }]
+    })
+
+    const { result, applies } = await run({
+      op: 'set_page',
+      viewRef,
+      name: 'Reconciled',
+      widgets: [
+        { sectionRef: refs[0] as number, tableId: 'People', title: 'New' },
+        { tableId: 'Tasks', widgetType: 'card_list' }
+      ]
+    })
+    // One apply to mint the newcomer, one for everything else.
+    expect(applies).toHaveLength(2)
+    expect(result.changed).toEqual({ created: 1, updated: 1, removed: 1 })
+
+    const final = result.resolvedSectionRefs as number[]
+    expect((await pageRow(viewRef))?.name).toBe('Reconciled')
+    expect((await sectionRow(refs[0] as number))?.title).toBe('New')
+    expect((await sectionRow(final[1] as number))?.parentKey).toBe('detail')
+    expect(await sectionIdsOf(viewRef)).toEqual(ascending(final))
+    expect(leaves(await layoutOf(viewRef))).toEqual(final)
+  }, 60_000)
+
+  test('matches by tableId when no sectionRef is given, and rejects the ambiguous case', async () => {
+    const { viewRef, refs } = await createPage({
+      name: 'ByTable',
+      widgets: [{ tableId: 'People', title: 'P' }, { tableId: 'Deals' }]
+    })
+
+    // Declaration order against the live sections: Deals first, People second.
+    const { result } = await run({
+      op: 'set_page',
+      viewRef,
+      widgets: [
+        { tableId: 'Deals', title: 'D2' },
+        { tableId: 'People', title: 'P2' }
+      ]
+    })
+    expect(result.changed).toEqual({ created: 0, updated: 2, removed: 0 })
+    expect(result.resolvedSectionRefs).toEqual([refs[1] as number, refs[0] as number])
+    expect((await sectionRow(refs[1] as number))?.title).toBe('D2')
+
+    const err = await failure({
+      op: 'set_page',
+      viewRef,
+      widgets: [{ tableId: 'People' }, { tableId: 'People' }, { tableId: 'Deals' }]
+    })
+    expect(err.message).toMatch(/ambiguous/)
+  }, 60_000)
+
+  test('an empty widget set is refused and points at remove_page, layout or not', async () => {
+    const { viewRef, refs } = await createPage({ name: 'Keepme', widgets: [{ tableId: 'People' }] })
+    const err = await failure({ op: 'set_page', viewRef, widgets: [] })
+    expect(err.message).toMatch(new RegExp(`op:"remove_page", viewRef:${viewRef}`))
+
+    // A layout alongside it must not shadow the useful error with an index complaint.
+    const withLayout = await failure({
+      op: 'set_page',
+      viewRef,
+      widgets: [],
+      layout: [{ widget: 0 }]
+    })
+    expect(withLayout.message).toMatch(/remove_page/)
+
+    // Refusing wrote nothing: the page still has its widget.
+    expect((await sectionsOf(viewRef)).map((s) => s.id)).toEqual(refs)
+  }, 60_000)
+
+  test('a sectionRef from another page is refused, naming this page’s widgets', async () => {
+    const other = await createPage({ name: 'Other', widgets: [{ tableId: 'Deals' }] })
+    const { viewRef } = await createPage({ name: 'Mine', widgets: [{ tableId: 'People' }] })
+    const err = await failure({
+      op: 'set_page',
+      viewRef,
+      widgets: [{ sectionRef: other.refs[0] as number, tableId: 'Deals' }]
+    })
+    expect(err.message).toMatch(new RegExp(`sectionRef ${other.refs[0]}, which is not a widget`))
+    expect(err.message).toMatch(/People/)
+  }, 60_000)
+})
+
+describe('set_page — layout and links', () => {
+  test('layout leaves are widget INDEXES, and the bad shapes are refused before writing', async () => {
+    const { viewRef, refs } = await createPage({
+      name: 'Rearrange',
+      widgets: [{ tableId: 'People' }, { tableId: 'Deals' }]
+    })
+    const declared = [
+      { sectionRef: refs[1] as number, tableId: 'Deals' },
+      { sectionRef: refs[0] as number, tableId: 'People' }
+    ]
+
+    const { applies } = await run({
+      op: 'set_page',
+      viewRef,
+      widgets: declared,
+      layout: [{ widget: 0 }, { widget: 1 }]
+    })
+    expect(applies).toHaveLength(1)
+    expect(leaves(await layoutOf(viewRef))).toEqual([refs[1] as number, refs[0] as number])
+
+    const orphan = await failure({
+      op: 'set_page',
+      viewRef,
+      widgets: declared,
+      layout: [{ widget: 0 }]
+    })
+    expect(orphan.message).toMatch(/set_page layout omits widget index 1/)
+
+    const dup = await failure({
+      op: 'set_page',
+      viewRef,
+      widgets: declared,
+      layout: [{ widget: 0 }, { widget: 0 }]
+    })
+    expect(dup.message).toMatch(/more than once/)
+
+    const oob = await failure({
+      op: 'set_page',
+      viewRef,
+      widgets: declared,
+      layout: [{ columns: [0, 9] }]
+    })
+    expect(oob.message).toMatch(/only 2 widget\(s\)/)
+
+    const bare = await failure({ op: 'set_page', viewRef, layout: [{ widget: 0 }] })
+    expect(bare.message).toMatch(/needs "widgets" beside it/)
+
+    // Every rejection wrote nothing: the round-tripped order still stands.
+    expect(leaves(await layoutOf(viewRef))).toEqual([refs[1] as number, refs[0] as number])
+  }, 60_000)
+
+  test('links can be added to, and cleared from, live widgets', async () => {
+    const { viewRef, refs } = await createPage({
+      name: 'Relink',
+      widgets: [{ tableId: 'People' }, { tableId: 'Deals' }]
+    })
+    const source = { sectionRef: refs[0] as number, tableId: 'People' }
+    const child = { sectionRef: refs[1] as number, tableId: 'Deals' }
+
+    await run({ op: 'set_page', viewRef, widgets: [source, { ...child, linkTo: 0 }] })
+    expect((await sectionRow(refs[1] as number))?.linkSrcSectionRef).toBe(refs[0] as number)
+
+    // Re-declaring the same link is a no-op; only linkTo:null takes it off.
+    const noop = await run({ op: 'set_page', viewRef, widgets: [source, { ...child, linkTo: 0 }] })
+    expect(noop.applies).toHaveLength(0)
+
+    await run({ op: 'set_page', viewRef, widgets: [source, { ...child, linkTo: null }] })
+    expect((await sectionRow(refs[1] as number))?.linkSrcSectionRef).toBe(0)
+  }, 60_000)
+
+  test('removing a link SOURCE leaves no dangling link — the engine cascade does it for us', async () => {
+    const { viewRef, refs } = await createPage({
+      name: 'Dangle',
+      widgets: [{ tableId: 'People' }, { tableId: 'Deals', linkTo: 0 }]
+    })
+    expect((await sectionRow(refs[1] as number))?.linkSrcSectionRef).toBe(refs[0] as number)
+
+    // Drop the People widget the Deals widget was filtering by.
+    await run({
+      op: 'set_page',
+      viewRef,
+      widgets: [{ sectionRef: refs[1] as number, tableId: 'Deals' }]
+    })
+
+    const survivor = await sectionRow(refs[1] as number)
+    expect(survivor).toBeDefined()
+    // Probed on 1.7.14: the engine resets the dangling source ref itself, so set_page does not.
+    expect(survivor?.linkSrcSectionRef).toBe(0)
+    expect(leaves(await layoutOf(viewRef))).toEqual([refs[1] as number])
+  }, 60_000)
+})
+
+describe('remove_page', () => {
+  test('cascades the whole view but leaves the underlying data table intact', async () => {
     const { viewRef } = await createPage({
       name: 'Disposable',
       widgets: [{ tableId: 'People' }, { tableId: 'Deals' }]
@@ -344,5 +805,42 @@ describe('undo integrity', () => {
     expect(undone.isModification).toBe(true)
     expect(await pageRow(viewRef)).toBeUndefined()
     expect(await sectionsOf(viewRef)).toHaveLength(0)
+  }, 60_000)
+
+  test('a set_page reconcile reverts as one token, restoring the widget it removed', async () => {
+    const { viewRef, refs } = await createPage({
+      name: 'UndoSet',
+      widgets: [{ tableId: 'People', title: 'Original' }, { tableId: 'Deals' }]
+    })
+
+    await doc.startBundle()
+    let reconciled: { result: PagesOpResult; applies: ApplyResult[] }
+    try {
+      reconciled = await run({
+        op: 'set_page',
+        viewRef,
+        name: 'UndoSetChanged',
+        widgets: [
+          { sectionRef: refs[0] as number, tableId: 'People', title: 'Changed' },
+          { tableId: 'Notes' }
+        ]
+      })
+    } finally {
+      await doc.stopBundle()
+    }
+    expect(reconciled.result.changed).toEqual({ created: 1, updated: 1, removed: 1 })
+    expect((await sectionsOf(viewRef)).map((s) => s.id)).not.toContain(refs[1] as number)
+
+    await doc.applyUserActionsById(
+      reconciled.applies.map((a) => a.actionNum),
+      reconciled.applies.map((a) => a.actionHash as string),
+      true
+    )
+
+    expect((await pageRow(viewRef))?.name).toBe('UndoSet')
+    expect((await sectionRow(refs[0] as number))?.title).toBe('Original')
+    // The removed widget is back, and the minted one is gone.
+    expect(await sectionIdsOf(viewRef)).toEqual(ascending(refs))
+    expect(leaves(await layoutOf(viewRef)).sort((a, b) => a - b)).toEqual(ascending(refs))
   }, 60_000)
 })

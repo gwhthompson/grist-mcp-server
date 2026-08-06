@@ -149,6 +149,17 @@ beforeAll(async () => {
       doc,
       apply
     )
+    // A cursor-linked pair: Orders.Contact is the only Ref:Contacts column, so linkTo needs
+    // no linkVia — but includePages must report the resolved colId back as one.
+    await executePagesOp(
+      {
+        op: 'create_page',
+        name: 'Linked',
+        widgets: [{ tableId: 'Contacts' }, { tableId: 'Orders', linkTo: 0 }]
+      },
+      doc,
+      apply
+    )
   } finally {
     conn.close()
   }
@@ -232,7 +243,8 @@ describe('includePages', () => {
       'Orders',
       'Sales',
       'Team',
-      'Dashboard'
+      'Dashboard',
+      'Linked'
     ])
     expect(result.message).toContain(`${pages.length} page(s)`)
 
@@ -304,11 +316,29 @@ describe('includePages', () => {
     expect(result.python).toContain('class _Summary:')
   }, 30_000)
 
-  test('its ids drive grist_apply_spec layout ops verbatim', async () => {
+  test('reports the cursor link a widget filters by, in set_page’s own vocabulary', async () => {
+    const result = await getSchema(env, { docId, includePages: true })
+    const linked = result.pages?.find((p) => p.name === 'Linked')
+    expect(linked?.widgets).toHaveLength(2)
+
+    // The source widget is unlinked, so it carries neither key at all.
+    expect(linked?.widgets[0]).not.toHaveProperty('linkedTo')
+    expect(linked?.widgets[0]).not.toHaveProperty('linkVia')
+    // The child names the section it follows and the Ref column the link travels through —
+    // exactly what set_page's linkTo/linkVia take back.
+    expect(linked?.widgets[1]?.linkedTo).toBe(linked?.widgets[0]?.sectionRef as number)
+    expect(linked?.widgets[1]?.linkVia).toBe('Contact')
+
+    // Unlinked widgets everywhere else stay clean — no residue leaks into the report.
+    const sales = result.pages?.find((p) => p.name === 'Sales')
+    expect(sales?.widgets.every((w) => w.linkedTo === undefined)).toBe(true)
+  }, 30_000)
+
+  test('its ids and widget fields feed straight back into set_page', async () => {
     const before = await getSchema(env, { docId, includePages: true })
     const sales = before.pages?.find((p) => p.name === 'Sales')
-    const sectionRefs = (sales?.widgets ?? []).map((w) => w.sectionRef)
-    expect(sectionRefs).toHaveLength(3)
+    const widgets = sales?.widgets ?? []
+    expect(widgets).toHaveLength(3)
 
     const conn = await WsConnection.connect(env)
     try {
@@ -316,21 +346,16 @@ describe('includePages', () => {
       const apply = (actions: Parameters<DocHandle['applyUserActions']>[0]) =>
         doc.applyUserActions(actions)
 
-      // set_layout accepts the sectionRefs as returned — two side by side over one.
+      // The reported widgets are declared back verbatim; only the layout and the page name
+      // change. Leaves are indexes into that declared array — two side by side over one.
       await executePagesOp(
         {
-          op: 'set_layout',
+          op: 'set_page',
           viewRef: sales?.viewRef as number,
-          layout: [
-            { columns: [sectionRefs[0] as number, sectionRefs[1] as number] },
-            { widget: sectionRefs[2] as number }
-          ]
+          name: 'Sales Review',
+          widgets: widgets.map((w) => ({ sectionRef: w.sectionRef, tableId: w.tableId })),
+          layout: [{ columns: [0, 1] }, { widget: 2 }]
         },
-        doc,
-        apply
-      )
-      await executePagesOp(
-        { op: 'rename_page', viewRef: sales?.viewRef as number, name: 'Sales Review' },
         doc,
         apply
       )
@@ -340,8 +365,8 @@ describe('includePages', () => {
       )?.layoutSpec as string
       expect(JSON.parse(layoutSpec)).toEqual({
         children: [
-          { children: [{ leaf: sectionRefs[0] }, { leaf: sectionRefs[1] }] },
-          { leaf: sectionRefs[2] }
+          { children: [{ leaf: widgets[0]?.sectionRef }, { leaf: widgets[1]?.sectionRef }] },
+          { leaf: widgets[2]?.sectionRef }
         ]
       })
     } finally {
@@ -350,5 +375,7 @@ describe('includePages', () => {
 
     const after = await getSchema(env, { docId, includePages: true })
     expect(after.pages?.map((p) => p.name)).toContain('Sales Review')
+    // A faithful round-trip changes nothing about the widgets themselves.
+    expect(after.pages?.find((p) => p.name === 'Sales Review')?.widgets).toEqual(widgets)
   }, 60_000)
 })

@@ -165,27 +165,70 @@ const WhereFilter = z
 // Bounded (2-level) page layout. Grist arranges widgets in a box tree whose orientation ALTERNATES
 // with depth (the outer stack is vertical; one level in flips to horizontal), so we expose exactly the
 // common case: a vertical stack of rows, where any row may hold several widgets side-by-side. Deeper
-// nesting / size weighting is intentionally out of scope (kept non-recursive → strict-mode-clean: a
-// recursive z.lazy schema emits a $ref the strict-mode grammar rejects).
+// nesting is intentionally out of scope (kept non-recursive → strict-mode-clean: a recursive z.lazy
+// schema emits a $ref the strict-mode grammar rejects). Leaves are ALWAYS 0-based indexes into the
+// op's own `widgets` — one dialect, in create_page and set_page alike.
 const LayoutRow = z.union([
   z.strictObject({
     widget: z
       .number()
       .int()
+      .describe('A single widget filling this row: the 0-based index into this op’s `widgets`.'),
+    size: z
+      .number()
       .describe(
-        'A single widget filling this row. In create_page: the 0-based index into this op’s ' +
-          '`widgets`. In set_layout: an existing sectionRef on the page.'
+        'Relative HEIGHT weight of this row against the other rows (default 1; 2 is twice as tall).'
       )
+      .optional()
   }),
   z.strictObject({
     columns: z
       .array(z.number().int())
       .describe(
-        'Two or more widgets placed side-by-side, left→right (same ids as `widget`). A row of one ' +
-          'is fine but prefer `widget` for that.'
+        'Two or more widgets placed side-by-side, left→right (same 0-based indexes as `widget`). A ' +
+          'row of one is fine but prefer `widget` for that.'
+      ),
+    sizes: z
+      .array(z.number())
+      .describe(
+        'Relative WIDTH weights, one per entry in `columns`, same order and same length. Omit for ' +
+          'equal widths.'
       )
+      .optional()
   })
 ])
+
+/** The widget object create_page and set_page share. */
+const PageWidget = z.strictObject({
+  tableId: TableId.describe('The existing data table this widget shows.'),
+  widgetType: z
+    .enum(['grid', 'card', 'card_list', 'form'])
+    .describe(
+      'grid (table) | card (single record) | card_list (cards) | form. Charts are not yet supported ' +
+        'here. A NEW widget defaults to grid; on an EXISTING widget, omit this to keep whatever type ' +
+        'it already has (which is how a chart or custom widget survives a set_page).'
+    )
+    .optional(),
+  title: z
+    .string()
+    .describe(
+      'Widget header. "" → Grist falls back to the table name. Omit to leave an existing title alone.'
+    )
+    .optional(),
+  linkTo: z
+    .union([z.number().int(), z.null()])
+    .describe(
+      'Filter this widget by the row selected in another widget on the same page: the 0-based INDEX ' +
+        'into this op’s `widgets` (NOT a sectionRef). Requires a Ref column in this widget’s table ' +
+        'pointing at the source widget’s table — see linkVia. Forward references are fine; ' +
+        'self-links and cycles are rejected. null removes an existing link; omit to leave it alone.'
+    )
+    .optional(),
+  linkVia: ColId.describe(
+    'colId of the Ref column that carries `linkTo`. Needed only when this widget’s table has SEVERAL ' +
+      'Ref columns pointing at the source widget’s table — the error lists the candidates.'
+  ).optional()
+})
 
 const operation = z.union([
   // ── TABLE ──
@@ -304,17 +347,6 @@ const operation = z.union([
       .optional()
   }),
   // ── PAGES (views / widgets) ── read/apply-interleaved, inside the spec's one undo token.
-  z.strictObject({
-    op: z.literal('rename_page'),
-    viewRef: z
-      .number()
-      .int()
-      .describe(
-        'The page id (a _grist_Views rowId): resolvedViewRef from a prior create_page, or from ' +
-          'grist_get_schema with includePages.'
-      ),
-    name: z.string().describe('New page title shown in the document nav tree.')
-  }),
   z
     .strictObject({
       op: z.literal('remove_page'),
@@ -329,22 +361,7 @@ const operation = z.union([
       op: z.literal('create_page'),
       name: z.string().describe('Page title shown in the document nav tree.'),
       widgets: z
-        .array(
-          z.strictObject({
-            tableId: TableId.describe('The existing data table this widget shows.'),
-            widgetType: z
-              .enum(['grid', 'card', 'card_list', 'form'])
-              .describe(
-                'grid (table, default) | card (single record) | card_list (cards) | form. ' +
-                  'Charts are not yet supported here.'
-              )
-              .optional(),
-            title: z
-              .string()
-              .describe('Widget header. Omit → Grist shows the table name.')
-              .optional()
-          })
-        )
+        .array(PageWidget)
         .describe(
           'At least one widget, created in order. Each shows an EXISTING table — create tables first ' +
             'with add_table (same spec, earlier op).'
@@ -359,24 +376,59 @@ const operation = z.union([
     })
     .describe(
       'Create a new page (view) and its widgets in one reversible operation. Resolves each table, mints ' +
-        'the page + sections, then sets the name, titles and layout. Returns resolvedViewRef + ' +
-        'resolvedSectionRefs (use them with set_layout / rename_page / remove_page).'
+        'the page + sections, then sets the name, titles, cursor links and layout. Returns ' +
+        'resolvedViewRef + resolvedSectionRefs (use them with set_page / remove_page).'
     ),
   z
     .strictObject({
-      op: z.literal('set_layout'),
+      op: z.literal('set_page'),
       viewRef: z
         .number()
         .int()
-        .describe('The page id whose widgets to rearrange (a _grist_Views rowId).'),
+        .describe(
+          'The page id to reconcile (a _grist_Views rowId): resolvedViewRef from a prior create_page, ' +
+            'or from grist_get_schema with includePages.'
+        ),
+      name: z.string().describe('New page title. Omit to leave the title unchanged.').optional(),
+      widgets: z
+        .array(
+          PageWidget.extend({
+            sectionRef: z
+              .number()
+              .int()
+              .describe(
+                'The LIVE widget this entry reconciles against (from grist_get_schema includePages, ' +
+                  'or a prior create_page/set_page result). Omit and it matches the first unclaimed ' +
+                  'live widget on the same tableId — or is created when there is none.'
+              )
+              .optional()
+          })
+        )
+        .describe(
+          'The page’s COMPLETE desired widget set. Any live widget you do not list here is REMOVED ' +
+            '(its data table is untouched). Listed widgets are matched to live ones — by sectionRef ' +
+            'when given, else by tableId in declaration order — and updated in place; unmatched ones ' +
+            'are created. Individual fields stay partial: omit title/widgetType/linkTo to leave those ' +
+            'as they are. [] is rejected — use remove_page to delete a page.'
+        )
+        .optional(),
       layout: z
         .array(LayoutRow)
         .describe(
-          'New arrangement; leaves are existing sectionRefs on this page (from grist_get_schema ' +
-            'includePages, or a create_page result). Must list every section on the page exactly once.'
+          'New arrangement; leaves are 0-based indexes into `widgets` (so this requires `widgets`), ' +
+            'every widget exactly once. Omit to keep the page’s current arrangement — removed widgets ' +
+            'are dropped from it and new ones appended as full-width rows.'
         )
+        .optional()
     })
-    .describe('Rearrange the widgets already on a page. Does not add or remove widgets.')
+    .describe(
+      'Reconcile an existing page to a desired state, in one reversible operation: rename it, and/or ' +
+        'declare the widgets it should have. Field-level partial — omitting name, widgets or layout ' +
+        'leaves that aspect untouched, so {viewRef, name} is a pure rename. When `widgets` IS present ' +
+        'it is the complete set, so this one op adds, removes, retitles, retypes, re-links and ' +
+        'rearranges widgets together. Returns resolvedSectionRefs for the final widget set, in ' +
+        'declaration order.'
+    )
 ])
 
 export const ApplySpecSchema = z.strictObject({
@@ -445,7 +497,8 @@ const AppliedStepSchema = z.object({
   // engine collision-suffixes (AddTable "People" → "People2", AddColumn "Foo" → "Foo2").
   resolvedTableId: z.string().optional(),
   resolvedColId: z.string().optional(),
-  // Pages: the engine-minted page id and widget/section ids (create_page).
+  // Pages: the page id and its widget/section ids — minted by create_page, or the final
+  // reconciled set (minted + matched, in declaration order) from set_page.
   resolvedViewRef: z.number().optional(),
   resolvedSectionRefs: z.array(z.number()).optional()
 })
@@ -504,20 +557,12 @@ const BUNDLE_NOTE =
 // Operation kinds — the DSL union parses straight into compile.ts / pages.ts
 // ─────────────────────────────────────────────────────────────────────────────
 
-type PagesSpecOp = Extract<
-  SpecOperation,
-  { op: 'create_page' | 'rename_page' | 'remove_page' | 'set_layout' }
->
+type PagesSpecOp = Extract<SpecOperation, { op: 'create_page' | 'set_page' | 'remove_page' }>
 type WhereSpecOp = Extract<SpecOperation, { op: 'update_where' | 'delete_where' }>
 /** Everything compile.ts takes verbatim (the where-ops need row-id resolution first). */
 type PlainSpecOp = Exclude<SpecOperation, PagesSpecOp | WhereSpecOp>
 
-const PAGES_OPS = new Set<SpecOperation['op']>([
-  'create_page',
-  'rename_page',
-  'remove_page',
-  'set_layout'
-])
+const PAGES_OPS = new Set<SpecOperation['op']>(['create_page', 'set_page', 'remove_page'])
 
 function isPagesOp(op: SpecOperation): op is PagesSpecOp {
   return PAGES_OPS.has(op.op)
@@ -580,6 +625,59 @@ function buildDocSchema(meta: Record<string, TableDataAction>): DocSchema {
     schema.get(tableId)?.set(colId, typeof types[i] === 'string' ? (types[i] as string) : 'Any')
   }
   return schema
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Pristine-Table1 auto-drop — every new Grist doc is minted with a stock Table1
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * True iff Table1 is exactly as doc creation minted it (probe P-T1,
+ * .claude/research/pages-phase-a-probes.md): columns A/B/C, each type Any /
+ * isFormula true / empty formula / label == colId (manualSort ignored), and
+ * ZERO data rows. Any deviation means the user touched it — never drop then.
+ */
+async function pristineTable1(doc: DocHandle): Promise<boolean> {
+  const tables = doc.meta._grist_Tables
+  const columns = doc.meta._grist_Tables_column
+  if (!tables || !columns) return false
+  const refIndex = metaColumn(tables, 'tableId').indexOf('Table1')
+  if (refIndex === -1) return false
+  const tableRef = tables[2][refIndex]
+
+  const parentIds = metaColumn(columns, 'parentId')
+  const colIds = metaColumn(columns, 'colId')
+  const types = metaColumn(columns, 'type')
+  const isFormulas = metaColumn(columns, 'isFormula')
+  const formulas = metaColumn(columns, 'formula')
+  const labels = metaColumn(columns, 'label')
+
+  const own: string[] = []
+  for (let i = 0; i < colIds.length; i++) {
+    if (parentIds[i] !== tableRef) continue
+    const colId = colIds[i] as string
+    if (colId === 'manualSort') continue
+    const stock =
+      types[i] === 'Any' && isFormulas[i] === true && formulas[i] === '' && labels[i] === colId
+    if (!stock) return false
+    own.push(colId)
+  }
+  if (own.sort().join(',') !== 'A,B,C') return false
+
+  const [, , rowIds] = await doc.fetchTable('Table1')
+  return rowIds.length === 0
+}
+
+/**
+ * Drop the stock Table1 when this spec builds the doc's first real table.
+ * Deliberately conservative on the reference scan: a spec whose JSON mentions
+ * "Table1" ANYWHERE (op target, Ref:Table1 type, even a cell value) keeps it —
+ * a skipped cleanup is a cosmetic miss, a wrong drop destroys a table.
+ */
+function wantsTable1Drop(operations: SpecOperation[]): boolean {
+  return (
+    operations.some((op) => op.op === 'add_table') && !JSON.stringify(operations).includes('Table1')
+  )
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -915,16 +1013,20 @@ function pagesSummary(op: PagesSpecOp, result: PagesOpResult): string {
   switch (op.op) {
     case 'create_page':
       return `Created page "${op.name}" (page id ${result.resolvedViewRef}) with ${op.widgets.length} widget(s)`
-    case 'rename_page':
-      return `Renamed page ${op.viewRef} → "${op.name}"`
     case 'remove_page':
       return (
         `Removed page ${op.viewRef} and its widgets (engine cascade; underlying data tables ` +
         'untouched). Reversible only via the undo token.'
       )
-    case 'set_layout': {
-      const widgets = op.layout.reduce((n, r) => n + ('widget' in r ? 1 : r.columns.length), 0)
-      return `Rearranged page ${op.viewRef} (${widgets} widget(s))`
+    // Counted from the diff, never guessed: "0 added, 0 updated, 0 removed" is a real, honest
+    // outcome here (a faithful re-declaration writes nothing).
+    case 'set_page': {
+      const renamed = op.name === undefined ? '' : ` renamed to "${op.name}",`
+      const c = result.changed
+      const widgets = op.widgets
+        ? ` ${c?.created ?? 0} widget(s) added, ${c?.updated ?? 0} changed, ${c?.removed ?? 0} removed`
+        : ' widgets untouched'
+      return `Page ${op.viewRef}:${renamed}${widgets}`
     }
   }
 }
@@ -1188,7 +1290,8 @@ async function compensatingRollback(
 function applySuccess(
   docId: string,
   applied: AppliedStep[],
-  recorded: RecordedApply[]
+  recorded: RecordedApply[],
+  note = ''
 ): ApplySpecOutput {
   const committed = applied.filter((s) => s.actionNum >= 0)
   const previewed = applied.filter((s) => s.dryRun === true)
@@ -1212,7 +1315,7 @@ function applySuccess(
       actionHashes: recorded.map((r) => r.actionHash)
     },
     atomicityNote: BUNDLE_NOTE,
-    message: `Applied ${committed.length} committed change(s) to ${docId}${caveats}.${undoHint}`
+    message: `Applied ${committed.length} committed change(s) to ${docId}${caveats}.${note}${undoHint}`
   }
 }
 
@@ -1241,6 +1344,11 @@ async function runApply(
       }
     }
 
+    // Decide BEFORE the walk (against the untouched doc), drop AFTER it — the
+    // engine requires ≥1 table, so a doc whose only table is the stock Table1
+    // must gain its first real table before Table1 can go.
+    const dropTable1 = wantsTable1Drop(operations) && (await pristineTable1(doc))
+
     await doc.startBundle()
     const applied: AppliedStep[] = []
     try {
@@ -1264,8 +1372,18 @@ async function runApply(
         message: `${where} failed: ${failure.detail}. ${reverted.note}.`
       }
     }
+    // Through the recorder + inside the bundle, so the undoToken reverts it
+    // with everything else. Its own apply, never injected into a compiled
+    // batch — CompiledBatch.opIndexes is parallel to actions, and an extra
+    // RemoveTable would shift every retValue attribution.
+    let note = ''
+    if (dropTable1) {
+      await session.apply([['RemoveTable', 'Table1']])
+      note =
+        " The stock empty Table1 was removed (undone by the same undoToken if that's unwanted)."
+    }
     await doc.stopBundle()
-    return applySuccess(docId, applied, recorded)
+    return applySuccess(docId, applied, recorded, note)
   } finally {
     conn.close()
   }
@@ -1493,7 +1611,7 @@ export const APPLY_SPEC_TOOL = {
   description:
     'Declarative, validated, reversible document mutation. Run an ordered list of operations (create/modify/remove ' +
     'tables & columns, add/update/remove records, keyed upsert, conditional update/delete, and pages: ' +
-    'create_page/set_layout/rename_page/remove_page) as one call, in one undo bundle. ' +
+    'create_page/set_page/remove_page, including widget links and layout) as one call, in one undo bundle. ' +
     'mode:"validate" dry-runs on a throwaway fork and returns real formula-error tracebacks without touching the doc. ' +
     'mode:"undo" reverts a prior apply via its undoToken. Readable Ref displays via visibleCol are wired automatically.',
   purpose:

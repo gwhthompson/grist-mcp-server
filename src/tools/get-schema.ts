@@ -17,7 +17,8 @@
  *      So the stubs are where `Literal['Active', 'Inactive', 'Pending']` comes from.
  *
  * `includePages` adds the page tree (real `_grist_Views` rowIds + sectionRefs),
- * which is what grist_apply_spec's rename_page / remove_page / set_layout take.
+ * which is what grist_apply_spec's set_page / remove_page take — and it reports
+ * exactly the fields set_page declares, so read → edit → set_page round-trips.
  */
 
 import { z } from 'zod'
@@ -180,6 +181,9 @@ const WIDGET_TYPE_LABEL: Readonly<Record<string, string>> = {
 function readPages(meta: Record<string, TableDataAction>): PageInfo[] {
   const tables = new Map(metaRows(meta, '_grist_Tables').map((t) => [t.id, t]))
   const views = new Map(metaRows(meta, '_grist_Views').map((v) => [v.id, v]))
+  const columnIds = new Map(
+    metaRows(meta, '_grist_Tables_column').map((c) => [c.id, String(c.colId)])
+  )
   const sections = metaRows(meta, '_grist_Views_section')
 
   return metaRows(meta, '_grist_Pages')
@@ -192,19 +196,32 @@ function readPages(meta: Record<string, TableDataAction>): PageInfo[] {
         widgets: sections
           .filter((s) => s.parentId === viewRef)
           .sort((a, b) => a.id - b.id)
-          .map((s) => {
-            const table = tables.get(Number(s.tableRef))
-            const source = tables.get(Number(table?.summarySourceTable ?? 0))
-            return {
-              sectionRef: s.id,
-              tableId: String(table?.tableId ?? ''),
-              widgetType: WIDGET_TYPE_LABEL[String(s.parentKey)] ?? String(s.parentKey),
-              title: String(s.title ?? ''),
-              ...(source ? { summarySourceTable: String(source.tableId) } : {})
-            }
-          })
+          .map((s) => pageWidget(s, tables, columnIds))
       }
     })
+}
+
+/** One `_grist_Views_section` row as the caller sees it — the exact field set set_page declares. */
+function pageWidget(
+  section: MetaRow,
+  tables: Map<number, MetaRow>,
+  columnIds: Map<number, string>
+): PageWidgetInfo {
+  const table = tables.get(Number(section.tableRef))
+  const source = tables.get(Number(table?.summarySourceTable ?? 0))
+  // linkSrcSectionRef 0 means "not linked". The engine leaves linkTargetColRef behind when it
+  // clears a dangling link, so the colId is only meaningful — and only reported — alongside a
+  // live source section.
+  const linkedTo = Number(section.linkSrcSectionRef ?? 0)
+  const linkVia = columnIds.get(Number(section.linkTargetColRef ?? 0))
+  return {
+    sectionRef: section.id,
+    tableId: String(table?.tableId ?? ''),
+    widgetType: WIDGET_TYPE_LABEL[String(section.parentKey)] ?? String(section.parentKey),
+    title: String(section.title ?? ''),
+    ...(source ? { summarySourceTable: String(source.tableId) } : {}),
+    ...(linkedTo > 0 ? { linkedTo, ...(linkVia ? { linkVia } : {}) } : {})
+  }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -218,6 +235,10 @@ export interface PageWidgetInfo {
   title: string
   /** Present only when `tableId` is a summary table: the tableId it summarizes. */
   summarySourceTable?: string
+  /** Present when this widget filters by another widget's cursor: that widget's sectionRef. */
+  linkedTo?: number
+  /** The colId of the Ref column the link travels through (reported with `linkedTo`). */
+  linkVia?: string
 }
 
 export interface PageInfo {
@@ -284,9 +305,11 @@ export const GetSchemaSchema = z.strictObject({
   includePages: z
     .boolean()
     .describe(
-      'Also return the document’s pages and their widgets (viewRef, name, sectionRef, table, type, ' +
-        'title). Needed to drive grist_apply_spec’s set_layout / rename_page / remove_page, which ' +
-        'reference these ids. Default false.'
+      'Also return the document’s pages and their widgets (viewRef, name, sectionRef, tableId, ' +
+        'widgetType, title, and linkedTo/linkVia for cursor-linked widgets). Needed to drive ' +
+        'grist_apply_spec’s set_page / remove_page, which reference these ids — the widget fields ' +
+        'are the same ones set_page declares, so a page can be read, edited and written back. ' +
+        'Default false.'
     )
     .optional()
 })
@@ -297,7 +320,7 @@ export const GET_SCHEMA_TOOL = {
   description:
     'Typed schema view for a document, read in one WebSocket session: the raw Python the data engine ' +
     'compiles plus synthesized .pyi stubs with Choice/Ref types and lookupRecords signatures. ' +
-    'includePages adds the page/widget ids that grist_apply_spec’s layout ops take. ' +
+    'includePages adds the page/widget ids and link wiring that grist_apply_spec’s set_page takes. ' +
     'Use this before generating formulas, SQL, or schema-changing operations.',
   purpose: 'Typed Python schema view (engine Python + synthesized stubs)',
   annotations: {

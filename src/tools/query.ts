@@ -88,7 +88,7 @@ const Cell = z.union([
 const DEFAULT_LIMIT = 100
 const MAX_LIMIT = 1000
 
-const QuerySchema = z.strictObject({
+export const QuerySchema = z.strictObject({
   docId: DocId,
   tableId: TableId.describe(
     'Records lane: the table to read. Provide this OR `sql`, never both.'

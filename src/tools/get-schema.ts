@@ -272,7 +272,7 @@ export function getSchema(env: GristEnv, params: GetSchemaParams): Promise<GetSc
 
 const DOC_ID_RE = /^[1-9A-HJ-NP-Za-km-z]{22}$/
 
-const GetSchemaSchema = z.strictObject({
+export const GetSchemaSchema = z.strictObject({
   docId: z
     .string()
     .describe('Grist document ID: 22-char Base58 (excludes 0/O/I/l)')

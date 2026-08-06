@@ -1,164 +1,105 @@
 #!/usr/bin/env node
 
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
+/**
+ * MCP stdio entrypoint — the v6 bootstrap: five tools served straight from
+ * their MCP-free cores. No registry, no factory, no client object; each
+ * handler re-parses with the tool's own strict schema (defaults applied),
+ * drops the presentation-only `response_format` (the formatter is retired —
+ * every response is the core's JSON report), and calls the core with the env.
+ *
+ * Tool metadata (name/title/description/annotations/inputSchema) is read off
+ * the `*_TOOL` exports of the permanent tool files, so this file needs no
+ * change when the v5 adapter layer those exports currently wrap is deleted.
+ */
+
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
+import type { ToolAnnotations } from '@modelcontextprotocol/sdk/types.js'
+import type { z } from 'zod'
 import packageJson from '../package.json' with { type: 'json' }
-import { DEFAULT_BASE_URL, STRICT_MODE } from './constants.js'
-import { ALL_TOOLS } from './registry/tool-definitions.js'
-import { registerToolsBatch, validateToolNames } from './registry/tool-registry.js'
-import type { ToolContext } from './registry/types.js'
-import { createGristMcpServer, type ServerConfig, type ServerInstance } from './server.js'
+import { getEnv } from './env.js'
+import { APPLY_SPEC_TOOL, ApplySpecSchema, runApplySpec } from './tools/apply-spec.js'
+import { GET_WORKSPACES_TOOL, GetWorkspacesSchema, getWorkspaces } from './tools/discovery.js'
+import { CREATE_DOCUMENT_TOOL, CreateDocumentSchema, createDocument } from './tools/documents.js'
+import { GET_SCHEMA_TOOL, GetSchemaSchema, getSchema } from './tools/get-schema.js'
+import { QUERY_TOOL, QuerySchema, runQuery } from './tools/query.js'
 
-function validateEnvironment(env: NodeJS.ProcessEnv): ServerConfig {
-  const apiKey = env.GRIST_API_KEY
+interface ToolMeta {
+  name: string
+  title?: string
+  description: string
+  annotations?: ToolAnnotations
+}
 
-  if (!apiKey || apiKey.trim() === '') {
-    throw new Error(
-      'GRIST_API_KEY environment variable is required.\n\n' +
-        'To get your API key:\n' +
-        '  1. Visit: https://docs.getgrist.com/settings/keys\n' +
-        '  2. Generate a new API key\n' +
-        '  3. Set environment variable: export GRIST_API_KEY="your-key-here"\n\n' +
-        'For self-hosted Grist, also set GRIST_BASE_URL:\n' +
-        '  export GRIST_BASE_URL="https://your-grist-instance.com"'
+export function createServer(): McpServer {
+  const server = new McpServer({ name: 'grist-mcp-server', version: packageJson.version })
+
+  const register = (
+    meta: ToolMeta,
+    schema: z.ZodObject<z.ZodRawShape>,
+    run: (raw: unknown) => Promise<unknown>
+  ): void => {
+    server.registerTool(
+      meta.name,
+      {
+        ...(meta.title ? { title: meta.title } : {}),
+        description: meta.description,
+        ...(meta.annotations ? { annotations: meta.annotations } : {}),
+        inputSchema: schema.shape
+      },
+      async (raw: unknown) => {
+        try {
+          const report = await run(raw)
+          return { content: [{ type: 'text' as const, text: JSON.stringify(report, null, 2) }] }
+        } catch (err) {
+          return {
+            content: [
+              { type: 'text' as const, text: `${meta.name} failed: ${(err as Error).message}` }
+            ],
+            isError: true
+          }
+        }
+      }
     )
   }
 
-  const baseUrl = env.GRIST_BASE_URL || DEFAULT_BASE_URL
+  register(GET_WORKSPACES_TOOL, GetWorkspacesSchema, (raw) => {
+    const { response_format: _, ...params } = GetWorkspacesSchema.parse(raw)
+    return getWorkspaces(getEnv(), params)
+  })
+  register(CREATE_DOCUMENT_TOOL, CreateDocumentSchema, (raw) => {
+    const { response_format: _, ...params } = CreateDocumentSchema.parse(raw)
+    return createDocument(getEnv(), params)
+  })
+  register(GET_SCHEMA_TOOL, GetSchemaSchema, (raw) => {
+    const { response_format: _, ...params } = GetSchemaSchema.parse(raw)
+    return getSchema(getEnv(), params)
+  })
+  register(QUERY_TOOL, QuerySchema, (raw) => {
+    const { response_format: _, ...params } = QuerySchema.parse(raw)
+    return runQuery(getEnv(), params)
+  })
+  register(APPLY_SPEC_TOOL, ApplySpecSchema, (raw) => {
+    const { response_format: _, ...params } = ApplySpecSchema.parse(raw)
+    return runApplySpec(getEnv(), params)
+  })
 
-  return {
-    name: 'grist-mcp-server',
-    version: packageJson.version,
-    gristBaseUrl: baseUrl,
-    gristApiKey: apiKey
-  }
+  return server
 }
-
-async function connectServer(server: McpServer): Promise<void> {
-  const transport = new StdioServerTransport()
-  await server.connect(transport)
-}
-
-function registerTools(server: McpServer, context: ToolContext): void {
-  const duplicates = validateToolNames(ALL_TOOLS)
-  if (duplicates.length > 0) {
-    throw new Error(
-      `Tool registration failed: duplicate names:\n${duplicates.map((n) => `  - ${n}`).join('\n')}`
-    )
-  }
-
-  console.error(`Registering ${ALL_TOOLS.length} Grist tools...`)
-  const summary = registerToolsBatch(server, context, ALL_TOOLS)
-
-  if (summary.failed > 0) {
-    const failed = summary.results
-      .filter((r) => !r.success)
-      .map((r) => `  - ${r.toolName}: ${r.error?.message}`)
-      .join('\n')
-    console.error(`\nWARNING: ${summary.failed} tools failed to register:\n${failed}\n`)
-  }
-  console.error(
-    summary.successful === ALL_TOOLS.length
-      ? '✓ All tools registered successfully'
-      : `⚠ Registered ${summary.successful}/${ALL_TOOLS.length} tools`
-  )
-}
-
-function logStartupInfo(config: ServerConfig): void {
-  console.error('')
-  console.error('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━')
-  console.error(`  ${config.name} v${config.version}`)
-  console.error('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━')
-  console.error('')
-  console.error(`Connected to Grist: ${config.gristBaseUrl}`)
-  console.error(`Transport: stdio`)
-  console.error(`Environment: ${process.env.NODE_ENV || 'production'}`)
-  console.error('')
-  console.error('Server is ready to receive requests')
-  console.error('')
-}
-
-// Server instance for cleanup during shutdown
-let serverInstance: ServerInstance | null = null
 
 async function main(): Promise<void> {
-  const config = validateEnvironment(process.env)
-
-  if (STRICT_MODE) {
-    console.error('⚠ STRICT_MODE enabled: Response size limits reduced for debugging')
-  }
-
-  // Create server with all dependencies via factory
-  serverInstance = await createGristMcpServer(config)
-
-  registerTools(serverInstance.server, serverInstance.context)
-
-  await connectServer(serverInstance.server)
-  logStartupInfo(config)
+  // Env compatibility: GRIST_URL is canonical; v5's GRIST_BASE_URL still works,
+  // and with neither set the server talks to hosted Grist, as v5 did.
+  process.env.GRIST_URL ??= process.env.GRIST_BASE_URL ?? 'https://docs.getgrist.com'
+  getEnv() // fail fast (missing GRIST_API_KEY) before the transport opens
+  await createServer().connect(new StdioServerTransport())
+  console.error(`grist-mcp-server ${packageJson.version} on stdio (${process.env.GRIST_URL})`)
 }
 
-main().catch((error: unknown) => {
-  console.error('')
-  console.error('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━')
-  console.error('  FATAL ERROR')
-  console.error('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━')
-  console.error('')
-
-  if (error instanceof Error) {
-    console.error(`Error: ${error.message}`)
-    if (error.stack) {
-      console.error('')
-      console.error('Stack trace:')
-      console.error(error.stack)
-    }
-  } else {
-    console.error('Unknown error:', error)
-  }
-
-  console.error('')
-  process.exit(1)
-})
-
-function setupSignalHandlers(): void {
-  const shutdown = async (signal: string) => {
-    console.error('')
-    console.error(`Received ${signal}, shutting down gracefully...`)
-
-    if (serverInstance) {
-      await serverInstance.cleanup()
-    }
-
-    console.error('')
-    process.exit(0)
-  }
-
-  process.on('SIGINT', () => shutdown('SIGINT'))
-  process.on('SIGTERM', () => shutdown('SIGTERM'))
+// The test suite imports createServer; only a direct launch starts the transport.
+if (import.meta.url === `file://${process.argv[1]}`) {
+  main().catch((err: Error) => {
+    console.error(`grist-mcp-server failed to start: ${err.message}`)
+    process.exit(1)
+  })
 }
-
-setupSignalHandlers()
-
-// Re-export server factory for programmatic use
-export {
-  createGristMcpServer,
-  type ServerConfig,
-  type ServerDependencies,
-  type ServerInstance
-} from './server.js'
-export {
-  type ColId,
-  type DocId,
-  fromBranded,
-  type OrgId,
-  type RowId,
-  safeToDocId,
-  safeToTableId,
-  type TableId,
-  toColId,
-  toDocId,
-  toOrgId,
-  toRowId,
-  toTableId,
-  toWorkspaceId,
-  type WorkspaceId
-} from './types/advanced.js'

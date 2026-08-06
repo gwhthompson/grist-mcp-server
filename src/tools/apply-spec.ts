@@ -380,7 +380,7 @@ const operation = z.union([
     .describe('Rearrange the widgets already on a page. Does not add or remove widgets.')
 ])
 
-const ApplySpecSchema = z.strictObject({
+export const ApplySpecSchema = z.strictObject({
   docId: DocId,
   mode: z
     .enum(['apply', 'validate', 'undo'])

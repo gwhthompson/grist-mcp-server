@@ -306,7 +306,7 @@ describe('record grouping (#17) — no fabricated nulls', () => {
 })
 
 describe('golden emits — schema ops', () => {
-  test('add_table folds choices into widgetOptions and defaults type to Text', () => {
+  test('add_table folds choices into widgetOptions; type defaults Text for data, Any for formulas', () => {
     const action = only([
       {
         op: 'add_table',
@@ -315,7 +315,8 @@ describe('golden emits — schema ops', () => {
           { colId: 'Name', type: 'Text', label: 'Task name' },
           { colId: 'Status', type: 'Choice', choices: ['Open', 'Closed'] },
           { colId: 'Doubled', formula: '$Age * 2', isFormula: true },
-          { colId: 'Owner', type: 'Ref:People', visibleCol: 'Email' }
+          { colId: 'Owner', type: 'Ref:People', visibleCol: 'Email' },
+          { colId: 'Untyped' }
         ]
       }
     ])
@@ -325,11 +326,47 @@ describe('golden emits — schema ops', () => {
       [
         { id: 'Name', type: 'Text', label: 'Task name' },
         { id: 'Status', type: 'Choice', widgetOptions: '{"choices":["Open","Closed"]}' },
-        { id: 'Doubled', type: 'Text', formula: '$Age * 2', isFormula: true },
+        { id: 'Doubled', type: 'Any', formula: '$Age * 2', isFormula: true },
         // visibleCol needs the new column's colRef, so the orchestrator wires it afterwards.
-        { id: 'Owner', type: 'Ref:People' }
+        { id: 'Owner', type: 'Ref:People' },
+        { id: 'Untyped', type: 'Text' }
       ]
     ])
+  })
+
+  test('a bare formula implies a formula column (the DSL promise the engine does not make)', () => {
+    // Without this implication the engine mints a Text DATA column whose formula runs once as a
+    // default — stringified results, and validate finds no formula to error on (live-caught, e2e).
+    const table = only([
+      {
+        op: 'add_table',
+        tableId: 'Calc',
+        columns: [{ colId: 'Weighted', formula: '$Amount * 0.3' }]
+      }
+    ])
+    expect(table[2]).toEqual([
+      { id: 'Weighted', type: 'Any', formula: '$Amount * 0.3', isFormula: true }
+    ])
+
+    const column = only([
+      { op: 'add_column', tableId: 'People', column: { colId: 'Upper', formula: '$Name.upper()' } }
+    ])
+    expect(column).toEqual([
+      'AddColumn',
+      'People',
+      'Upper',
+      { formula: '$Name.upper()', isFormula: true }
+    ])
+
+    // Explicit isFormula:false (a trigger/default formula) is respected, and keeps the Text default.
+    const trigger = only([
+      {
+        op: 'add_table',
+        tableId: 'Log',
+        columns: [{ colId: 'Stamp', formula: 'NOW()', isFormula: false }]
+      }
+    ])
+    expect(trigger[2]).toEqual([{ id: 'Stamp', type: 'Text', formula: 'NOW()', isFormula: false }])
   })
 
   test('add_table rejects an empty column list', () => {

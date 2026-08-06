@@ -530,7 +530,14 @@ function assertVisibleColType(spec: Partial<ColumnSpec>, colId: string): void {
   }
 }
 
-/** The colInfo payload shared by AddColumn and ModifyColumn (AddTable adds `id` + a type default). */
+/**
+ * The colInfo payload shared by AddColumn and ModifyColumn (AddTable adds `id` + a type default).
+ *
+ * The DSL promises "a formula's presence implies a formula column unless isFormula:false" — that
+ * implication is enforced HERE, because the engine does not make it: AddTable/AddColumn with a bare
+ * `formula` and no isFormula mint a DATA column whose formula runs once as a default, silently
+ * stringifying results into the (defaulted-Text) column and hiding formula errors from validate.
+ */
 function colInfo(spec: Partial<ColumnSpec>, colId: string): Record<string, unknown> {
   assertVisibleColType(spec, colId)
   const info: Record<string, unknown> = {}
@@ -538,6 +545,7 @@ function colInfo(spec: Partial<ColumnSpec>, colId: string): Record<string, unkno
   if (spec.label !== undefined) info.label = spec.label
   if (spec.formula !== undefined) info.formula = spec.formula
   if (spec.isFormula !== undefined) info.isFormula = spec.isFormula
+  else if (spec.formula) info.isFormula = true
   const options = widgetOptionsJson(spec.widgetOptions, spec.choices, colId)
   if (options !== undefined) info.widgetOptions = options
   return info
@@ -585,11 +593,13 @@ function emitSchema(op: SchemaOperation): UserAction[] {
             'columns:[{colId:"Name", type:"Text"}]. Do not include manualSort — Grist adds it.'
         )
       }
-      // Grist's AddTable takes `id`, not `colId`, and defaults an unspecified type to Text.
+      // Grist's AddTable takes `id`, not `colId`. Unspecified type defaults to Text for a data
+      // column but Any for a formula column (the DSL's documented promise) — a formula result
+      // forced into Text would store stringified numbers.
       const columns = op.columns.map((c) => ({
         id: c.colId,
         ...colInfo(c, c.colId),
-        type: c.type ?? 'Text'
+        type: c.type ?? (c.formula && c.isFormula !== false ? 'Any' : 'Text')
       }))
       return [['AddTable', op.tableId, columns]]
     }
@@ -698,7 +708,15 @@ function emitData(op: DataOperation, schema: DocSchema): UserAction[] {
 function project(schema: WorkingSchema, op: SchemaOperation): void {
   switch (op.op) {
     case 'add_table':
-      schema.set(op.tableId, new Map(op.columns.map((c) => [c.colId, c.type ?? 'Text'])))
+      schema.set(
+        op.tableId,
+        new Map(
+          op.columns.map((c) => [
+            c.colId,
+            c.type ?? (c.formula && c.isFormula !== false ? 'Any' : 'Text')
+          ])
+        )
+      )
       return
     case 'rename_table':
       schema.set(op.newTableId, schema.get(op.tableId) ?? new Map())
@@ -708,7 +726,12 @@ function project(schema: WorkingSchema, op: SchemaOperation): void {
       schema.delete(op.tableId)
       return
     case 'add_column':
-      schema.get(op.tableId)?.set(op.column.colId, op.column.type ?? 'Text')
+      schema
+        .get(op.tableId)
+        ?.set(
+          op.column.colId,
+          op.column.type ?? (op.column.formula && op.column.isFormula !== false ? 'Any' : 'Text')
+        )
       return
     case 'modify_column':
       if (op.changes.type !== undefined) schema.get(op.tableId)?.set(op.colId, op.changes.type)

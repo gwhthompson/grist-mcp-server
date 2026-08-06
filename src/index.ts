@@ -49,7 +49,15 @@ export function createServer(): McpServer {
       async (raw: unknown) => {
         try {
           const report = await run(raw)
-          return { content: [{ type: 'text' as const, text: JSON.stringify(report, null, 2) }] }
+          // Per the SDK docs' pattern for JSON-returning tools: the report as
+          // structuredContent for typed clients, with the same JSON as text for
+          // backwards compatibility. (outputSchema is deliberately not declared —
+          // the SDK would then re-validate every response against a schema the
+          // test suites already pin.)
+          return {
+            content: [{ type: 'text' as const, text: JSON.stringify(report, null, 2) }],
+            structuredContent: report as Record<string, unknown>
+          }
         } catch (err) {
           return {
             content: [

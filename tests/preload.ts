@@ -11,7 +11,7 @@
  */
 
 import { afterAll } from 'bun:test'
-import { testContainer } from '../../scripts/grist-docker.js'
+import { testContainer } from '../scripts/grist-docker.js'
 
 export interface GristEnv {
   url: string

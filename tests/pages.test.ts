@@ -10,9 +10,9 @@
  */
 
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
-import { type GristEnv, getEnv } from '../../src/env.js'
-import { executePagesOp, type PagesOperation, type PagesOpResult } from '../../src/tools/pages.js'
-import { type ApplyResult, type DocHandle, WsConnection } from '../../src/ws.js'
+import { type GristEnv, getEnv } from '../src/env.js'
+import { executePagesOp, type PagesOperation, type PagesOpResult } from '../src/tools/pages.js'
+import { type ApplyResult, type DocHandle, WsConnection } from '../src/ws.js'
 import {
   addRecords,
   createTable,

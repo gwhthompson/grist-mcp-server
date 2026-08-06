@@ -3,16 +3,16 @@
 ## Commands
 
 ```bash
-npm run build              # Compile TypeScript (production target: Node)
-npm test                   # Full test suite (Docker auto-managed)
-npm run check              # Format + lint with Biome
-npm run lint:strict-mode   # Audit tool input schemas for Anthropic strict-mode compatibility
-npm run grist              # Docker management (see below)
+bun run build              # tsc → dist/ (Node-target artifact) + regen manifest/README
+bun test tests             # Full suite (Docker auto-managed by tests/preload.ts)
+bun run check              # Format + lint with Biome (writes fixes)
+bun run gate               # Definition of done: lint + tsc(src+tests) + strict-mode + apply + tests
+bun run grist              # Docker management (see below)
 ```
 
-**Bun is supported as a dev runtime.** `bun install`, `bun run test:unit`, `bun run dev` all work. CI matrix tests both Node 20+ and Bun 1.3.x. Production artifact stays Node-compatible (`dist/` via `tsc`) for npm/MCPB reach. `bun.lock` is committed alongside `package-lock.json`.
+**Bun-only.** Bun ≥1.3 is the runtime for dev, tests, and scripts; `bun.lock` is the only lockfile. The `dist/` build artifact is still compiled by `tsc` and Node-runnable (packaging/runtime story finalizes at 3.0.0). Vitest and Node test lanes are gone.
 
-**Definition of done:** `npm run build && npm run check && npm test` all pass. No `any` types.
+**Definition of done:** `bun run gate` passes (read-only lint, both typechecks, strict-mode + apply-chokepoint lints, full test suite). No `any` types.
 
 ---
 
@@ -20,66 +20,61 @@ npm run grist              # Docker management (see below)
 
 ```bash
 # Container lifecycle
-npm run grist start              # Start with ephemeral port, print env vars
-npm run grist stop               # Stop container
-npm run grist status             # Show URL and API key if running
+bun run grist start              # Start with ephemeral port, print env vars (GRIST_URL, GRIST_API_KEY)
+bun run grist stop               # Stop container
+bun run grist status             # Show URL and API key if running
 
 # MCP Inspector
-npm run grist inspect            # GUI mode (web UI)
-npm run grist inspect dev        # GUI + hot reload (tsx)
-npm run grist inspect cli -- --method tools/list
-npm run grist inspect cli -- --method tools/call --tool-name grist_list_tables
+bun run grist inspect            # GUI mode (web UI)
+bun run grist inspect dev        # GUI + hot reload (bun --watch)
+bun run grist inspect cli -- --method tools/list
+bun run grist inspect cli -- --method tools/call --tool-name grist_get_workspaces
 ```
 
 ---
 
-## Testing CLI Args
-
-All test variations use CLI args (no dedicated scripts):
+## Testing
 
 ```bash
-npm test                               # Full suite
-npm test -- tests/unit                 # Unit tests only
-npm test -- tests/contracts            # Contract tests
-npm test -- --coverage                 # Coverage report
-npm test -- --reporter=verbose         # Verbose output
-npm test -- --ui                       # Browser UI
-npm run test:watch                     # Watch mode
-npm run test:watch -- tests/unit       # Watch unit tests
-SKIP_CLEANUP=true npm test             # Keep container for debugging
+bun test tests                         # Full suite (boots Docker lazily on first live test)
+bun test tests/compile.test.ts         # One file (compile tests are pure — no Docker)
+bun test tests --coverage              # Coverage (src-only, thresholds in bunfig.toml)
+bun run test:watch                     # Watch mode
+SKIP_CLEANUP=true bun test tests       # Keep container running for reruns/debugging
 ```
 
-Tests require `dangerouslyDisableSandbox: true` in Bash tool.
+A preset `GRIST_URL` + `GRIST_API_KEY` is treated as an external instance (no Docker
+management, no teardown). Tests require `dangerouslyDisableSandbox: true` in Bash tool.
 
 ---
 
 ## Key Paths
 
-- `src/registry/types.ts` - ToolDefinition interface and annotation presets
-- `src/registry/tool-definitions.ts` - ALL_TOOLS aggregator
-- `src/tools/*.ts` - Tool implementations with co-located definitions
-- `src/schemas/` - Zod validation schemas
+- `src/{env,rest,ws,compile,validate}.ts` - the spine: env, REST residue, WS doc lane, pure spec compiler, fork validate
+- `src/tools/*.ts` - the 5 tools: MCP-free core + exported schema + `*_TOOL` metadata per file
+- `src/index.ts` - stdio bootstrap serving the cores directly
+- `.claude/research/v6-plan-approved.md` + `v6-probe-results.md` - architecture plan + live wire-fact locks
 - Grist API reference: Invoke `grist-reference` skill
 
 ---
 
 ## Tool Patterns
 
-`executeInternal()` returns raw data. `formatResponse()` wraps it.
+Each tool file exports three things; `src/index.ts` wires them:
 
 ```typescript
-// Standard pattern (95% of tools)
-protected async executeInternal(params: Input): Promise<Output> {
-  return { success: true, data: await this.client.getData() }
-}
-// Base class handles formatting
+export const QuerySchema = z.strictObject({ ... })   // audited product surface
+export async function runQuery(env: GristEnv, params: QueryParams): Promise<QueryOutput>
+export const QUERY_TOOL = { name, title, description, annotations, purpose }
 ```
 
-Never return MCPToolResponse from executeInternal - causes double-wrapping.
+Cores are MCP-free (take `GristEnv`, return a plain JSON report) — tests call them
+directly; only index.ts speaks MCP. WS is THE doc lane (one socket per tool call via
+`withDoc`); REST is the irreducible residue (home API, /sql, typed reads, download,
+fork DELETE). Every engine write in apply-spec goes through the session recorder —
+`lint:apply` enforces this.
 
 **Tool naming:** `grist_{verb}_{noun}`
-
-**Annotations:** Use presets from tool-definitions.ts (READ_ONLY, WRITE_SAFE, WRITE_IDEMPOTENT, DESTRUCTIVE)
 
 ---
 
@@ -102,10 +97,11 @@ Never return MCPToolResponse from executeInternal - causes double-wrapping.
 
 ## Testing Philosophy
 
-- Prefer unit tests for preprocessing, validation, formatting
-- Integration tests only for workflows requiring actual Grist
+- Pure tests for compilation, validation, encoding (compile.test.ts runs in ms, no Docker)
+- Live tests against real Grist for anything that touches the wire — release notes are
+  not contract; wire facts get locked as regressions (see transport.test.ts)
 - Test natural formats, not internal encoding
-- `cell-values.ts` helpers are for verifying Grist responses, not simulating input
+- Fixtures go through REST helpers (tests/helpers.ts), never through the code under test
 
 ---
 
@@ -184,6 +180,6 @@ Include: what failed, why, and how to fix it.
 
 ## Documentation
 
-- Tool docs: `tool.docs` in each tool file (single source of truth)
+- Tool descriptions: the schema `.describe()` texts + `*_TOOL` metadata in each tool file
 - API quirks: Invoke `grist-reference` skill (see references/grist-api-behavior.md)
-- Build generates manifest.json and README tools table from ALL_TOOLS
+- Build generates manifest.json and README tools table from the tool files (scripts/generate.mjs)

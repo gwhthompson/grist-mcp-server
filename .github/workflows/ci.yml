@@ -10,6 +10,8 @@ on:
   workflow_dispatch:
 
 env:
+  BUN_VERSION: '1.3.x'
+  # Node is used only by the npm-publish job (registry auth + provenance).
   NODE_VERSION: '20.x'
 
 jobs:
@@ -121,41 +123,40 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v6
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v6
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
         with:
-          node-version: ${{ env.NODE_VERSION }}
-          cache: 'npm'
+          bun-version: ${{ env.BUN_VERSION }}
 
       - name: Install dependencies
-        run: npm ci
+        run: bun install --frozen-lockfile
 
       - name: Run Biome linting
-        run: npm run lint
+        run: bun run lint
 
       - name: Run strict-mode schema lint
-        run: npm run lint:strict-mode
-
-      - name: Run brand-cast lint (HomogeneousCols + EncodedFields)
-        run: npm run lint:brands
+        run: bun run lint:strict-mode
 
       - name: Run /apply chokepoint lint (single gated write path, FM3)
-        run: npm run lint:apply
+        run: bun run lint:apply
 
-      - name: Run TypeScript type checking
-        run: npx tsc --noEmit
+      - name: Run TypeScript type checking (src)
+        run: bunx tsc --noEmit
+
+      - name: Run TypeScript type checking (tests)
+        run: bunx tsc -p tests --noEmit
 
       - name: Build project
-        run: npm run build
+        run: bun run build
 
       - name: Check generated artifacts are up to date
         run: |
           if ! git diff --exit-code -- manifest.json README.md server.json package.json; then
-            echo "::error::Generated artifacts are stale. Run 'npm run build' and commit the result."
-            echo "Tool count + tools table are generated from ALL_TOOLS by scripts/generate.mjs."
+            echo "::error::Generated artifacts are stale. Run 'bun run build' and commit the result."
+            echo "Tool count + tools table are generated from the tool files by scripts/generate.mjs."
             exit 1
           fi
-          echo "Generated artifacts are in sync with ALL_TOOLS"
+          echo "Generated artifacts are in sync with the tool metadata"
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
@@ -165,10 +166,10 @@ jobs:
           retention-days: 7
 
   # ========================================
-  # Unit Tests (Fast, No Docker)
+  # Test Suite (bun test + Docker via tests/preload.ts)
   # ========================================
-  test-unit:
-    name: Unit Tests
+  test:
+    name: Tests (Bun)
     runs-on: ubuntu-latest
     needs: lint-and-typecheck
     permissions:
@@ -178,17 +179,16 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v6
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v6
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
         with:
-          node-version: ${{ env.NODE_VERSION }}
-          cache: 'npm'
+          bun-version: ${{ env.BUN_VERSION }}
 
       - name: Install dependencies
-        run: npm ci
+        run: bun install --frozen-lockfile
 
-      - name: Run unit tests with coverage
-        run: npm run test:unit -- --coverage
+      - name: Run test suite with coverage
+        run: bun test tests --coverage --coverage-reporter=lcov
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v5
@@ -197,88 +197,12 @@ jobs:
           fail_ci_if_error: false
 
   # ========================================
-  # Unit Tests on Bun (runtime compatibility)
-  # ========================================
-  test-unit-bun:
-    name: Unit Tests (Bun)
-    runs-on: ubuntu-latest
-    needs: lint-and-typecheck
-    permissions:
-      contents: read
-
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v6
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.3.x
-
-      - name: Install dependencies (Bun)
-        run: bun install --no-save
-
-      - name: Run unit tests on Bun
-        run: bun run test:unit
-
-  # ========================================
-  # Integration Tests (Docker via Vitest globalSetup)
-  # ========================================
-  test-integration:
-    name: Integration Tests
-    runs-on: ubuntu-latest
-    needs: lint-and-typecheck
-    permissions:
-      contents: read
-
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v6
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v6
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-          cache: 'npm'
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Run integration tests
-        run: npm run test:integration
-
-  # ========================================
-  # v6 Suite (bun test + Docker via preload)
-  # ========================================
-  test-v6-bun:
-    name: v6 Tests (Bun)
-    runs-on: ubuntu-latest
-    needs: lint-and-typecheck
-    permissions:
-      contents: read
-
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v6
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.3.x
-
-      - name: Install dependencies (Bun)
-        run: bun install --no-save
-
-      - name: Run v6 suite on Bun
-        run: bun run test:v6
-
-  # ========================================
   # Bundle and Package (MCPB)
   # ========================================
   bundle-and-package:
     name: Bundle & Package
     runs-on: ubuntu-latest
-    needs: [test-unit, test-integration, test-v6-bun]
+    needs: [test]
     permissions:
       contents: read
 
@@ -286,17 +210,16 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v6
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v6
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
         with:
-          node-version: ${{ env.NODE_VERSION }}
-          cache: 'npm'
+          bun-version: ${{ env.BUN_VERSION }}
 
       - name: Install dependencies
-        run: npm ci
+        run: bun install --frozen-lockfile
 
       - name: Create bundle (Vite tree-shaking + MCPB)
-        run: npm run bundle
+        run: bun run bundle
 
       - name: Verify bundle was created
         run: |
@@ -323,7 +246,7 @@ jobs:
   quality-gates:
     name: Quality Gates
     runs-on: ubuntu-latest
-    needs: [test-unit, test-integration, bundle-and-package]
+    needs: [test, bundle-and-package]
     permissions:
       contents: read
 
@@ -349,7 +272,7 @@ jobs:
           echo ""
           echo "### Build Information"
           echo "- **Version:** ${{ steps.version.outputs.version }}"
-          echo "- **Node Version:** ${{ env.NODE_VERSION }}"
+          echo "- **Bun Version:** ${{ env.BUN_VERSION }}"
           echo "- **Commit:** ${{ github.sha }}"
           echo "- **Branch:** ${{ github.ref_name }}"
           echo ""
@@ -359,8 +282,7 @@ jobs:
           echo "- ✅ Biome linting and formatting"
           echo "- ✅ TypeScript type checking"
           echo "- ✅ Build compilation"
-          echo "- ✅ Unit tests"
-          echo "- ✅ Integration tests (Docker)"
+          echo "- ✅ Test suite (bun test, Docker-backed)"
           echo "- ✅ MCPB bundle generation"
           echo ""
           echo "### Artifacts"
@@ -457,9 +379,14 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
           registry-url: 'https://registry.npmjs.org'
 
+      # The build's prebuild/postbuild hooks run under bun; npm publishes.
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
       - run: npm install -g npm@latest
-      - run: npm ci
-      - run: npm run build
+      - run: bun install --frozen-lockfile
+      - run: bun run build
       - run: npm publish --provenance --access public
 
   # ========================================

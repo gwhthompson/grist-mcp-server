@@ -11,10 +11,10 @@
  */
 
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
-import { type GristEnv, getEnv } from '../../src/env.js'
-import { getSchema } from '../../src/tools/get-schema.js'
-import { executePagesOp, type PagesOpResult } from '../../src/tools/pages.js'
-import { type DocHandle, WsConnection } from '../../src/ws.js'
+import { type GristEnv, getEnv } from '../src/env.js'
+import { getSchema } from '../src/tools/get-schema.js'
+import { executePagesOp, type PagesOpResult } from '../src/tools/pages.js'
+import { type DocHandle, WsConnection } from '../src/ws.js'
 import { createTable, createTestDoc, createTestWorkspace, deleteWorkspace } from './helpers.js'
 import { ensureGrist } from './preload.js'
 

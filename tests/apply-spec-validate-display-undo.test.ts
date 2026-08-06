@@ -19,9 +19,9 @@
  */
 
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
-import { type GristEnv, getEnv } from '../../src/env.js'
-import { rest } from '../../src/rest.js'
-import { runApplySpec } from '../../src/tools/apply-spec.js'
+import { type GristEnv, getEnv } from '../src/env.js'
+import { rest } from '../src/rest.js'
+import { runApplySpec } from '../src/tools/apply-spec.js'
 import {
   addRecords,
   createTable,

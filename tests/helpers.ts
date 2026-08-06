@@ -3,8 +3,8 @@
  * Deliberately free of v5 src imports — the doomed client must stay deletable.
  */
 
-import type { GristEnv } from '../../src/env.js'
-import { rest } from '../../src/rest.js'
+import type { GristEnv } from '../src/env.js'
+import { rest } from '../src/rest.js'
 
 let counter = 0
 

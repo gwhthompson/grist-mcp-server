@@ -6,9 +6,9 @@
  */
 
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
-import { type GristEnv, getEnv } from '../../src/env.js'
-import { RestError, rest } from '../../src/rest.js'
-import { withDoc } from '../../src/ws.js'
+import { type GristEnv, getEnv } from '../src/env.js'
+import { RestError, rest } from '../src/rest.js'
+import { withDoc } from '../src/ws.js'
 import { createTestDoc, createTestWorkspace, deleteWorkspace } from './helpers.js'
 import { ensureGrist } from './preload.js'
 

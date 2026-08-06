@@ -19,8 +19,8 @@ import {
   type Operation,
   projectSchema,
   type RecordFields
-} from '../../src/compile.js'
-import type { UserAction } from '../../src/ws.js'
+} from '../src/compile.js'
+import type { UserAction } from '../src/ws.js'
 
 function docSchema(tables: Record<string, Record<string, string>>): DocSchema {
   return new Map(Object.entries(tables).map(([id, cols]) => [id, new Map(Object.entries(cols))]))

@@ -13,7 +13,7 @@ describe('MCP SDK stdio under Bun', () => {
     const client = new Client({ name: 'v6-spike-client', version: '0.0.0' })
     const transport = new StdioClientTransport({
       command: 'bun',
-      args: ['tests/v6/fixtures/mini-mcp-server.ts'],
+      args: ['tests/fixtures/mini-mcp-server.ts'],
       cwd: process.cwd()
     })
 

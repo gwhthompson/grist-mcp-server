@@ -17,12 +17,13 @@
  */
 
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
-import { type GristEnv, getEnv } from '../../src/env.js'
+import { type GristEnv, getEnv } from '../src/env.js'
 import {
+  GET_WORKSPACES_TOOL,
   GetWorkspacesSchema,
   getWorkspaces,
   type WorkspaceSummary
-} from '../../src/tools/discovery.js'
+} from '../src/tools/discovery.js'
 import { createTestDoc, createTestWorkspace, deleteWorkspace } from './helpers.js'
 import { ensureGrist } from './preload.js'
 
@@ -252,5 +253,22 @@ describe('schema validation', () => {
       offset: 0,
       limit: 100
     })
+  })
+
+  test('accepts both detail levels', () => {
+    expect(GetWorkspacesSchema.safeParse({ detail_level: 'summary' }).success).toBe(true)
+    expect(GetWorkspacesSchema.safeParse({ detail_level: 'detailed' }).success).toBe(true)
+  })
+
+  test('accepts pagination params', () => {
+    expect(GetWorkspacesSchema.safeParse({ limit: 10, offset: 5 }).success).toBe(true)
+  })
+})
+
+describe('GET_WORKSPACES_TOOL', () => {
+  test('carries the metadata src/index.ts registers', () => {
+    expect(GET_WORKSPACES_TOOL.name).toBe('grist_get_workspaces')
+    expect(GET_WORKSPACES_TOOL.description).not.toBe('')
+    expect(GET_WORKSPACES_TOOL.annotations.readOnlyHint).toBe(true)
   })
 })

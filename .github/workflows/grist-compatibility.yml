@@ -12,7 +12,7 @@ on:
         default: 'latest'
 
 env:
-  NODE_VERSION: '20.x'
+  BUN_VERSION: '1.3.x'
 
 jobs:
   compatibility-test:
@@ -26,14 +26,13 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v6
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v6
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
         with:
-          node-version: ${{ env.NODE_VERSION }}
-          cache: 'npm'
+          bun-version: ${{ env.BUN_VERSION }}
 
       - name: Install dependencies
-        run: npm ci
+        run: bun install --frozen-lockfile
 
       - name: Get Grist version to test
         id: grist-version
@@ -83,15 +82,17 @@ jobs:
           echo "key=$API_KEY" >> $GITHUB_OUTPUT
 
       - name: Build project
-        run: npm run build
+        run: bun run build
 
       - name: Run tests
         id: tests
         env:
           GRIST_API_KEY: ${{ steps.api-key.outputs.key }}
-          GRIST_BASE_URL: http://localhost:8989
+          # tests/preload.ts treats a preset GRIST_URL as an external instance:
+          # no Docker management, no teardown — exactly right for this container.
+          GRIST_URL: http://localhost:8989
         run: |
-          npm test 2>&1 | tee test-output.txt
+          bun test tests 2>&1 | tee test-output.txt
           echo "result=success" >> $GITHUB_OUTPUT
         continue-on-error: true
 

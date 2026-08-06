@@ -1,7 +1,7 @@
 /**
  * Minimal MCP stdio server — the step-0 spike proving @modelcontextprotocol/sdk's
  * StdioServerTransport works under the Bun runtime (node:stream/process.stdin compat).
- * Run with: bun tests/v6/fixtures/mini-mcp-server.ts
+ * Run with: bun tests/fixtures/mini-mcp-server.ts
  */
 
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'

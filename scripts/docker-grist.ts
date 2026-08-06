@@ -1,14 +1,14 @@
-#!/usr/bin/env tsx
+#!/usr/bin/env bun
 /**
  * Grist Docker Management CLI
  *
  * Usage:
- *   npm run grist start              - Start container with ephemeral port
- *   npm run grist stop               - Stop container
- *   npm run grist status             - Show container status
- *   npm run grist inspect            - GUI inspector (default)
- *   npm run grist inspect dev        - GUI inspector with tsx (hot reload)
- *   npm run grist inspect cli -- ... - CLI inspector (pass MCP inspector args after --)
+ *   bun run grist start              - Start container with ephemeral port
+ *   bun run grist stop               - Stop container
+ *   bun run grist status             - Show container status
+ *   bun run grist inspect            - GUI inspector (default)
+ *   bun run grist inspect dev        - GUI inspector with bun --watch (hot reload)
+ *   bun run grist inspect cli -- ... - CLI inspector (pass MCP inspector args after --)
  */
 
 import { execFile, spawn } from 'node:child_process'
@@ -43,7 +43,7 @@ async function runInspector(
   }
 
   // Determine the server command
-  const serverCmd = mode === 'dev' ? ['tsx', 'src/index.ts'] : ['node', 'dist/index.js']
+  const serverCmd = mode === 'dev' ? ['bun', '--watch', 'src/index.ts'] : ['node', 'dist/index.js']
 
   // Build inspector command
   const inspectorArgs = ['@modelcontextprotocol/inspector']
@@ -68,7 +68,7 @@ async function runInspector(
     stdio: 'inherit',
     env: {
       ...process.env,
-      GRIST_BASE_URL: url,
+      GRIST_URL: url,
       GRIST_API_KEY: apiKey
     }
   })
@@ -95,7 +95,7 @@ async function main(): Promise<void> {
         console.log(`  URL: ${url}`)
         console.log(`  API Key: ${apiKey}`)
         console.log('\nTo use in your shell:')
-        console.log(`  export GRIST_BASE_URL=${url}`)
+        console.log(`  export GRIST_URL=${url}`)
         console.log(`  export GRIST_API_KEY=${apiKey}`)
         break
       }
@@ -118,7 +118,7 @@ async function main(): Promise<void> {
           }
         } else {
           console.log('✗ Grist is not running')
-          console.log('  Run: npm run grist start')
+          console.log('  Run: bun run grist start')
         }
         break
       }
@@ -128,7 +128,7 @@ async function main(): Promise<void> {
         const mode = mainArgs[1]
         if (mode && !['dev', 'cli'].includes(mode)) {
           console.error(`Unknown inspect mode: ${mode}`)
-          console.error('Usage: npm run grist inspect [dev|cli] [inspector-args]')
+          console.error('Usage: bun run grist inspect [dev|cli] [inspector-args]')
           process.exit(1)
         }
         // Args after mode go to inspector
@@ -142,15 +142,15 @@ async function main(): Promise<void> {
         console.log(`Grist Docker Management
 
 Usage:
-  npm run grist start              Start container with ephemeral port
-  npm run grist stop               Stop container
-  npm run grist status             Show container status
+  bun run grist start              Start container with ephemeral port
+  bun run grist stop               Stop container
+  bun run grist status             Show container status
 
 Inspector:
-  npm run grist inspect            GUI inspector (default)
-  npm run grist inspect dev        GUI inspector with tsx (hot reload)
-  npm run grist inspect cli        CLI inspector
-  npm run grist inspect cli -- --method tools/list
+  bun run grist inspect            GUI inspector (default)
+  bun run grist inspect dev        GUI inspector with bun --watch (hot reload)
+  bun run grist inspect cli        CLI inspector
+  bun run grist inspect cli -- --method tools/list
                                    CLI inspector with MCP args
 Note: The -- before inspector args is optional`)
         break

@@ -14,8 +14,8 @@
  */
 
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
-import { type GristEnv, getEnv } from '../../src/env.js'
-import { CreateDocumentSchema, createDocument } from '../../src/tools/documents.js'
+import { type GristEnv, getEnv } from '../src/env.js'
+import { CreateDocumentSchema, createDocument } from '../src/tools/documents.js'
 import {
   addRecords,
   createTable,

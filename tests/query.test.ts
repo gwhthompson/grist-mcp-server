@@ -13,9 +13,9 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { readdir } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { type GristEnv, getEnv } from '../../src/env.js'
-import { RestError, rest } from '../../src/rest.js'
-import { runQuery } from '../../src/tools/query.js'
+import { type GristEnv, getEnv } from '../src/env.js'
+import { RestError, rest } from '../src/rest.js'
+import { runQuery } from '../src/tools/query.js'
 import { createTable, createTestDoc, createTestWorkspace, deleteWorkspace } from './helpers.js'
 import { ensureGrist } from './preload.js'
 

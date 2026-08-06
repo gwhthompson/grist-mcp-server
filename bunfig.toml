@@ -1,4 +1,9 @@
-# Bun test harness for the v6 suite (tests/v6 during migration; tests/ after step 8).
-# The preload provides the Docker Grist lifecycle: lazy ensureGrist() + run-scoped teardown.
+# Bun test harness. The preload provides the Docker Grist lifecycle:
+# lazy ensureGrist() + run-scoped teardown.
 [test]
-preload = ["./tests/v6/preload.ts"]
+preload = ["./tests/preload.ts"]
+# Coverage measures src only (test files self-execute at ~100% and would inflate
+# the numbers). Thresholds are a ratchet under the current ~91/93 — raise them as
+# coverage grows, never lower them. (Old vitest floors were 61 lines / 65 funcs.)
+coverageSkipTestFiles = true
+coverageThreshold = { line = 0.85, function = 0.85 }

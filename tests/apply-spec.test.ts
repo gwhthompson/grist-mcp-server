@@ -18,9 +18,9 @@
  */
 
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
-import { type GristEnv, getEnv } from '../../src/env.js'
-import { rest } from '../../src/rest.js'
-import { type ApplySpecParams, runApplySpec } from '../../src/tools/apply-spec.js'
+import { type GristEnv, getEnv } from '../src/env.js'
+import { rest } from '../src/rest.js'
+import { type ApplySpecParams, runApplySpec } from '../src/tools/apply-spec.js'
 import {
   addRecords,
   createTable,
@@ -389,7 +389,7 @@ describe('encode validation, where-encoder, resolved ids (#28)', () => {
 /**
  * The orchestrator ↔ pages seam. Pages ops are the one op family that does NOT compile to static
  * tuples: they execute against the open DocHandle and write through the session recorder, which is
- * what puts their SEVERAL applies in the same undo token as everything else. tests/v6/pages.test.ts
+ * what puts their SEVERAL applies in the same undo token as everything else. tests/pages.test.ts
  * owns the pages semantics; this covers the seam through runApplySpec.
  */
 describe('pages seam through runApplySpec', () => {

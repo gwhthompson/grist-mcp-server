@@ -14,31 +14,27 @@
     "grist-mcp-server": "dist/index.js"
   },
   "scripts": {
-    "prebuild": "node scripts/sync-version.mjs",
+    "prebuild": "bun scripts/sync-version.mjs",
     "build": "tsc",
-    "postbuild": "node scripts/generate.mjs",
+    "postbuild": "bun scripts/generate.mjs",
     "clean": "rm -rf dist tsconfig.tsbuildinfo",
-    "prepack": "npm run clean && npm run build",
-    "start": "node dist/index.js",
-    "dev": "tsx watch src/index.ts",
-    "grist": "tsx scripts/docker-grist.ts",
-    "test": "vitest run",
-    "test:unit": "vitest run --project unit",
-    "test:integration": "vitest run --project integration",
-    "test:v6": "bun test tests/v6",
-    "test:watch": "vitest",
-    "gate": "npm run lint && npx tsc --noEmit && npm test && npm run test:v6",
+    "prepack": "bun run clean && bun run build",
+    "start": "bun dist/index.js",
+    "dev": "bun --watch src/index.ts",
+    "grist": "bun scripts/docker-grist.ts",
+    "test": "bun test tests",
+    "test:watch": "bun test tests --watch",
+    "test:coverage": "bun test tests --coverage",
+    "gate": "bun run lint && bunx tsc --noEmit && bunx tsc -p tests --noEmit && bun run lint:strict-mode && bun run lint:apply && bun test tests",
     "check": "biome check --write .",
     "ci": "biome ci .",
     "lint": "biome check .",
-    "lint:strict-mode": "tsx scripts/lint-strict-mode-schemas.ts",
-    "lint:vendor": "bash scripts/check-vendor-drift.sh",
-    "lint:brands": "bash scripts/check-brand-casts.sh",
+    "lint:strict-mode": "bun scripts/lint-strict-mode-schemas.ts",
     "lint:apply": "bash scripts/check-apply-chokepoint.sh",
-    "pack": "npx @anthropic-ai/mcpb@2.0.1 pack",
-    "pack:validate": "npx @anthropic-ai/mcpb@2.0.1 validate .",
+    "pack": "bunx @anthropic-ai/mcpb@2.0.1 pack",
+    "pack:validate": "bunx @anthropic-ai/mcpb@2.0.1 validate .",
     "bundle:vite": "vite build",
-    "bundle": "npm run build && npm run bundle:vite && npm run pack",
+    "bundle": "bun run build && bun run bundle:vite && bun run pack",
     "prepare": "husky || true"
   },
   "keywords": [
@@ -51,23 +47,18 @@
     "llm"
   ],
   "engines": {
-    "node": ">=18"
+    "bun": ">=1.3"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.25.2",
-    "axios": "^1.13.2",
     "zod": "^4.0"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.3.10",
     "@types/node": "^25.0.3",
-    "@vitest/coverage-v8": "^4.0.16",
-    "@vitest/ui": "^4.0.15",
     "bun-types": "^1.3.14",
     "husky": "^9.1.7",
-    "tsx": "^4.21.0",
     "typescript": "^5.7.2",
-    "vite": "^7.3.0",
-    "vitest": "^4.0.15"
+    "vite": "^7.3.0"
   }
 }

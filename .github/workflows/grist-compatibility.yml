@@ -60,6 +60,7 @@ jobs:
             -e GRIST_FORCE_LOGIN=true \
             -e GRIST_DEFAULT_EMAIL=test@example.com \
             -e GRIST_SINGLE_ORG=example \
+            -e GRIST_IN_SERVICE=true \
             gristlabs/grist:${{ steps.grist-version.outputs.version }}
 
       - name: Wait for Grist to be ready

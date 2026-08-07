@@ -1,5 +1,6 @@
 /**
- * v6 step-0 live probes against gristlabs/grist:1.7.14 — run with:
+ * v6 step-0 live probes — originally locked on gristlabs/grist:1.7.14,
+ * re-verified verbatim on 1.7.17 (2026-08-07). Run with:
  *   bun scripts/probe-v6-ws.ts
  *
  * Probes (results recorded in .claude/research/v6-probe-results.md):

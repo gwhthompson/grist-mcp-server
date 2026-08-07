@@ -14,9 +14,9 @@ This MCP server is tested against various Grist versions. The table below shows 
 
 | Grist Version | Test Date | Status |
 |---------------|-----------|--------|
-| 1.7.14 | 2026-06-04 | ✅ Passed (pinned — CI + vendor drift) |
+| 1.7.17 | 2026-08-07 | ✅ Passed (pinned — full gate + wire probes) |
+| 1.7.14 | 2026-06-04 | ✅ Passed (all v6 wire facts originally probed here) |
 | 1.7.13 | 2026-06-04 | ✅ Passed (minimum supported) |
-| 1.7.x | 2025-12-05 | ✅ Passed (development) |
 
 ## Testing
 
@@ -30,14 +30,15 @@ docker run -d --name grist-test -p 8989:8484 \
   -e GRIST_FORCE_LOGIN=true \
   -e GRIST_DEFAULT_EMAIL=test@example.com \
   -e GRIST_SINGLE_ORG=example \
-  gristlabs/grist:1.7.14
+  -e GRIST_IN_SERVICE=true \
+  gristlabs/grist:1.7.17
 
 # Get API key
 sleep 10
 API_KEY=$(curl -sf http://localhost:8989/api/profile/apiKey -H "x-boot-key: test_boot_key" | tr -d '"')
 
-# Run tests
-GRIST_API_KEY=$API_KEY GRIST_BASE_URL=http://localhost:8989 npm test
+# Run tests (a preset GRIST_URL is treated as an external instance — no Docker management)
+GRIST_API_KEY=$API_KEY GRIST_URL=http://localhost:8989 bun test tests
 
 # Cleanup
 docker rm -f grist-test

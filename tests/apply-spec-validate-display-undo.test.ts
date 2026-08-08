@@ -243,8 +243,9 @@ describe('visibleCol wires a readable Ref display column', () => {
       ]
     })
     expect(result.success).toBe(false)
-    expect(result.message).toMatch(/not found in referenced table/)
-    // The AddColumn had already committed when the wiring failed, so it was rolled back with it.
+    // Compile catches this now (validate/apply parity) — nothing is ever written.
+    expect(result.message).toMatch(/is not a column of "People"/)
+    expect(result.partial).toBe(false)
     expect(await colIdsOf(docId, 'Deals')).not.toContain('Owner2')
   }, 60_000)
 })
@@ -356,5 +357,45 @@ describe('mode:"undo"', () => {
     expect(
       runApplySpec(env, { docId, mode: 'undo', undoToken: { actionNums: [], actionHashes: [] } })
     ).rejects.toThrow(/empty/)
+  }, 90_000)
+})
+
+describe('mode:"validate" — where-ops on tables the spec itself creates', () => {
+  let docId: string
+
+  beforeAll(async () => {
+    docId = await createTestDoc(env, wsId, 'DocValidateWhere')
+  }, 60_000)
+
+  test('validates instead of 404ing against the trunk', async () => {
+    // The trunk has no FreshT; resolving the filter over REST would 404 on a spec
+    // that mode:"apply" runs fine. Typing is still checked, row matching is not.
+    const result = await runApplySpec(env, {
+      docId,
+      mode: 'validate',
+      operations: [
+        { op: 'add_table', tableId: 'FreshT', columns: [{ colId: 'N', type: 'Int' }] },
+        { op: 'add_records', tableId: 'FreshT', records: [{ N: 1 }] },
+        { op: 'update_where', tableId: 'FreshT', where: { N: 1 }, set: { N: 2 } }
+      ]
+    })
+    expect(result.success).toBe(true)
+    expect(result.validation?.ok).toBe(true)
+    expect(result.validation?.structuralError).toBeNull()
+    expect(result.message).toMatch(/row matching was not simulated/)
+  }, 90_000)
+
+  test('a mistyped set on the spec-created table still fails validation', async () => {
+    const result = await runApplySpec(env, {
+      docId,
+      mode: 'validate',
+      operations: [
+        { op: 'add_table', tableId: 'FreshU', columns: [{ colId: 'N', type: 'Int' }] },
+        { op: 'update_where', tableId: 'FreshU', where: { N: 1 }, set: { N: 'not a number' } }
+      ]
+    })
+    expect(result.success).toBe(true)
+    expect(result.validation?.ok).toBe(false)
+    expect(result.validation?.structuralError).toMatch(/contains no digits/)
   }, 90_000)
 })

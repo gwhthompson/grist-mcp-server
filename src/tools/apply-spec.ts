@@ -324,7 +324,14 @@ const operation = z.union([
     tableId: TableId,
     where: WhereFilter,
     set: RecordFields,
-    maxRows: z.number().int().describe('Safety cap on rows touched. Default 1000.').optional(),
+    maxRows: z
+      .number()
+      .int()
+      .describe(
+        'Cap on rows this op may touch (default 1000). Matching MORE than the cap is an error — ' +
+          'the op never silently writes a partial subset.'
+      )
+      .optional(),
     dryRun: z
       .boolean()
       .describe(
@@ -337,7 +344,14 @@ const operation = z.union([
     op: z.literal('delete_where'),
     tableId: TableId,
     where: WhereFilter,
-    maxRows: z.number().int().describe('Safety cap. Default 1000.').optional(),
+    maxRows: z
+      .number()
+      .int()
+      .describe(
+        'Cap on rows this op may delete (default 1000). Matching MORE than the cap is an error — ' +
+          'the op never silently deletes a partial subset.'
+      )
+      .optional(),
     dryRun: z
       .boolean()
       .describe(
@@ -441,7 +455,14 @@ export const ApplySpecSchema = z.strictObject({
     )
     .optional(),
   operations: z
-    .array(operation)
+    .union([
+      z.array(operation),
+      z
+        .string()
+        .describe(
+          'The same operations array as a JSON-encoded string, for clients that serialize it'
+        )
+    ])
     .describe(
       'Ordered, heterogeneous operations, executed top-to-bottom inside ONE undo bundle: the returned ' +
         'undoToken reverts the whole spec in a single call, and a mid-spec failure rolls the committed ' +
@@ -706,7 +727,8 @@ function compileSegment(ops: CompileOp[], indexes: number[], schema: DocSchema):
 
 /**
  * Row ids matching `where`, newest doc state. `encodeFilter` type-checks each filter value first, so
- * a display string against a Ref column throws here instead of silently matching nothing.
+ * a display string against a Ref column throws here instead of silently matching nothing. Over-fetches
+ * one row past maxRows: matching MORE than the cap is an error, never a silent partial write.
  */
 async function resolveWhere(
   env: GristEnv,
@@ -720,8 +742,15 @@ async function resolveWhere(
   const { records } = await rest<{ records: Array<{ id: number }> }>(
     env,
     'GET',
-    `/docs/${docId}/tables/${tableId}/records?filter=${filter}&limit=${maxRows}`
+    `/docs/${docId}/tables/${tableId}/records?filter=${filter}&limit=${maxRows + 1}`
   )
+  if (records.length > maxRows) {
+    throw new Error(
+      `more than ${maxRows} rows match the filter${maxRows === DEFAULT_MAX_ROWS ? ` (the default maxRows cap)` : ` (this op's maxRows cap)`}. ` +
+        'Affecting only some of the matching rows would be a silent partial write, so nothing was changed. ' +
+        'Raise maxRows to cover them all, or narrow the filter.'
+    )
+  }
   return records.map((r) => r.id)
 }
 
@@ -1360,6 +1389,10 @@ async function runApply(
       const reverted = await compensatingRollback(doc, recorded)
       const where =
         failure.opIndex >= 0 ? `Operation ${failure.opIndex} (${failure.opName})` : 'The spec'
+      // Rollback failed with committed applies on the doc: hand back the undoToken
+      // so the caller can retry the revert with mode:"undo" — discarding it would
+      // strand the partial changes with no path back through the tool.
+      const stranded = recorded.length > 0 && !reverted.reverted
       return {
         success: false,
         mode: 'apply',
@@ -1367,9 +1400,21 @@ async function runApply(
         applied,
         partial: recorded.length > 0,
         ...(failure.opIndex >= 0 ? { failedOpIndex: failure.opIndex } : {}),
+        ...(stranded
+          ? {
+              undoToken: {
+                actionNums: recorded.map((r) => r.actionNum),
+                actionHashes: recorded.map((r) => r.actionHash)
+              }
+            }
+          : {}),
         reverted,
         atomicityNote: BUNDLE_NOTE,
-        message: `${where} failed: ${failure.detail}. ${reverted.note}.`
+        message:
+          `${where} failed: ${failure.detail}. ${reverted.note}.` +
+          (stranded
+            ? ' The committed applies are still on the doc — pass the undoToken back with mode:"undo" to retry the revert.'
+            : '')
       }
     }
     // Through the recorder + inside the bundle, so the undoToken reverts it
@@ -1399,6 +1444,8 @@ interface ValidationPlan {
   owners: number[]
   structuralError: string | null
   skippedPagesOps: number
+  /** where-ops on tables this spec creates: type-checked, but row matching not simulated. */
+  unresolvedWhereOps: number
 }
 
 /** A where-op's rows for the replay: none for a dryRun (it writes nothing to replay). */
@@ -1434,7 +1481,10 @@ async function matchedRowsForValidation(
  *
  * where-ops resolve against the TRUNK's current rows. A fork is a file copy, so those row ids are
  * exactly the ids the replay will see; the only drift would come from an earlier op in the same spec
- * changing the matched set, which is the same caveat a dryRun preview carries.
+ * changing the matched set, which is the same caveat a dryRun preview carries. A where-op on a table
+ * the spec itself creates has NO trunk rows to resolve (the GET would 404 on a spec that apply mode
+ * runs fine) — its filter and set are type-checked against the projected schema instead, and the
+ * count of such ops is reported.
  */
 async function planValidation(
   env: GristEnv,
@@ -1446,8 +1496,10 @@ async function planValidation(
     batches: [],
     owners: [],
     structuralError: null,
-    skippedPagesOps: 0
+    skippedPagesOps: 0,
+    unresolvedWhereOps: 0
   }
+  const trunkTables = new Set(initialSchema.keys())
   let schema = initialSchema
   let pending: PlainSpecOp[] = []
   let indexes: number[] = []
@@ -1478,6 +1530,19 @@ async function planValidation(
         continue
       }
       flush()
+      if (!trunkTables.has(op.tableId)) {
+        // Spec-created table: compile the op with no matched rows — encodeFilter
+        // and the set's type checks still run, row matching does not (there are
+        // no trunk rows; rows added earlier in the spec carry the dryRun caveat).
+        try {
+          encodeFilter(op.tableId, op.where, schema)
+        } catch (err) {
+          throw new OpFailure(i, op.op, (err as Error).message)
+        }
+        push([whereToCompileOp(op, [])], [i])
+        plan.unresolvedWhereOps++
+        continue
+      }
       const matched = await matchedRowsForValidation(env, docId, op, i, schema)
       if (matched.length > 0) push([whereToCompileOp(op, matched)], [i])
     }
@@ -1516,9 +1581,12 @@ async function runValidate(
 
   const ok = structuralError === null && formulaErrors.length === 0
   const pagesNote =
-    plan.skippedPagesOps > 0
+    (plan.skippedPagesOps > 0
       ? ` ${plan.skippedPagesOps} pages op(s) were skipped — they write only view metadata, which holds no formulas to validate.`
-      : ''
+      : '') +
+    (plan.unresolvedWhereOps > 0
+      ? ` ${plan.unresolvedWhereOps} where-op(s) target tables this spec creates: filter and set were type-checked, but row matching was not simulated (no trunk rows exist yet).`
+      : '')
   return {
     success: true,
     mode: 'validate',
@@ -1570,11 +1638,31 @@ async function runUndo(
 // Entry point
 // ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * Some MCP clients serialize nested object parameters as JSON strings (v5 repaired
+ * this too, as a documented observed behavior). Parse and re-validate through the
+ * same operation schema, or fail with the repair spelled out.
+ */
+function operationsArray(
+  operations: ApplySpecParams['operations']
+): Exclude<ApplySpecParams['operations'], string> {
+  if (typeof operations !== 'string') return operations
+  try {
+    return z.array(operation).parse(JSON.parse(operations))
+  } catch {
+    throw new Error(
+      '"operations" arrived as a string that does not parse as a JSON operations array. ' +
+        'Pass an array of operation objects, e.g. [{"op":"add_records","tableId":"T","records":[…]}].'
+    )
+  }
+}
+
 export async function runApplySpec(
   env: GristEnv,
   params: ApplySpecParams
 ): Promise<ApplySpecOutput> {
-  const { docId, mode = 'apply', operations, undoToken } = params
+  const { docId, mode = 'apply', undoToken } = params
+  const operations = operationsArray(params.operations)
 
   if (mode === 'undo') {
     if (!undoToken) {

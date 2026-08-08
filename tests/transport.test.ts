@@ -8,7 +8,7 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { type GristEnv, getEnv } from '../src/env.js'
 import { RestError, rest } from '../src/rest.js'
-import { withDoc } from '../src/ws.js'
+import { WsConnection, withDoc } from '../src/ws.js'
 import { createTestDoc, createTestWorkspace, deleteWorkspace } from './helpers.js'
 import { ensureGrist } from './preload.js'
 
@@ -155,4 +155,15 @@ describe('ws', () => {
       expect(trunkTables.tables.some((t) => t.id === 'T2')).toBe(false)
     })
   }, 60_000)
+})
+
+describe('closed-socket guard', () => {
+  test('call() on a closed connection rejects instead of hanging forever', async () => {
+    // send() on a non-OPEN WebSocket is silently discarded (WHATWG), and the close
+    // event has already drained the pending map — without the readyState guard this
+    // promise would never settle and the tool call would hang the MCP client.
+    const conn = await WsConnection.connect(env)
+    conn.close()
+    expect(conn.call('openDoc', docId)).rejects.toThrow(/closed/)
+  })
 })

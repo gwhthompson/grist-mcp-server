@@ -87,13 +87,18 @@ const Cell = z.union([
 const DEFAULT_LIMIT = 100
 const MAX_LIMIT = 1000
 
+const WhereRecord = z.record(z.string(), z.union([Cell, z.array(Cell)]))
+
 export const QuerySchema = z.strictObject({
   docId: DocId,
   tableId: TableId.describe(
     'Records lane: the table to read. Provide this OR `sql`, never both.'
   ).optional(),
   where: z
-    .record(z.string(), z.union([Cell, z.array(Cell)]))
+    .union([
+      WhereRecord,
+      z.string().describe('The same filter as a JSON-encoded string, for clients that serialize it')
+    ])
     .optional()
     .describe(
       'Records lane. Equality filter: column → value (or a list of acceptable values = IN). ' +
@@ -141,6 +146,9 @@ export const QuerySchema = z.strictObject({
 
 /** The parsed tool input — what runQuery takes. */
 export type QueryParams = z.infer<typeof QuerySchema>
+
+/** QueryParams after the stringified-`where` repair — what the records lane takes. */
+type RecordsParams = Omit<QueryParams, 'where'> & { where?: z.infer<typeof WhereRecord> }
 
 const QueryOutputSchema = z.object({
   success: z.boolean(),
@@ -209,7 +217,7 @@ function isoDate(epochSeconds: number): string {
  * Query string for the typed read. The endpoint has no offset, so we over-fetch
  * offset+limit+1 rows: the one row past the page is what tells us more exist.
  */
-function recordsSearchParams(params: QueryParams, fetchLimit: number): URLSearchParams {
+function recordsSearchParams(params: RecordsParams, fetchLimit: number): URLSearchParams {
   const search = new URLSearchParams({ cellFormat: 'typed', limit: String(fetchLimit) })
   const { where, sort } = params
   if (where && Object.keys(where).length > 0) {
@@ -225,7 +233,7 @@ async function runRecordsLane(
   env: GristEnv,
   docId: string,
   tableId: string,
-  params: QueryParams
+  params: RecordsParams
 ): Promise<QueryOutput> {
   const { where, columns, limit = DEFAULT_LIMIT, offset = 0 } = params
   const cappedLimit = Math.min(Math.max(Math.trunc(limit), 1), MAX_LIMIT)
@@ -288,6 +296,15 @@ const WRAPPER_INCOMPATIBLE_SQL = /^\s*(?:pragma|explain|values)\b/i
 /** A `;` with more input after it — a second statement, rather than a trailing terminator. */
 const MULTI_STATEMENT_SQL = /;\s*\S/
 
+/** Quoted literals/identifiers blanked (SQLite '' and "" escapes included), so a `;` inside `'a; b'` cannot read as a statement break. */
+function stripQuotedSql(sql: string): string {
+  return sql.replace(/'[^']*(?:''[^']*)*'|"[^"]*(?:""[^"]*)*"/g, "''")
+}
+
+function isMultiStatement(sql: string): boolean {
+  return MULTI_STATEMENT_SQL.test(stripQuotedSql(sql))
+}
+
 /** Grist's own error text, or null when the failure is not the engine rejecting the statement. */
 function engineSqlError(err: unknown): string | null {
   if (!(err instanceof RestError) || err.status !== 400) return null
@@ -310,7 +327,7 @@ function localLaneReason(sql: string, engineError: string): string | null {
   // complaint, so a local copy would answer from part of the input. Refuse instead —
   // the engine catches most of these itself with a `near ";"` syntax error, but not
   // when the statement leads with PRAGMA/EXPLAIN/VALUES and fails the wrapper first.
-  if (MULTI_STATEMENT_SQL.test(sql)) return null
+  if (isMultiStatement(sql)) return null
   if (engineError.includes('only select statements are supported')) {
     return 'the endpoint only runs statements containing SELECT'
   }
@@ -353,8 +370,11 @@ async function runLocalSql(
   }
 
   // Binary body, so this is a raw fetch rather than the JSON rest() helper.
+  // Generous timeout: a large document is a legitimately slow download, but a
+  // wedged instance must not hang the tool call forever.
   const res = await fetch(`${env.baseUrl}/api/docs/${docId}/download`, {
-    headers: { Authorization: `Bearer ${env.apiKey}` }
+    headers: { Authorization: `Bearer ${env.apiKey}` },
+    signal: AbortSignal.timeout(120_000)
   })
   if (!res.ok) {
     throw new RestError(res.status, await res.text(), 'GET', `/docs/${docId}/download`)
@@ -420,7 +440,7 @@ async function runSqlLane(
     if (reason === null) {
       throw new Error(
         `Grist rejected the SQL: ${engineError}. ` +
-          (MULTI_STATEMENT_SQL.test(sql)
+          (isMultiStatement(sql)
             ? 'Send ONE statement — the endpoint wraps it as `select * from (…)`, so a semicolon between ' +
               'statements is a syntax error, and only the first statement would ever run.'
             : 'Check table and column names against grist_get_schema (they are the Grist ids, ' +
@@ -460,6 +480,23 @@ async function runSqlLane(
 
 const RECORDS_ONLY_FIELDS = ['tableId', 'where', 'columns', 'sort', 'limit', 'offset'] as const
 
+/**
+ * Some MCP clients serialize nested object parameters as JSON strings (v5
+ * repaired this too, as a documented observed behavior). Parse and re-validate
+ * through the same record schema, or fail with the repair spelled out.
+ */
+function whereObject(where: QueryParams['where']): Exclude<QueryParams['where'], string> {
+  if (typeof where !== 'string') return where
+  try {
+    return WhereRecord.parse(JSON.parse(where))
+  } catch {
+    throw new Error(
+      '"where" arrived as a string that does not parse as a JSON filter object. ' +
+        'Pass an object like {"Status": "Active"} (or a list for IN: {"Status": ["Active", "Lead"]}).'
+    )
+  }
+}
+
 export async function runQuery(env: GristEnv, params: QueryParams): Promise<QueryOutput> {
   const { docId, tableId, sql, sqlArgs } = params
 
@@ -486,7 +523,7 @@ export async function runQuery(env: GristEnv, params: QueryParams): Promise<Quer
         'or "sql" (a read-only SELECT over the whole document). List tables with grist_get_schema.'
     )
   }
-  return await runRecordsLane(env, docId, tableId, params)
+  return await runRecordsLane(env, docId, tableId, { ...params, where: whereObject(params.where) })
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

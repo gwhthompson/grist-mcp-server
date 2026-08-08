@@ -628,3 +628,35 @@ describe('pristine-Table1 auto-drop', () => {
     expect(await tableIds(fresh)).toEqual(['Table1'])
   }, 60_000)
 })
+
+describe('review locks — maxRows cap, stringified operations', () => {
+  beforeAll(async () => {
+    await createTable(env, docId, 'Caps', [{ id: 'N', fields: { type: 'Int', label: 'N' } }])
+    await addRecords(env, docId, 'Caps', [{ N: 1 }, { N: 2 }, { N: 3 }, { N: 4 }, { N: 5 }])
+  }, 60_000)
+
+  test('a where-op matching more rows than maxRows fails loudly instead of part-deleting', async () => {
+    const result = await apply([
+      { op: 'delete_where', tableId: 'Caps', where: { N: [1, 2, 3, 4, 5] }, maxRows: 3 }
+    ])
+    expect(result.success).toBe(false)
+    expect(result.message).toMatch(/more than 3 rows match/)
+    // The op refused before the wire — every row survives.
+    expect((await records(env, docId, 'Caps')).length).toBe(5)
+  }, 60_000)
+
+  test('operations accepts the JSON-encoded string form some clients send', async () => {
+    const result = await runApplySpec(env, {
+      docId,
+      operations: JSON.stringify([{ op: 'add_records', tableId: 'Caps', records: [{ N: 9 }] }])
+    })
+    expect(result.success).toBe(true)
+    expect((await records(env, docId, 'Caps')).some((r) => r.fields.N === 9)).toBe(true)
+  }, 60_000)
+
+  test('a malformed operations string gets the repair spelled out', async () => {
+    expect(runApplySpec(env, { docId, operations: 'add a table please' })).rejects.toThrow(
+      /JSON operations array/
+    )
+  })
+})

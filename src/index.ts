@@ -11,6 +11,8 @@
  * come from the tool file itself, so the five files below are the whole server.
  */
 
+import { realpathSync } from 'node:fs'
+import { pathToFileURL } from 'node:url'
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import type { ToolAnnotations } from '@modelcontextprotocol/sdk/types.js'
@@ -97,7 +99,21 @@ async function main(): Promise<void> {
 }
 
 // The test suite imports createServer; only a direct launch starts the transport.
-if (import.meta.url === `file://${process.argv[1]}`) {
+// argv[1] must go through pathToFileURL (percent-encoding, e.g. spaces) and
+// realpath (npm .bin symlinks — Node realpaths the ESM main module, so a naive
+// string compare never matches and the published bin silently exits 0).
+function isDirectLaunch(): boolean {
+  const entry = process.argv[1]
+  if (!entry) return false
+  if (import.meta.url === pathToFileURL(entry).href) return true
+  try {
+    return import.meta.url === pathToFileURL(realpathSync(entry)).href
+  } catch {
+    return false
+  }
+}
+
+if (isDirectLaunch()) {
   main().catch((err: Error) => {
     console.error(`grist-mcp-server failed to start: ${err.message}`)
     process.exit(1)

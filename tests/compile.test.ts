@@ -701,3 +701,120 @@ describe('schema projection', () => {
     expect([...(schema.get('People') ?? new Map()).keys()]).toEqual(['Name'])
   })
 })
+
+describe('visibleCol existence — validate/apply parity lives in compile', () => {
+  test('visibleCol must name an existing column of the referenced table', () => {
+    expect(() =>
+      compileOps(
+        [
+          {
+            op: 'add_column',
+            tableId: 'T',
+            column: { colId: 'X', type: 'Ref:People', visibleCol: 'Nope' }
+          }
+        ],
+        SCHEMA
+      )
+    ).toThrow(/is not a column of "People".*Available columns: Name, Email/)
+  })
+
+  test('a Ref to a table that exists nowhere names the missing table', () => {
+    expect(() =>
+      compileOps(
+        [
+          {
+            op: 'add_column',
+            tableId: 'T',
+            column: { colId: 'X', type: 'Ref:Ghost', visibleCol: 'Name' }
+          }
+        ],
+        SCHEMA
+      )
+    ).toThrow(/references table "Ghost", which does not exist/)
+  })
+
+  test('a self-referential add_table sees its own columns', () => {
+    const actions = compileOps(
+      [
+        {
+          op: 'add_table',
+          tableId: 'Employees',
+          columns: [
+            { colId: 'Name', type: 'Text' },
+            { colId: 'Manager', type: 'Ref:Employees', visibleCol: 'Name' }
+          ]
+        }
+      ],
+      SCHEMA
+    ).flatMap((b) => b.actions)
+    expect(actions[0]?.[0]).toBe('AddTable')
+  })
+
+  test('visibleCol resolves against a table created earlier in the same spec', () => {
+    const actions = compileOps(
+      [
+        { op: 'add_table', tableId: 'Vendors', columns: [{ colId: 'Title', type: 'Text' }] },
+        {
+          op: 'add_column',
+          tableId: 'T',
+          column: { colId: 'V', type: 'Ref:Vendors', visibleCol: 'Title' }
+        }
+      ],
+      SCHEMA
+    ).flatMap((b) => b.actions)
+    expect(actions).toHaveLength(2)
+  })
+})
+
+describe('widgetOptions value guards — Grist stores the string opaquely, so a typo is silent', () => {
+  const col = (widgetOptions: Record<string, unknown>) => () =>
+    compileOps(
+      [{ op: 'add_column', tableId: 'T', column: { colId: 'W', type: 'Text', widgetOptions } }],
+      SCHEMA
+    )
+
+  test('colors must be hex, not names', () => {
+    expect(col({ fillColor: 'red' })).toThrow(/must be a hex color/)
+    expect(col({ textColor: '#12345' })).toThrow(/must be a hex color/)
+  })
+
+  test('alignment is a closed enum', () => {
+    expect(col({ alignment: 'middle' })).toThrow(/"left", "center" or "right"/)
+  })
+
+  test('currency must be a 3-letter uppercase code', () => {
+    expect(col({ currency: 'usd' })).toThrow(/ISO-4217/)
+  })
+
+  test('valid values and unknown keys pass through verbatim', () => {
+    const action = only([
+      {
+        op: 'add_column',
+        tableId: 'T',
+        column: {
+          colId: 'W',
+          type: 'Text',
+          widgetOptions: { fillColor: '#FF0000', alignment: 'right', currency: 'USD', custom: 'x' }
+        }
+      }
+    ])
+    const info = action[3] as { widgetOptions: string }
+    expect(JSON.parse(info.widgetOptions)).toEqual({
+      fillColor: '#FF0000',
+      alignment: 'right',
+      currency: 'USD',
+      custom: 'x'
+    })
+  })
+})
+
+describe('update_where empty-match typing', () => {
+  test('the `set` is type-checked even when no rows matched', () => {
+    expect(() =>
+      compileOps(
+        [{ op: 'update_where', tableId: 'T', matchedRowIds: [], set: { Age: 'ancient' } }],
+        SCHEMA
+      )
+    ).toThrow(/contains no digits/)
+  })
+})

@@ -21,21 +21,35 @@ export class RestError extends Error {
   }
 }
 
+const REST_TIMEOUT_MS = 30_000
+
 export async function rest<T>(
   env: GristEnv,
   method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE',
   path: string,
   body?: unknown
 ): Promise<T> {
-  const res = await fetch(`${env.baseUrl}/api${path}`, {
-    method,
-    headers: {
-      Authorization: `Bearer ${env.apiKey}`,
-      ...(body !== undefined ? { 'Content-Type': 'application/json' } : {})
-    },
-    ...(body !== undefined ? { body: JSON.stringify(body) } : {})
-  })
-  const text = await res.text()
+  let res: Response
+  let text: string
+  try {
+    res = await fetch(`${env.baseUrl}/api${path}`, {
+      method,
+      headers: {
+        Authorization: `Bearer ${env.apiKey}`,
+        ...(body !== undefined ? { 'Content-Type': 'application/json' } : {})
+      },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      signal: AbortSignal.timeout(REST_TIMEOUT_MS)
+    })
+    text = await res.text()
+  } catch (err) {
+    if ((err as Error).name === 'TimeoutError') {
+      throw new Error(
+        `${method} ${path} timed out after ${REST_TIMEOUT_MS / 1000}s — the Grist instance is unresponsive`
+      )
+    }
+    throw err
+  }
   if (!res.ok) throw new RestError(res.status, text, method, path)
   return text ? (JSON.parse(text) as T) : (undefined as T)
 }

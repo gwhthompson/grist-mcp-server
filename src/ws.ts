@@ -65,6 +65,7 @@ interface CommFrame {
  * `event.data` typed as string without casts.
  */
 interface CommSocket {
+  readonly readyState: number
   send(data: string): void
   close(): void
   addEventListener(type: 'message', listener: (event: { data: string }) => void): void
@@ -130,6 +131,14 @@ export class WsConnection {
   }
 
   call(method: string, ...args: unknown[]): Promise<unknown> {
+    // send() on a closing/closed socket is silently discarded (WHATWG), and the
+    // close event has already drained `pending` — without this guard the promise
+    // would never settle and the tool call would hang forever.
+    if (this.ws.readyState !== 1 /* OPEN */) {
+      return Promise.reject(
+        new Error(`WS ${method}: connection to Grist is closed — retry the tool call`)
+      )
+    }
     const reqId = this.nextReqId++
     return new Promise((resolve, reject) => {
       this.pending.set(reqId, { resolve, reject })

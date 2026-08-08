@@ -66,10 +66,11 @@ jobs:
         uses: actions/setup-node@v6
         with:
           node-version: ${{ env.NODE_VERSION }}
-          cache: 'npm'
 
-      - name: Install dependencies
-        run: npm ci
+      # bun.lock is the only lockfile in this repo; npm audit needs a package-lock,
+      # so generate one in place (no node_modules install) just for the scan.
+      - name: Generate lockfile for audit
+        run: npm install --package-lock-only --ignore-scripts
 
       - name: Run npm audit
         run: |

@@ -113,7 +113,7 @@ export interface CompiledBatch {
 // ─────────────────────────────────────────────────────────────────────────────
 
 const LIST_TYPES = new Set(['ChoiceList', 'RefList', 'Attachments'])
-const REF_TYPE_RE = /^(?:Ref|RefList):.+$/
+const REF_TYPE_RE = /^(?:Ref|RefList):(.+)$/
 /** GristObjCode markers — a value read back FROM Grist, never valid input. */
 const GRIST_OBJ_CODE = /^[ELRrOPUVSCDd]$/
 /** Bool words Grist coerces (case-insensitive, trimmed). Anything else → silent AltText. */
@@ -484,11 +484,16 @@ function groupUpdate(
 // Column definitions
 // ─────────────────────────────────────────────────────────────────────────────
 
+const HEX_COLOR_RE = /^#[0-9A-Fa-f]{6}(?:[0-9A-Fa-f]{2})?$/
+const CURRENCY_RE = /^[A-Z]{3}$/
+const ALIGNMENTS = new Set(['left', 'center', 'right'])
+
 /**
- * Structural widgetOptions guard, successor to the 412-LOC per-type Zod schema: Grist stores
- * widgetOptions as a JSON string and validates the contents itself, so we check the shape (plain
- * object), catch the one trap our own API creates (visibleCol nested inside), and pass every
- * top-level key through untouched.
+ * widgetOptions guard, successor to the 412-LOC per-type Zod schema: Grist stores widgetOptions
+ * as an OPAQUE JSON string — the engine never validates its contents, and the UI silently ignores
+ * a malformed value — so this is the only place a bad value can be caught. Shape check, the one
+ * trap our own API creates (visibleCol nested inside), and value checks for the keys where a typo
+ * is silent breakage (colors, alignment, currency). Unknown keys pass through untouched.
  */
 function widgetOptionsJson(
   raw: unknown,
@@ -508,12 +513,44 @@ function widgetOptionsJson(
         'Move it out: {colId:"Owner", type:"Ref:People", visibleCol:"Email"}.'
     )
   }
+  assertWidgetOptionValues(options, colId)
   if (choices !== undefined) options.choices = choices
   return Object.keys(options).length > 0 ? JSON.stringify(options) : undefined
 }
 
-/** visibleCol only means anything on a reference column — catch the mismatch before the wire. */
-function assertVisibleColType(spec: Partial<ColumnSpec>, colId: string): void {
+/** The keys where a typo is silent breakage in the UI — everything else passes through. */
+function assertWidgetOptionValues(options: Record<string, unknown>, colId: string): void {
+  for (const key of ['fillColor', 'textColor'] as const) {
+    const value = options[key]
+    if (value !== undefined && (typeof value !== 'string' || !HEX_COLOR_RE.test(value))) {
+      throw new Error(
+        `Column "${colId}": widgetOptions.${key} must be a hex color like "#FD8182" ` +
+          `(#RRGGBB or #RRGGBBAA), received ${JSON.stringify(value)}. Named colors are not supported.`
+      )
+    }
+  }
+  if (options.alignment !== undefined && !ALIGNMENTS.has(options.alignment as string)) {
+    throw new Error(
+      `Column "${colId}": widgetOptions.alignment must be "left", "center" or "right", ` +
+        `received ${JSON.stringify(options.alignment)}.`
+    )
+  }
+  const currency = options.currency
+  if (currency !== undefined && (typeof currency !== 'string' || !CURRENCY_RE.test(currency))) {
+    throw new Error(
+      `Column "${colId}": widgetOptions.currency must be a 3-letter ISO-4217 code like "USD", ` +
+        `received ${JSON.stringify(currency)}.`
+    )
+  }
+}
+
+/**
+ * visibleCol only means anything on a reference column, and it must NAME an existing column of the
+ * referenced table — checked here, against the projected schema, so a typo fails compile in BOTH
+ * apply and validate mode instead of passing validate and then failing apply mid-spec (the display
+ * wiring itself runs only on the apply path).
+ */
+function assertVisibleColType(spec: Partial<ColumnSpec>, colId: string, schema: DocSchema): void {
   if (spec.visibleCol === undefined) return
   if (spec.type === undefined) {
     throw new Error(
@@ -522,10 +559,25 @@ function assertVisibleColType(spec: Partial<ColumnSpec>, colId: string): void {
         'type:"Ref:TargetTable" (or "RefList:TargetTable").'
     )
   }
-  if (!REF_TYPE_RE.test(spec.type)) {
+  const target = REF_TYPE_RE.exec(spec.type)?.[1]
+  if (target === undefined) {
     throw new Error(
       `Column "${colId}" sets visibleCol "${spec.visibleCol}" but its type is "${spec.type}". ` +
         'visibleCol applies only to Ref:TableId / RefList:TableId columns.'
+    )
+  }
+  const targetCols = schema.get(target)
+  if (targetCols === undefined) {
+    throw new Error(
+      `Column "${colId}": type "${spec.type}" references table "${target}", which does not ` +
+        'exist at this point in the spec. Create it with an earlier add_table op, or fix the type.'
+    )
+  }
+  if (!targetCols.has(spec.visibleCol)) {
+    const available = [...targetCols.keys()].filter((c) => c !== 'manualSort')
+    throw new Error(
+      `Column "${colId}": visibleCol "${spec.visibleCol}" is not a column of "${target}". ` +
+        `Available columns: ${available.join(', ')}.`
     )
   }
 }
@@ -538,8 +590,12 @@ function assertVisibleColType(spec: Partial<ColumnSpec>, colId: string): void {
  * `formula` and no isFormula mint a DATA column whose formula runs once as a default, silently
  * stringifying results into the (defaulted-Text) column and hiding formula errors from validate.
  */
-function colInfo(spec: Partial<ColumnSpec>, colId: string): Record<string, unknown> {
-  assertVisibleColType(spec, colId)
+function colInfo(
+  spec: Partial<ColumnSpec>,
+  colId: string,
+  schema: DocSchema
+): Record<string, unknown> {
+  assertVisibleColType(spec, colId, schema)
   const info: Record<string, unknown> = {}
   if (spec.type !== undefined) info.type = spec.type
   if (spec.label !== undefined) info.label = spec.label
@@ -584,7 +640,7 @@ function isSchemaOp(op: Operation): op is SchemaOperation {
   return SCHEMA_OPS.has(op.op)
 }
 
-function emitSchema(op: SchemaOperation): UserAction[] {
+function emitSchema(op: SchemaOperation, schema: DocSchema): UserAction[] {
   switch (op.op) {
     case 'add_table': {
       if (op.columns.length === 0) {
@@ -598,7 +654,7 @@ function emitSchema(op: SchemaOperation): UserAction[] {
       // forced into Text would store stringified numbers.
       const columns = op.columns.map((c) => ({
         id: c.colId,
-        ...colInfo(c, c.colId),
+        ...colInfo(c, c.colId, schema),
         type: c.type ?? (c.formula && c.isFormula !== false ? 'Any' : 'Text')
       }))
       return [['AddTable', op.tableId, columns]]
@@ -608,7 +664,9 @@ function emitSchema(op: SchemaOperation): UserAction[] {
     case 'remove_table':
       return [['RemoveTable', op.tableId]]
     case 'add_column':
-      return [['AddColumn', op.tableId, op.column.colId, colInfo(op.column, op.column.colId)]]
+      return [
+        ['AddColumn', op.tableId, op.column.colId, colInfo(op.column, op.column.colId, schema)]
+      ]
     case 'modify_column': {
       if (op.changes.colId !== undefined && op.changes.colId !== op.colId) {
         throw new Error(
@@ -616,7 +674,7 @@ function emitSchema(op: SchemaOperation): UserAction[] {
             `"${op.changes.colId}" — use a rename_column op for that.`
         )
       }
-      return [['ModifyColumn', op.tableId, op.colId, colInfo(op.changes, op.colId)]]
+      return [['ModifyColumn', op.tableId, op.colId, colInfo(op.changes, op.colId, schema)]]
     }
     case 'rename_column':
       return [['RenameColumn', op.tableId, op.colId, op.newColId]]
@@ -687,9 +745,12 @@ function emitData(op: DataOperation, schema: DocSchema): UserAction[] {
     case 'upsert_records':
       return op.records.length > 0 ? emitUpsert(op, cols) : []
     case 'update_where': {
+      // Encode BEFORE the empty-match return: a mistyped `set` is wrong whether or not
+      // any row matched today, and validate mode leans on this check for tables the
+      // spec itself creates (where matching is never simulated).
+      const encoded = encodeFields(op.set, cols, op.tableId)
       if (op.matchedRowIds.length === 0) return []
       // One value broadcast per matched row → rectangular by construction, asserted anyway.
-      const encoded = encodeFields(op.set, cols, op.tableId)
       const columns: Record<string, CellValue[]> = {}
       for (const [colId, value] of Object.entries(encoded)) {
         columns[colId] = op.matchedRowIds.map(() => value)
@@ -803,8 +864,12 @@ export function compileOps(ops: Operation[], schema: DocSchema): CompiledBatch[]
     let actions: UserAction[]
     try {
       if (schemaOp) {
-        actions = emitSchema(op)
+        // Project BEFORE emitting so intra-op references resolve — a self-referential
+        // add_table (Manager Ref:Employees inside Employees, visibleCol Name) must see
+        // its own table. Compile is all-or-nothing, so mutating `working` ahead of a
+        // throw discards with the rest.
         project(working, op)
+        actions = emitSchema(op, working)
       } else {
         actions = emitData(op, working)
       }

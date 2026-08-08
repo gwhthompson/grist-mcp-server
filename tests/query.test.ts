@@ -383,3 +383,38 @@ describe('local lane (materialize)', () => {
     TIMEOUT
   )
 })
+
+describe('review locks — stringified where, literal-safe multi-statement check', () => {
+  test(
+    'where accepts the JSON-encoded string form some clients send',
+    async () => {
+      const r = await query({ tableId: 'Invoices', where: '{"Status": "Overdue"}' })
+      expect(r.rowCount).toBe(2)
+      expect(r.records.every((x) => x.Status === 'Overdue')).toBe(true)
+    },
+    TIMEOUT
+  )
+
+  test(
+    'a malformed where string gets the repair spelled out',
+    async () => {
+      await expect(query({ tableId: 'Invoices', where: 'Status = Overdue' })).rejects.toThrow(
+        /JSON filter object/
+      )
+    },
+    TIMEOUT
+  )
+
+  test(
+    'a semicolon inside a string literal is ONE statement, answered locally',
+    async () => {
+      // The engine refuses VALUES at the wrapper; the multi-statement check must not
+      // mistake the quoted semicolon for a second statement and block the fallback.
+      const r = await query({ sql: "values ('a; b')" })
+      expect(r.via).toBe('local')
+      expect(r.rowCount).toBe(1)
+      expect(Object.values(r.records[0] ?? {})).toContain('a; b')
+    },
+    TIMEOUT
+  )
+})

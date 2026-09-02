@@ -32,6 +32,18 @@ export type UserAction = [string, ...unknown[]]
 /** ['TableData', tableId, rowIds, colValues] */
 export type TableDataAction = [string, string, number[], Record<string, CellValue[]>]
 
+/** A fetched meta table zipped into plain rows — the lookup shape every meta reader wants. */
+export type MetaRow = Record<string, CellValue> & { id: number }
+
+export function metaRows(table: TableDataAction): MetaRow[] {
+  const [, , rowIds, columns] = table
+  return rowIds.map((id, i) => {
+    const row: MetaRow = { id }
+    for (const [colId, values] of Object.entries(columns)) row[colId] = values[i] ?? null
+    return row
+  })
+}
+
 export interface ApplyResult {
   actionNum: number
   actionHash: string | null

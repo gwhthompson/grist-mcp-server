@@ -3,7 +3,7 @@
   "name": "io.github.gwhthompson/grist-mcp-server",
   "title": "Grist",
   "description": "5 tools for managing Grist documents with AI",
-  "version": "3.0.0",
+  "version": "3.1.0",
   "websiteUrl": "https://github.com/gwhthompson/grist-mcp-server",
   "repository": {
     "url": "https://github.com/gwhthompson/grist-mcp-server",
@@ -13,7 +13,7 @@
     {
       "registryType": "npm",
       "identifier": "grist-mcp-server",
-      "version": "3.0.0",
+      "version": "3.1.0",
       "runtimeHint": "bunx",
       "transport": {
         "type": "stdio"

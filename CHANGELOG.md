@@ -5,6 +5,33 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.1.0] - 2026-09-02
+
+The document-design release: everything a sophisticated Grist document needs beyond tables and records, each capability probed live on Grist 1.7.17 and verified in the rendered UI.
+
+### Added
+
+- **Conditional formatting.** A column's `rules` (on `add_table` / `add_column` / `modify_column`) declares its conditional cell styles — the complete list, in priority order, each a Python predicate plus a style (`fillColor`, `textColor`, `fontBold`, `fontItalic`, `fontUnderline`, `fontStrikethrough`). The new `set_row_rules` op declares a table's whole-row styles. Rules are minted through the engine's own `AddEmptyRule` path, replaced declaratively, cleared with `[]`, and reverted by the spec's undo token like everything else.
+- **Summary widgets.** `groupBy` on a page widget makes it a summary of its table: Grist mints (or reuses) `<Table>_summary_<Col>_<Col>` with `group`, `count` and a SUM per numeric column; the op reports the minted id in `resolvedWidgetTables`, and `add_column` on that table adds further aggregates.
+- **Chart and custom widgets.** `widgetType:"chart"` with `chart:{type, options}` (bar, pie, donut, area, line, scatter, kaplan_meier; stacked, orientation, log/invert axes, markers, error bars, donut hole…), axes taken from `columns`. `widgetType:"custom"` with `custom:{url, access}`.
+- **Per-widget configuration.** `columns` (the columns a widget shows, in order), `sort` (`"-Amount"`, `"Name:naturalSort"`) and `filters` (included / excluded values, `min` / `max` ranges, ISO dates accepted, `pinned`) on every widget, in `create_page` and `set_page` alike — a faithful re-declaration writes nothing.
+- **More link shapes.** `linkTo` now resolves every link the Grist client supports: the same table (a detail card that follows the selected record), a reference in the child table (the usual filter, still preferred), a reference in the source table (the referenced record), a `RefList` either way, and a summary widget selecting its group's rows. `linkVia` names a column in either table.
+- **Page position.** `position` on `create_page` / `set_page` places a page in the navigation.
+- **Column extras.** `description`; trigger-formula settings `recalcWhen` (`default` / `never` / `manual`) and `recalcDeps`; `reverseCol` to mint a two-way reverse reference column in the referenced table under the id you name.
+- **`grist_get_schema includeColumns`** returns every column's editable settings in `modify_column`'s own vocabulary — widgetOptions, rules, description, visibleCol, trigger settings, reverse column — and each table's row rules, so a model reads what is stored before it changes it. `includePages` widgets now also carry `columns`, `sort`, `filters`, `chart`, `custom` and `groupBy`.
+
+### Fixed
+
+- **`modify_column` no longer clobbers formatting.** `widgetOptions` merges over the stored options (a key set to `null` deletes it; a change of base type starts clean, as the Grist UI does), and `choices` keeps the choice colours. Previously `{widgetOptions:{decimals:0}}` wiped a column's currency and a new `choices` list wiped `choiceOptions`.
+- A same-table card link was refused with advice to add a self-referencing Ref column; it now just works.
+- `description` on `add_table` / `add_column` was silently dropped by the engine's `AddColumn`; it is now written as a follow-up `ModifyColumn` against the resolved column id.
+- `visibleCol` on `modify_column` no longer requires restating `type`.
+
+### Changed
+
+- After each applied segment the orchestrator re-reads the schema from the engine instead of projecting it, so a later op in the same spec merges over exactly what is stored (including the rule styles just written and any collision-suffixed ids).
+- `mode:"validate"` reports how many post-write wirings (rules, trigger settings, reverse columns) the fork replay could not exercise.
+
 ## [3.0.0] - 2026-09-01
 
 A clean-slate rebuild on Grist's own engine channel, packaged as a modern MCP server.

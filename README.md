@@ -83,9 +83,9 @@ Each tool ships its own description, strict input schema and output schema over 
 ## How the tools fit together
 
 1. **`grist_get_workspaces`** finds the `docId` (or a `workspaceId` for `grist_create_document`).
-2. **`grist_get_schema`** returns the Python the data engine compiles for the document plus `.pyi` stubs with `Literal[...]` choices and `Ref` targets. Add `includePages` for page and widget ids.
+2. **`grist_get_schema`** returns the Python the data engine compiles for the document plus `.pyi` stubs with `Literal[...]` choices and `Ref` targets. Add `includePages` for page and widget ids (with each widget's columns, sort, filters, chart and link), and `includeColumns` for every column's formatting, conditional rules and other editable settings.
 3. **`grist_query`** reads: pass `tableId` for a typed, filtered read of one table (dates as ISO strings, references as row ids, formula errors named), or `sql` for joins and aggregates across the document.
-4. **`grist_apply_spec`** writes: an ordered list of operations — tables, columns, records, keyed upserts, conditional `update_where` / `delete_where`, and pages with widget links and layout — applied in one undo bundle.
+4. **`grist_apply_spec`** writes: an ordered list of operations — tables, columns (types, formatting, conditional cell rules, descriptions, trigger formulas, two-way reverse refs), records, keyed upserts, conditional `update_where` / `delete_where`, table row rules, and pages with grid / card / form / chart / custom / summary widgets, cursor links, per-widget columns, sort, filters, layout and position — applied in one undo bundle.
    - `mode:"validate"` replays the same spec on a throwaway fork and returns real formula errors with Python tracebacks. Nothing touches the document.
    - Every apply returns an `undoToken`; `mode:"undo"` reverts the whole spec in one call. A mid-spec failure is rolled back automatically and reported.
    - `update_where` / `delete_where` take `dryRun:true` to count matches first and refuse to touch more rows than `maxRows`.
@@ -101,16 +101,23 @@ Each tool ships its own description, strict input schema and output schema over 
     { "op": "add_table", "tableId": "Contacts", "columns": [
       { "colId": "Name", "type": "Text" },
       { "colId": "Company", "type": "Ref:Companies", "visibleCol": "Name" },
-      { "colId": "Status", "type": "Choice", "choices": ["Lead", "Active"] }
+      { "colId": "Status", "type": "Choice", "choices": ["Lead", "Active"],
+        "widgetOptions": { "choiceOptions": { "Active": { "fillColor": "#B1FFE2" } } } },
+      { "colId": "Value", "type": "Numeric", "widgetOptions": { "numMode": "currency", "currency": "GBP" },
+        "rules": [{ "formula": "$Value > 10000", "style": { "fontBold": true, "fillColor": "#FFE7B1" } }] }
     ] },
     { "op": "add_records", "tableId": "Companies", "records": [{ "Name": "Acme" }] },
     { "op": "create_page", "name": "CRM", "widgets": [
       { "tableId": "Companies" },
-      { "tableId": "Contacts", "linkTo": 0 }
-    ] }
+      { "tableId": "Contacts", "linkTo": 0, "sort": ["-Value"], "columns": ["Name", "Status", "Value"] },
+      { "tableId": "Contacts", "widgetType": "card", "linkTo": 1 },
+      { "tableId": "Contacts", "groupBy": ["Status"], "title": "Pipeline" }
+    ], "layout": [{ "widget": 0 }, { "columns": [1, 2], "sizes": [2, 1] }, { "widget": 3 }] }
   ]
 }
 ```
+
+The last page is a company list, a contact list filtered by the selected company and sorted by value, a card that follows the selected contact, and a summary of contacts by status — with a currency format, a coloured choice and a conditional highlight, all in one reversible call.
 
 ## Protocol surface
 

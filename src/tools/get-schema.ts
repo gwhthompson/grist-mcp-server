@@ -18,7 +18,14 @@
  *
  * `includePages` adds the page tree (real `_grist_Views` rowIds + sectionRefs),
  * which is what grist_apply_spec's set_page / remove_page take — and it reports
- * exactly the fields set_page declares, so read → edit → set_page round-trips.
+ * exactly the fields set_page declares (type, title, link, columns, sort, filters,
+ * chart, custom, groupBy), so read → edit → set_page round-trips.
+ *
+ * `includeColumns` adds every column's EDITABLE settings in modify_column's own
+ * vocabulary — widgetOptions, conditional rules, description, visibleCol, trigger
+ * settings, reverse column — plus each table's row rules. Read before you modify:
+ * it is how a model re-declares a rule list or extends a widgetOptions object
+ * without guessing what is stored.
  */
 
 import { z } from 'zod'
@@ -39,6 +46,48 @@ function metaRows(meta: Record<string, TableDataAction>, tableId: string): MetaR
     const row: MetaRow = { id }
     for (const [colId, values] of Object.entries(columns)) row[colId] = values[i] ?? null
     return row
+  })
+}
+
+function parseJson(stored: unknown): Record<string, unknown> {
+  if (typeof stored !== 'string' || !stored) return {}
+  try {
+    const parsed: unknown = JSON.parse(stored)
+    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {}
+  } catch {
+    return {}
+  }
+}
+
+/** `["L", 3, 7]` → `[3, 7]`. */
+function refList(value: unknown): number[] {
+  return Array.isArray(value) && value[0] === 'L'
+    ? value.slice(1).filter((v): v is number => typeof v === 'number')
+    : []
+}
+
+/**
+ * A rule owner's conditional rules, zipped from its `rules` helper columns and the
+ * index-aligned `rulesOptions` styles — the shape `rules` / set_row_rules take back.
+ */
+function decodeRules(
+  rulesRefs: unknown,
+  options: Record<string, unknown>,
+  columnsById: Map<number, MetaRow>
+): RuleInfo[] {
+  const styles = Array.isArray(options.rulesOptions) ? (options.rulesOptions as unknown[]) : []
+  return refList(rulesRefs).flatMap((ref, i) => {
+    const helper = columnsById.get(ref)
+    if (!helper) return []
+    const style = styles[i]
+    return [
+      {
+        formula: String(helper.formula ?? ''),
+        style: style !== null && typeof style === 'object' ? (style as Record<string, unknown>) : {}
+      }
+    ]
   })
 }
 
@@ -158,6 +207,98 @@ function readTables(meta: Record<string, TableDataAction>, only?: string[]): Tab
     }))
 }
 
+const RECALC_WHEN_LABEL: Readonly<Record<number, ColumnDetail['recalcWhen']>> = {
+  0: 'default',
+  1: 'never',
+  2: 'manual'
+}
+
+const isUserColumn = (colId: unknown) =>
+  colId !== 'manualSort' && !String(colId).startsWith('gristHelper_')
+
+/** Trigger-formula settings — only meaningful on a DATA column that carries a formula. */
+function triggerDetail(
+  c: MetaRow,
+  columnsById: Map<number, MetaRow>
+): Pick<ColumnDetail, 'recalcWhen' | 'recalcDeps'> {
+  if (c.isFormula === true || !c.formula) return {}
+  const deps = refList(c.recalcDeps).flatMap((ref) => {
+    const dep = columnsById.get(ref)
+    return dep ? [String(dep.colId)] : []
+  })
+  return {
+    recalcWhen: RECALC_WHEN_LABEL[Number(c.recalcWhen ?? 0)] ?? 'default',
+    ...(deps.length > 0 ? { recalcDeps: deps } : {})
+  }
+}
+
+/** The bound reverse column as "Table.col", when there is one. */
+function reverseDetail(
+  c: MetaRow,
+  columnsById: Map<number, MetaRow>,
+  tables: Map<number, MetaRow>
+): Pick<ColumnDetail, 'reverseCol'> {
+  const reverse = columnsById.get(Number(c.reverseCol ?? 0))
+  const table = reverse ? tables.get(Number(reverse.parentId)) : undefined
+  return reverse && table ? { reverseCol: `${String(table.tableId)}.${String(reverse.colId)}` } : {}
+}
+
+/** One column's editable settings, in modify_column's vocabulary. */
+function columnDetail(
+  c: MetaRow,
+  columnsById: Map<number, MetaRow>,
+  tables: Map<number, MetaRow>
+): ColumnDetail {
+  const { rulesOptions: _rules, ...widgetOptions } = parseJson(c.widgetOptions)
+  const visible = columnsById.get(Number(c.visibleCol ?? 0))
+  const rules = decodeRules(c.rules, parseJson(c.widgetOptions), columnsById)
+  return {
+    colId: String(c.colId),
+    type: String(c.type),
+    label: String(c.label ?? ''),
+    isFormula: c.isFormula === true,
+    formula: String(c.formula ?? ''),
+    ...(c.description ? { description: String(c.description) } : {}),
+    ...(Object.keys(widgetOptions).length > 0 ? { widgetOptions } : {}),
+    ...(visible ? { visibleCol: String(visible.colId) } : {}),
+    ...(rules.length > 0 ? { rules } : {}),
+    ...triggerDetail(c, columnsById),
+    ...reverseDetail(c, columnsById, tables)
+  }
+}
+
+/** Every table with its columns' editable settings and its row rules. */
+function readColumnDetails(meta: Record<string, TableDataAction>, only?: string[]): TableDetail[] {
+  const requested = only ? new Set(only) : null
+  const tables = new Map(metaRows(meta, '_grist_Tables').map((t) => [t.id, t]))
+  const columns = metaRows(meta, '_grist_Tables_column')
+  const columnsById = new Map(columns.map((c) => [c.id, c]))
+  const sections = new Map(metaRows(meta, '_grist_Views_section').map((s) => [s.id, s]))
+
+  return [...tables.values()]
+    .filter((t) => !requested || requested.has(String(t.tableId)))
+    .sort((a, b) => String(a.tableId).localeCompare(String(b.tableId)))
+    .map((t) => {
+      const own = columns
+        .filter((c) => c.parentId === t.id)
+        .sort((a, b) => Number(a.parentPos) - Number(b.parentPos))
+      const source = tables.get(Number(t.summarySourceTable ?? 0))
+      const groupBy = own
+        .filter((c) => Number(c.summarySourceCol ?? 0) > 0)
+        .map((c) => String(c.colId))
+      const raw = sections.get(Number(t.rawViewSectionRef ?? 0))
+      const rowRules = raw ? decodeRules(raw.rules, parseJson(raw.options), columnsById) : []
+      return {
+        tableId: String(t.tableId),
+        ...(source ? { summarySourceTable: String(source.tableId), groupBy } : {}),
+        ...(rowRules.length > 0 ? { rowRules } : {}),
+        columns: own
+          .filter((c) => isUserColumn(c.colId))
+          .map((c) => columnDetail(c, columnsById, tables))
+      }
+    })
+}
+
 /** Engine `parentKey` → user-facing widget type (inverse of create_page's enum). */
 const WIDGET_TYPE_LABEL: Readonly<Record<string, string>> = {
   record: 'grid',
@@ -178,12 +319,26 @@ const WIDGET_TYPE_LABEL: Readonly<Record<string, string>> = {
  * section has no such column — the v5 SQL join read it there and reported every
  * summary table as a plain one; commit 6e0e979).
  */
+/** The meta a page reader needs, indexed once. */
+interface PageMeta {
+  tables: Map<number, MetaRow>
+  columns: Map<number, MetaRow>
+  /** All columns, for a table's groupBy / a section's fields. */
+  columnRows: MetaRow[]
+  fields: MetaRow[]
+  filters: MetaRow[]
+}
+
 function readPages(meta: Record<string, TableDataAction>): PageInfo[] {
-  const tables = new Map(metaRows(meta, '_grist_Tables').map((t) => [t.id, t]))
   const views = new Map(metaRows(meta, '_grist_Views').map((v) => [v.id, v]))
-  const columnIds = new Map(
-    metaRows(meta, '_grist_Tables_column').map((c) => [c.id, String(c.colId)])
-  )
+  const columnRows = metaRows(meta, '_grist_Tables_column')
+  const pm: PageMeta = {
+    tables: new Map(metaRows(meta, '_grist_Tables').map((t) => [t.id, t])),
+    columns: new Map(columnRows.map((c) => [c.id, c])),
+    columnRows,
+    fields: metaRows(meta, '_grist_Views_section_field'),
+    filters: metaRows(meta, '_grist_Filters')
+  }
   const sections = metaRows(meta, '_grist_Views_section')
 
   return metaRows(meta, '_grist_Pages')
@@ -196,31 +351,117 @@ function readPages(meta: Record<string, TableDataAction>): PageInfo[] {
         widgets: sections
           .filter((s) => s.parentId === viewRef)
           .sort((a, b) => a.id - b.id)
-          .map((s) => pageWidget(s, tables, columnIds))
+          .map((s) => pageWidget(s, pm))
       }
     })
 }
 
-/** One `_grist_Views_section` row as the caller sees it — the exact field set set_page declares. */
-function pageWidget(
-  section: MetaRow,
-  tables: Map<number, MetaRow>,
-  columnIds: Map<number, string>
-): PageWidgetInfo {
-  const table = tables.get(Number(section.tableRef))
-  const source = tables.get(Number(table?.summarySourceTable ?? 0))
-  // linkSrcSectionRef 0 means "not linked". The engine leaves linkTargetColRef behind when it
-  // clears a dangling link, so the colId is only meaningful — and only reported — alongside a
-  // live source section.
+/** `[-5, "3:naturalSort"]` → `["-Amount", "Name:naturalSort"]`. */
+function decodeSort(sortColRefs: unknown, columns: Map<number, MetaRow>): string[] {
+  if (typeof sortColRefs !== 'string' || !sortColRefs) return []
+  try {
+    const parsed: unknown = JSON.parse(sortColRefs)
+    if (!Array.isArray(parsed)) return []
+    return parsed.flatMap((item) => {
+      const [head, ...flags] = String(item).split(':')
+      const signed = Number(head)
+      const column = columns.get(Math.abs(signed))
+      if (!column) return []
+      return [
+        `${signed < 0 ? '-' : ''}${String(column.colId)}${flags.length > 0 ? `:${flags.join(':')}` : ''}`
+      ]
+    })
+  } catch {
+    return []
+  }
+}
+
+/** A stored filter value back in natural form: Date/DateTime cells are epoch seconds → ISO. */
+function naturalFilterValue(value: unknown, colType: string): unknown {
+  const base = colType.split(':')[0]
+  if (typeof value !== 'number') return value
+  if (base === 'Date') return new Date(value * 1000).toISOString().slice(0, 10)
+  if (base === 'DateTime') return new Date(value * 1000).toISOString()
+  return value
+}
+
+function decodeFilters(sectionRef: number, pm: PageMeta): WidgetFilterInfo[] {
+  return pm.filters
+    .filter((f) => f.viewSectionRef === sectionRef)
+    .flatMap((f) => {
+      const column = pm.columns.get(Number(f.colRef))
+      if (!column) return []
+      const type = String(column.type)
+      const spec = parseJson(f.filter)
+      const list = (v: unknown) =>
+        Array.isArray(v) ? v.map((x) => naturalFilterValue(x, type)) : undefined
+      return [
+        {
+          colId: String(column.colId),
+          ...(spec.included !== undefined ? { included: list(spec.included) } : {}),
+          ...(spec.excluded !== undefined ? { excluded: list(spec.excluded) } : {}),
+          ...(spec.min !== undefined ? { min: naturalFilterValue(spec.min, type) } : {}),
+          ...(spec.max !== undefined ? { max: naturalFilterValue(spec.max, type) } : {}),
+          pinned: f.pinned === true
+        }
+      ]
+    })
+}
+
+/** The type-specific config block of a section: chart type + options, or the custom widget URL. */
+function typeConfig(section: MetaRow, parentKey: string): Pick<PageWidgetInfo, 'chart' | 'custom'> {
+  const { rulesOptions: _rules, customView, ...chartOptions } = parseJson(section.options)
+  if (parentKey === 'chart')
+    return { chart: { type: String(section.chartType || 'bar'), options: chartOptions } }
+  if (parentKey === 'custom') {
+    const custom = parseJson(customView)
+    return {
+      custom: { url: String(custom.url ?? ''), access: String(custom.access ?? 'read table') }
+    }
+  }
+  return {}
+}
+
+/** The cursor link a section follows, in set_page's vocabulary. */
+function linkDetail(section: MetaRow, pm: PageMeta): Pick<PageWidgetInfo, 'linkedTo' | 'linkVia'> {
+  // linkSrcSectionRef 0 means "not linked". The engine leaves the column refs behind when it
+  // clears a dangling link, so a colId is only meaningful — and only reported — alongside a
+  // live source section. The link travels through whichever of the two column refs is set.
   const linkedTo = Number(section.linkSrcSectionRef ?? 0)
-  const linkVia = columnIds.get(Number(section.linkTargetColRef ?? 0))
+  if (linkedTo === 0) return {}
+  const viaRef = Number(section.linkTargetColRef ?? 0) || Number(section.linkSrcColRef ?? 0)
+  const linkVia = pm.columns.get(viaRef)?.colId
+  return { linkedTo, ...(linkVia ? { linkVia: String(linkVia) } : {}) }
+}
+
+/** One `_grist_Views_section` row as the caller sees it — the exact field set set_page declares. */
+function pageWidget(section: MetaRow, pm: PageMeta): PageWidgetInfo {
+  const table = pm.tables.get(Number(section.tableRef))
+  const source = pm.tables.get(Number(table?.summarySourceTable ?? 0))
+  const parentKey = String(section.parentKey)
+  const columns = pm.fields
+    .filter((f) => f.parentId === section.id)
+    .sort((a, b) => Number(a.parentPos) - Number(b.parentPos))
+    .flatMap((f) => {
+      const column = pm.columns.get(Number(f.colRef))
+      return column && isUserColumn(column.colId) ? [String(column.colId)] : []
+    })
+  const groupBy = pm.columnRows
+    .filter((c) => c.parentId === table?.id && Number(c.summarySourceCol ?? 0) > 0)
+    .map((c) => String(c.colId))
+  const sort = decodeSort(section.sortColRefs, pm.columns)
+  const filters = decodeFilters(section.id, pm)
   return {
     sectionRef: section.id,
     tableId: String(table?.tableId ?? ''),
-    widgetType: WIDGET_TYPE_LABEL[String(section.parentKey)] ?? String(section.parentKey),
+    widgetType: WIDGET_TYPE_LABEL[parentKey] ?? parentKey,
     title: String(section.title ?? ''),
-    ...(source ? { summarySourceTable: String(source.tableId) } : {}),
-    ...(linkedTo > 0 ? { linkedTo, ...(linkVia ? { linkVia } : {}) } : {})
+    ...(source ? { summarySourceTable: String(source.tableId), groupBy } : {}),
+    ...linkDetail(section, pm),
+    columns,
+    ...(sort.length > 0 ? { sort } : {}),
+    ...(filters.length > 0 ? { filters } : {}),
+    ...typeConfig(section, parentKey)
   }
 }
 
@@ -228,23 +469,96 @@ function pageWidget(
 // Core — MCP-free; the surface the tests drive
 // ─────────────────────────────────────────────────────────────────────────────
 
+const RuleInfoSchema = z.object({
+  formula: z.string(),
+  style: z.record(z.string(), z.unknown())
+})
+
+const WidgetFilterInfoSchema = z.object({
+  colId: z.string(),
+  included: z.array(z.unknown()).optional(),
+  excluded: z.array(z.unknown()).optional(),
+  min: z.unknown().optional(),
+  max: z.unknown().optional(),
+  pinned: z.boolean()
+})
+
 const PageWidgetInfoSchema = z.object({
   sectionRef: z.number().describe('The widget id set_page reconciles against.'),
-  tableId: z.string(),
+  tableId: z.string().describe('The table shown — a summary widget’s own summary table id.'),
   widgetType: z.string().describe('grid | card | card_list | form | chart | custom.'),
   title: z.string().describe('"" means Grist shows the table name.'),
   summarySourceTable: z
     .string()
     .optional()
     .describe('Present only when tableId is a summary table: the table it summarizes.'),
+  groupBy: z
+    .array(z.string())
+    .optional()
+    .describe('Summary widgets: the source columns it groups by (set_page’s groupBy).'),
   linkedTo: z
     .number()
     .optional()
-    .describe('Present when this widget filters by another widget’s cursor: that sectionRef.'),
+    .describe('Present when this widget follows another widget’s cursor: that sectionRef.'),
   linkVia: z
     .string()
     .optional()
-    .describe('The colId of the Ref column the link travels through (reported with linkedTo).')
+    .describe(
+      'The colId of the reference column the link travels through (reported with linkedTo).'
+    ),
+  columns: z
+    .array(z.string())
+    .describe('The columns the widget shows, in order (set_page’s columns).'),
+  sort: z
+    .array(z.string())
+    .optional()
+    .describe('Widget sort in set_page’s form, e.g. ["-Amount"].'),
+  filters: z
+    .array(WidgetFilterInfoSchema)
+    .optional()
+    .describe('Widget filters in set_page’s form.'),
+  chart: z
+    .object({ type: z.string(), options: z.record(z.string(), z.unknown()) })
+    .optional()
+    .describe('Chart widgets: type and options.'),
+  custom: z
+    .object({ url: z.string(), access: z.string() })
+    .optional()
+    .describe('Custom widgets: URL and access level.')
+})
+
+const ColumnDetailSchema = z.object({
+  colId: z.string(),
+  type: z.string(),
+  label: z.string(),
+  isFormula: z.boolean(),
+  formula: z.string(),
+  description: z.string().optional(),
+  widgetOptions: z
+    .record(z.string(), z.unknown())
+    .optional()
+    .describe(
+      'Stored widget settings (without rulesOptions — see rules). What modify_column merges over.'
+    ),
+  visibleCol: z.string().optional().describe('Ref/RefList: the referenced table’s column shown.'),
+  rules: z.array(RuleInfoSchema).optional().describe('Conditional cell styles, in order.'),
+  recalcWhen: z
+    .enum(['default', 'never', 'manual'])
+    .optional()
+    .describe('Trigger formula timing (data columns with a formula).'),
+  recalcDeps: z.array(z.string()).optional(),
+  reverseCol: z
+    .string()
+    .optional()
+    .describe('"Table.col" of the two-way reverse column, when bound.')
+})
+
+const TableDetailSchema = z.object({
+  tableId: z.string(),
+  summarySourceTable: z.string().optional(),
+  groupBy: z.array(z.string()).optional(),
+  rowRules: z.array(RuleInfoSchema).optional().describe('Conditional ROW styles (set_row_rules).'),
+  columns: z.array(ColumnDetailSchema)
 })
 
 const PageInfoSchema = z.object({
@@ -257,6 +571,7 @@ export interface GetSchemaParams {
   docId: string
   tables?: string[]
   includePages?: boolean
+  includeColumns?: boolean
 }
 
 /** The report shape — declared as the tool's outputSchema, so it is also the type the core returns. */
@@ -275,11 +590,19 @@ export const GetSchemaOutputSchema = z.object({
     ),
   tableCount: z.number(),
   pages: z.array(PageInfoSchema).optional().describe('Present when includePages was set.'),
+  tables: z
+    .array(TableDetailSchema)
+    .optional()
+    .describe('Present when includeColumns was set: every column’s editable settings, per table.'),
   message: z.string()
 })
 
 export type PageWidgetInfo = z.infer<typeof PageWidgetInfoSchema>
 export type PageInfo = z.infer<typeof PageInfoSchema>
+export type WidgetFilterInfo = z.infer<typeof WidgetFilterInfoSchema>
+export type RuleInfo = z.infer<typeof RuleInfoSchema>
+export type ColumnDetail = z.infer<typeof ColumnDetailSchema>
+export type TableDetail = z.infer<typeof TableDetailSchema>
 export type GetSchemaOutput = z.infer<typeof GetSchemaOutputSchema>
 
 export function getSchema(env: GristEnv, params: GetSchemaParams): Promise<GetSchemaOutput> {
@@ -290,6 +613,7 @@ export function getSchema(env: GristEnv, params: GetSchemaParams): Promise<GetSc
     const python = await doc.fetchPythonCode()
     const tables = readTables(doc.meta, params.tables)
     const pages = params.includePages ? readPages(doc.meta) : undefined
+    const details = params.includeColumns ? readColumnDetails(doc.meta, params.tables) : undefined
 
     return {
       success: true,
@@ -298,7 +622,11 @@ export function getSchema(env: GristEnv, params: GetSchemaParams): Promise<GetSc
       stubs: synthesizeStubs(tables),
       tableCount: tables.length,
       ...(pages ? { pages } : {}),
-      message: `Schema for ${tables.length} table(s) in ${docId}${pages ? `, ${pages.length} page(s)` : ''}`
+      ...(details ? { tables: details } : {}),
+      message:
+        `Schema for ${tables.length} table(s) in ${docId}` +
+        `${pages ? `, ${pages.length} page(s)` : ''}` +
+        `${details ? ', with column settings' : ''}`
     }
   })
 }
@@ -325,10 +653,19 @@ export const GetSchemaSchema = z.strictObject({
     .boolean()
     .describe(
       'Also return the document’s pages and their widgets (viewRef, name, sectionRef, tableId, ' +
-        'widgetType, title, and linkedTo/linkVia for cursor-linked widgets). Needed to drive ' +
-        'grist_apply_spec’s set_page / remove_page, which reference these ids — the widget fields ' +
-        'are the same ones set_page declares, so a page can be read, edited and written back. ' +
-        'Default false.'
+        'widgetType, title, linkedTo/linkVia, columns, sort, filters, chart, custom, groupBy). ' +
+        'Needed to drive grist_apply_spec’s set_page / remove_page, which reference these ids — ' +
+        'the widget fields are the same ones set_page declares, so a page can be read, edited and ' +
+        'written back. Default false.'
+    )
+    .optional(),
+  includeColumns: z
+    .boolean()
+    .describe(
+      'Also return every column’s editable settings per table (label, formula, description, ' +
+        'widgetOptions, visibleCol, conditional rules, trigger settings, reverse column) and each ' +
+        'table’s row rules — in modify_column / set_row_rules vocabulary. Read this before changing ' +
+        'formatting or rules, so you re-declare what is stored rather than guess. Default false.'
     )
     .optional()
 })
@@ -339,8 +676,10 @@ export const GET_SCHEMA_TOOL = {
   description:
     'Typed schema view for a document, read in one WebSocket session: the raw Python the data engine ' +
     'compiles plus synthesized .pyi stubs with Choice/Ref types and lookupRecords signatures. ' +
-    'includePages adds the page/widget ids and link wiring that grist_apply_spec’s set_page takes. ' +
-    'Use this before generating formulas, SQL, or schema-changing operations.',
+    'includePages adds the page/widget ids, links, columns, sort, filters and chart config that ' +
+    'grist_apply_spec’s set_page takes; includeColumns adds every column’s formatting, conditional ' +
+    'rules and other editable settings for modify_column. Use this before generating formulas, SQL, ' +
+    'or schema-changing operations.',
   purpose: 'Typed Python schema view (engine Python + synthesized stubs)',
   annotations: {
     readOnlyHint: true,

@@ -844,3 +844,335 @@ describe('undo integrity', () => {
     expect(leaves(await layoutOf(viewRef)).sort((a, b) => a - b)).toEqual(ascending(refs))
   }, 60_000)
 })
+
+describe('link shapes beyond a Ref in the child (client-verified 2026-09-02)', () => {
+  test('same table: the card follows the selected record — both column refs 0', async () => {
+    const { refs } = await createPage({
+      name: 'Detail',
+      widgets: [{ tableId: 'People' }, { tableId: 'People', widgetType: 'card', linkTo: 0 }]
+    })
+    expect(await sectionRow(refs[1] as number)).toMatchObject({
+      linkSrcSectionRef: refs[0],
+      linkSrcColRef: 0,
+      linkTargetColRef: 0
+    })
+  })
+
+  test('a Ref in the SOURCE table shows the referenced record: linkSrcColRef set, target 0', async () => {
+    // People has no Ref:Tasks; Tasks has Owner AND Reviewer → linkVia picks the source-side column.
+    const { refs } = await createPage({
+      name: 'Owner card',
+      widgets: [
+        { tableId: 'Tasks' },
+        { tableId: 'People', widgetType: 'card', linkTo: 0, linkVia: 'Owner' }
+      ]
+    })
+    expect(await sectionRow(refs[1] as number)).toMatchObject({
+      linkSrcSectionRef: refs[0],
+      linkSrcColRef: await colRefOf('Tasks', 'Owner'),
+      linkTargetColRef: 0
+    })
+    const err = await failure({
+      op: 'create_page',
+      name: 'x',
+      widgets: [{ tableId: 'Tasks' }, { tableId: 'People', widgetType: 'card', linkTo: 0 }]
+    })
+    expect(err.message).toMatch(/2 different columns \(Owner, Reviewer\) of Tasks/)
+  })
+
+  test('a Ref in the CHILD wins over one in the source when both exist (the usual filter)', async () => {
+    // Deals.Owner → People AND People.TopDeal → Deals: a Deals grid under People filters by Owner.
+    const { refs } = await createPage({
+      name: 'Both ways',
+      widgets: [{ tableId: 'People' }, { tableId: 'Deals', linkTo: 0 }]
+    })
+    expect(await sectionRow(refs[1] as number)).toMatchObject({
+      linkSrcColRef: 0,
+      linkTargetColRef: await colRefOf('Deals', 'Owner')
+    })
+  })
+
+  test('a groupBy widget selects its group (0,0) and cannot itself be a link target', async () => {
+    const { refs, result } = await (async () => {
+      const r = await run({
+        op: 'create_page',
+        name: 'Grouped',
+        widgets: [
+          { tableId: 'Deals', groupBy: ['Stage'], title: 'By stage' },
+          { tableId: 'Deals', linkTo: 0, title: 'In group' }
+        ]
+      })
+      return { refs: r.result.resolvedSectionRefs as number[], result: r.result }
+    })()
+    expect(result.resolvedWidgetTables).toEqual(['Deals_summary_Stage', 'Deals'])
+    expect(await sectionRow(refs[1] as number)).toMatchObject({
+      linkSrcSectionRef: refs[0],
+      linkSrcColRef: 0,
+      linkTargetColRef: 0
+    })
+    const asTarget = await failure({
+      op: 'create_page',
+      name: 'x',
+      widgets: [{ tableId: 'Deals' }, { tableId: 'Deals', groupBy: ['Stage'], linkTo: 0 }]
+    })
+    expect(asTarget.message).toMatch(/can be linked FROM/)
+    const otherTable = await failure({
+      op: 'create_page',
+      name: 'x',
+      widgets: [
+        { tableId: 'Deals', groupBy: ['Stage'] },
+        { tableId: 'People', linkTo: 0 }
+      ]
+    })
+    expect(otherTable.message).toMatch(/OWN source table/)
+  })
+})
+
+describe('summary, chart and custom widgets', () => {
+  beforeAll(async () => {
+    await rest(env, 'POST', `/docs/${docId}/tables/Deals/columns`, {
+      columns: [
+        { id: 'Amount', fields: { type: 'Numeric', label: 'Amount' } },
+        { id: 'Due', fields: { type: 'Date', label: 'Due' } }
+      ]
+    })
+    await addRecords(env, docId, 'Deals', [
+      { Title: 'A', Stage: 'Won', Amount: 10 },
+      { Title: 'B', Stage: 'Won', Amount: 20 },
+      { Title: 'C', Stage: 'Lost', Amount: 5 }
+    ])
+  })
+
+  test('groupBy mints the summary table (group, count, a SUM per numeric column) and reports its id', async () => {
+    const { result } = await run({
+      op: 'create_page',
+      name: 'Summary',
+      widgets: [{ tableId: 'Deals', groupBy: ['Owner', 'Stage'], title: 'By owner and stage' }]
+    })
+    expect(result.resolvedWidgetTables).toEqual(['Deals_summary_Owner_Stage'])
+    expect(await tableIds()).toContain('Deals_summary_Owner_Stage')
+    const summaryRef = (await metaRows('_grist_Tables')).find(
+      (t) => t.tableId === 'Deals_summary_Owner_Stage'
+    )?.id
+    const cols = (await metaRows('_grist_Tables_column'))
+      .filter((c) => c.parentId === summaryRef)
+      .map((c) => String(c.colId))
+    expect(cols).toEqual(expect.arrayContaining(['Owner', 'Stage', 'group', 'count', 'Amount']))
+    const section = await sectionRow(result.resolvedSectionRefs?.[0] as number)
+    expect(section?.tableRef).toBe(summaryRef)
+    expect(section?.title).toBe('By owner and stage')
+  })
+
+  test('an unknown groupBy column is refused before any write, naming the real columns', async () => {
+    const before = await tableIds()
+    const err = await failure({
+      op: 'create_page',
+      name: 'x',
+      widgets: [{ tableId: 'Deals', groupBy: ['Nope'] }]
+    })
+    expect(err.message).toMatch(/groups Deals by "Nope"/)
+    expect(err.message).toMatch(/Title, Stage, Owner/)
+    expect(await tableIds()).toEqual(before)
+  })
+
+  test('a chart widget: parentKey chart, chartType + options, axes from columns', async () => {
+    const { refs } = await createPage({
+      name: 'Chart',
+      widgets: [
+        {
+          tableId: 'Deals',
+          widgetType: 'chart',
+          chart: { type: 'bar', options: { stacked: true, orientation: 'h' } },
+          columns: ['Stage', 'Amount']
+        }
+      ]
+    })
+    const section = await sectionRow(refs[0] as number)
+    expect(section).toMatchObject({ parentKey: 'chart', chartType: 'bar' })
+    expect(JSON.parse(String(section?.options))).toEqual({ stacked: true, orientation: 'h' })
+    const fields = (await metaRows('_grist_Views_section_field'))
+      .filter((f) => f.parentId === refs[0])
+      .sort((a, b) => Number(a.parentPos) - Number(b.parentPos))
+      .map((f) => f.colRef)
+    expect(fields).toEqual([await colRefOf('Deals', 'Stage'), await colRefOf('Deals', 'Amount')])
+    const err = await failure({
+      op: 'create_page',
+      name: 'x',
+      widgets: [{ tableId: 'Deals', widgetType: 'grid', chart: { type: 'pie' } }]
+    })
+    expect(err.message).toMatch(/Set widgetType:"chart"/)
+  })
+
+  test('a custom widget stores its URL and access in options.customView', async () => {
+    const { refs } = await createPage({
+      name: 'Custom',
+      widgets: [
+        {
+          tableId: 'Deals',
+          widgetType: 'custom',
+          custom: { url: 'https://example.com/widget', access: 'full' }
+        }
+      ]
+    })
+    const section = await sectionRow(refs[0] as number)
+    expect(section?.parentKey).toBe('custom')
+    const options = JSON.parse(String(section?.options)) as { customView: string }
+    expect(JSON.parse(options.customView)).toMatchObject({
+      mode: 'url',
+      url: 'https://example.com/widget',
+      access: 'full'
+    })
+    const err = await failure({
+      op: 'create_page',
+      name: 'x',
+      widgets: [{ tableId: 'Deals', widgetType: 'custom' }]
+    })
+    expect(err.message).toMatch(/no "custom" block/)
+  })
+})
+
+describe('per-widget columns, sort and filters', () => {
+  test('columns hides, orders and re-adds fields; a faithful re-declaration writes nothing', async () => {
+    const { viewRef, refs } = await createPage({
+      name: 'Cols',
+      widgets: [{ tableId: 'Deals', columns: ['Title', 'Owner'] }]
+    })
+    const fieldsOf = async () =>
+      (await metaRows('_grist_Views_section_field'))
+        .filter((f) => f.parentId === refs[0])
+        .sort((a, b) => Number(a.parentPos) - Number(b.parentPos))
+        .map((f) => f.colRef)
+    const [title, owner, stage] = await Promise.all([
+      colRefOf('Deals', 'Title'),
+      colRefOf('Deals', 'Owner'),
+      colRefOf('Deals', 'Stage')
+    ])
+    expect(await fieldsOf()).toEqual([title, owner])
+
+    const same = await run({
+      op: 'set_page',
+      viewRef,
+      widgets: [{ sectionRef: refs[0], tableId: 'Deals', columns: ['Title', 'Owner'] }]
+    })
+    expect(same.applies).toHaveLength(0)
+
+    await run({
+      op: 'set_page',
+      viewRef,
+      widgets: [{ sectionRef: refs[0], tableId: 'Deals', columns: ['Stage', 'Owner', 'Title'] }]
+    })
+    expect(await fieldsOf()).toEqual([stage, owner, title])
+
+    const err = await failure({
+      op: 'set_page',
+      viewRef,
+      widgets: [{ sectionRef: refs[0], tableId: 'Deals', columns: ['Nope'] }]
+    })
+    expect(err.message).toMatch(/"columns" names "Nope"/)
+  })
+
+  test('sort writes signed colRefs with flags; filters are _grist_Filters rows replaced as a set', async () => {
+    const { viewRef, refs } = await createPage({
+      name: 'Sorted',
+      widgets: [
+        {
+          tableId: 'Deals',
+          sort: ['-Amount', 'Title:naturalSort'],
+          filters: [
+            { colId: 'Stage', included: ['Won'] },
+            { colId: 'Amount', min: 10, max: 100, pinned: false },
+            { colId: 'Due', included: ['2026-01-01'] }
+          ]
+        }
+      ]
+    })
+    const amount = await colRefOf('Deals', 'Amount')
+    const section = await sectionRow(refs[0] as number)
+    expect(section?.sortColRefs).toBe(
+      JSON.stringify([-amount, `${await colRefOf('Deals', 'Title')}:naturalSort`])
+    )
+    const filtersOf = async () =>
+      (await metaRows('_grist_Filters'))
+        .filter((f) => f.viewSectionRef === refs[0])
+        .map((f) => ({ colRef: f.colRef, filter: f.filter, pinned: f.pinned }))
+    expect(await filtersOf()).toEqual(
+      expect.arrayContaining([
+        { colRef: await colRefOf('Deals', 'Stage'), filter: '{"included":["Won"]}', pinned: true },
+        { colRef: amount, filter: '{"min":10,"max":100}', pinned: false },
+        // ISO in, epoch seconds on the wire — that is what a Date cell holds.
+        {
+          colRef: await colRefOf('Deals', 'Due'),
+          filter: `{"included":[${Date.UTC(2026, 0, 1) / 1000}]}`,
+          pinned: true
+        }
+      ])
+    )
+    expect(await filtersOf()).toHaveLength(3)
+
+    const same = await run({
+      op: 'set_page',
+      viewRef,
+      widgets: [
+        {
+          sectionRef: refs[0],
+          tableId: 'Deals',
+          sort: ['-Amount', 'Title:naturalSort'],
+          filters: [
+            { colId: 'Stage', included: ['Won'] },
+            { colId: 'Amount', min: 10, max: 100, pinned: false },
+            { colId: 'Due', included: ['2026-01-01'] }
+          ]
+        }
+      ]
+    })
+    expect(same.applies).toHaveLength(0)
+
+    await run({
+      op: 'set_page',
+      viewRef,
+      widgets: [{ sectionRef: refs[0], tableId: 'Deals', sort: [], filters: [] }]
+    })
+    expect((await sectionRow(refs[0] as number))?.sortColRefs).toBe('[]')
+    expect(await filtersOf()).toHaveLength(0)
+
+    const badFlag = await failure({
+      op: 'create_page',
+      name: 'x',
+      widgets: [{ tableId: 'Deals', sort: ['Amount:backwards'] }]
+    })
+    expect(badFlag.message).toMatch(/unknown flag "backwards"/)
+    const both = await failure({
+      op: 'create_page',
+      name: 'x',
+      widgets: [
+        { tableId: 'Deals', filters: [{ colId: 'Stage', included: ['a'], excluded: ['b'] }] }
+      ]
+    })
+    expect(both.message).toMatch(/both included and excluded/)
+  })
+})
+
+describe('page position', () => {
+  const order = async () =>
+    (await metaRows('_grist_Pages'))
+      .sort((a, b) => Number(a.pagePos) - Number(b.pagePos))
+      .map((p) => p.viewRef)
+
+  test('create_page position:0 puts the page first; set_page moves it; out of range is refused', async () => {
+    const { viewRef } = await createPage({
+      name: 'First',
+      widgets: [{ tableId: 'Notes' }],
+      position: 0
+    })
+    expect((await order())[0]).toBe(viewRef)
+
+    await run({ op: 'set_page', viewRef, position: 2 })
+    expect((await order())[2]).toBe(viewRef)
+
+    const same = await run({ op: 'set_page', viewRef, position: 2 })
+    expect(same.applies).toHaveLength(0)
+
+    const err = await failure({ op: 'set_page', viewRef, position: 99 })
+    expect(err.message).toMatch(/out of range/)
+  })
+})

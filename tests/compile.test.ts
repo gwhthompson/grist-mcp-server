@@ -22,8 +22,18 @@ import {
 } from '../src/compile.js'
 import type { UserAction } from '../src/ws.js'
 
-function docSchema(tables: Record<string, Record<string, string>>): DocSchema {
-  return new Map(Object.entries(tables).map(([id, cols]) => [id, new Map(Object.entries(cols))]))
+/** Fixture schema: `{T: {Col: 'Type'}}`, or `{T: {Col: {type, widgetOptions}}}` for a column with stored options. */
+function docSchema(
+  tables: Record<string, Record<string, string | { type: string; widgetOptions?: string }>>
+): DocSchema {
+  return new Map(
+    Object.entries(tables).map(([id, cols]) => [
+      id,
+      new Map(
+        Object.entries(cols).map(([colId, c]) => [colId, typeof c === 'string' ? { type: c } : c])
+      )
+    ])
+  )
 }
 
 const SCHEMA = docSchema({
@@ -816,5 +826,119 @@ describe('update_where empty-match typing', () => {
         SCHEMA
       )
     ).toThrow(/contains no digits/)
+  })
+})
+
+describe('modify_column widgetOptions MERGE over the stored options (clobber fix, probed 2026-09-02)', () => {
+  const stored = docSchema({
+    T: {
+      Amount: {
+        type: 'Numeric',
+        widgetOptions: '{"numMode":"currency","currency":"GBP","decimals":2}'
+      },
+      Status: {
+        type: 'Choice',
+        widgetOptions: '{"choices":["New","Paid"],"choiceOptions":{"Paid":{"fillColor":"#B1FFE2"}}}'
+      },
+      Owner: { type: 'Ref:People' }
+    },
+    People: { Name: 'Text', Email: 'Text' }
+  })
+  const modify = (colId: string, changes: Record<string, unknown>) => {
+    const action = only([{ op: 'modify_column', tableId: 'T', colId, changes }], stored)
+    const info = action[3] as { widgetOptions?: string; type?: string; description?: string }
+    return { info, options: info.widgetOptions ? JSON.parse(info.widgetOptions) : undefined }
+  }
+
+  test('a partial widgetOptions keeps every stored key it does not name', () => {
+    expect(modify('Amount', { widgetOptions: { decimals: 0 } }).options).toEqual({
+      numMode: 'currency',
+      currency: 'GBP',
+      decimals: 0
+    })
+  })
+
+  test('choices alone keeps the choice colours', () => {
+    expect(modify('Status', { choices: ['New', 'Paid', 'Refunded'] }).options).toEqual({
+      choices: ['New', 'Paid', 'Refunded'],
+      choiceOptions: { Paid: { fillColor: '#B1FFE2' } }
+    })
+  })
+
+  test('a key set to null is deleted — the only way to drop a setting without restating the rest', () => {
+    expect(
+      modify('Amount', { widgetOptions: { currency: null, numMode: 'decimal' } }).options
+    ).toEqual({
+      numMode: 'decimal',
+      decimals: 2
+    })
+  })
+
+  test('a change of base type starts clean (as the Grist UI does); the same type still merges', () => {
+    expect(modify('Amount', { type: 'Text', widgetOptions: { wrap: true } }).options).toEqual({
+      wrap: true
+    })
+    expect(modify('Amount', { type: 'Numeric', widgetOptions: { decimals: 0 } }).options).toEqual({
+      numMode: 'currency',
+      currency: 'GBP',
+      decimals: 0
+    })
+  })
+
+  test('a modify with no widgetOptions and no choices leaves the stored options alone (nothing emitted)', () => {
+    expect(modify('Amount', { label: 'Gross' }).info.widgetOptions).toBeUndefined()
+  })
+
+  test('the merge base follows the spec: a later modify merges over what an earlier op in the SAME spec set', () => {
+    const actions = compileOps(
+      [
+        {
+          op: 'add_column',
+          tableId: 'T',
+          column: { colId: 'Price', type: 'Numeric', widgetOptions: { numMode: 'currency' } }
+        },
+        {
+          op: 'modify_column',
+          tableId: 'T',
+          colId: 'Price',
+          changes: { widgetOptions: { decimals: 0 } }
+        }
+      ],
+      stored
+    ).flatMap((b) => b.actions)
+    const info = actions[1]?.[3] as { widgetOptions: string }
+    expect(JSON.parse(info.widgetOptions)).toEqual({ numMode: 'currency', decimals: 0 })
+  })
+
+  test('projectSchema carries widgetOptions across segments too', () => {
+    const carried = projectSchema(stored, [
+      {
+        op: 'modify_column',
+        tableId: 'T',
+        colId: 'Amount',
+        changes: { widgetOptions: { decimals: 0 } }
+      },
+      { op: 'rename_column', tableId: 'T', colId: 'Amount', newColId: 'Total' }
+    ])
+    expect(carried.get('T')?.get('Total')).toEqual({
+      type: 'Numeric',
+      widgetOptions: '{"numMode":"currency","currency":"GBP","decimals":0}'
+    })
+  })
+
+  test('description rides in the column info', () => {
+    expect(modify('Amount', { description: 'Gross value' }).info.description).toBe('Gross value')
+    const added = only([
+      { op: 'add_column', tableId: 'T', column: { colId: 'Note', description: 'Free text' } }
+    ])
+    expect((added[3] as { description: string }).description).toBe('Free text')
+  })
+
+  test('visibleCol alone on modify resolves against the stored Ref type (no type restatement needed)', () => {
+    const { info } = modify('Owner', { visibleCol: 'Email' })
+    expect(info.type).toBeUndefined()
+    expect(() => modify('Amount', { visibleCol: 'Email' })).toThrow(
+      /visibleCol applies only to Ref/
+    )
   })
 })

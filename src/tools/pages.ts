@@ -1,10 +1,9 @@
 /**
  * Pages ops — the three view-layer operations of grist_apply_spec: create_page,
- * set_page, remove_page. Unlike the 13 compile.ts ops these are
- * read/apply-INTERLEAVED orchestrations (create_page threads engine retValues
- * across three applies; set_page reconciles a desired widget set against the
- * page's LIVE sections), so they execute against an open DocHandle instead of
- * compiling to static tuples.
+ * set_page, remove_page. Unlike the compile.ts ops these are read/apply-INTERLEAVED
+ * orchestrations (create_page threads engine retValues across its applies; set_page
+ * reconciles a desired widget set against the page's LIVE sections), so they
+ * execute against an open DocHandle instead of compiling to static tuples.
  *
  * Contract with the orchestrator (tools/apply-spec.ts):
  * - `doc` is the trunk DocHandle on the session socket (inside the undo bundle).
@@ -12,23 +11,38 @@
  *   the orchestrator's recorder accumulates {actionNum, actionHash} per apply,
  *   which is what makes pages writes part of the one undoToken and of
  *   compensating rollback.
- * - `doc.meta` is the openDoc-time snapshot. For anything the current spec may
- *   have changed (tables created earlier in the spec, sections just minted),
- *   read fresh via `doc.fetchTable('_grist_Tables')` / `('_grist_Views_section')`.
+ * - `doc.meta` is the openDoc-time snapshot. Everything here reads fresh via
+ *   `doc.fetchTable`, because the current spec may have changed any of it.
  *
- * Three wire facts shape set_page (.claude/research/pages-phase-a-probes.md):
- * - P-P1: `parentKey` is mutable on a live section, so changing a widget's type
- *   happens in place — no remove/re-add dance.
- * - P-P2: removing a section leaves the view's `layoutSpec` STALE (the engine
- *   never cleans it), so every removal rewrites layoutSpec in the same batch.
- * - Probed 2026-08-06 on 1.7.14, extending P-L2 from page removal to plain
- *   SECTION removal: the engine DOES reset a dangling `linkSrcSectionRef` to 0
- *   when its source section goes, so set_page needs no manual link cleanup.
- *   (`linkTargetColRef` survives as inert residue — a section whose
- *   linkSrcSectionRef is 0 has no link at all.)
+ * Wire facts that shape the code (.claude/research/pages-phase-a-probes.md, and
+ * the 2026-09-02 probe on 1.7.17 for everything past links):
+ * - P-P1: `parentKey` is mutable on a live section — a type change is in place.
+ * - P-P2: removing a section leaves `layoutSpec` STALE, so every removal rewrites it.
+ * - Removing a section resets a dangling `linkSrcSectionRef` to 0 (no manual cleanup).
+ * - The engine accepts any link fields; the CLIENT decides what filters. Four shapes
+ *   are proven to filter: same table (0,0 — cursor follows the record), a Ref/RefList
+ *   in the target table (0, colRef), a Ref in the SOURCE table (colRef, 0 — the
+ *   referenced record), and a summary source (0,0 — the rows of the selected group).
+ * - CreateViewSection with groupbyColRefs mints (or reuses) the summary table
+ *   `<Source>_summary_<Col>_<Col>` (ids sorted) with group/count and a SUM per numeric
+ *   column; the retValue's tableRef is the SOURCE table, the section's is the summary.
+ * - A new section gets fields for every visible column (a chart: the first two, a
+ *   form: nine). Fields are `_grist_Views_section_field` rows ordered by parentPos;
+ *   sort is `sortColRefs` (JSON of signed colRefs, ":flag" suffixed as strings);
+ *   filters are `_grist_Filters` rows; chart config is `chartType` + `options` JSON;
+ *   a custom widget is `options.customView` (a JSON string inside the JSON).
+ * - Page order is `_grist_Pages.pagePos`, a float — a page moves by taking a value
+ *   between its new neighbours.
  */
 
-import type { ApplyResult, CellValue, DocHandle, TableDataAction, UserAction } from '../ws.js'
+import {
+  type ApplyResult,
+  type CellValue,
+  type DocHandle,
+  type MetaRow,
+  metaRows,
+  type UserAction
+} from '../ws.js'
 
 /**
  * One row of a page layout: a full-width widget, or 2+ side-by-side columns.
@@ -36,15 +50,39 @@ import type { ApplyResult, CellValue, DocHandle, TableDataAction, UserAction } f
  */
 export type LayoutRow = { widget: number; size?: number } | { columns: number[]; sizes?: number[] }
 
+export type WidgetType = 'grid' | 'card' | 'card_list' | 'form' | 'chart' | 'custom'
+export type ChartType = 'bar' | 'pie' | 'donut' | 'area' | 'line' | 'scatter' | 'kaplan_meier'
+
+/** One widget filter: included OR excluded values, and/or a min/max range. */
+export interface WidgetFilter {
+  colId: string
+  included?: unknown[]
+  excluded?: unknown[]
+  min?: number | string
+  max?: number | string
+  pinned?: boolean
+}
+
 /** The widget shape create_page and set_page share. */
 export interface PageWidget {
+  /** The data table shown — the SOURCE table when `groupBy` is set. */
   tableId: string
-  widgetType?: 'grid' | 'card' | 'card_list' | 'form'
+  widgetType?: WidgetType
   title?: string
-  /** 0-based index into this op's `widgets` of the widget to filter by; null unlinks. */
+  /** 0-based index into this op's `widgets` of the widget to link to; null unlinks. */
   linkTo?: number | null
-  /** colId of the Ref column carrying the link — needed only when several qualify. */
+  /** colId of the Ref/RefList column carrying the link — needed only when several qualify. */
   linkVia?: string
+  /** Summary widget: group `tableId` by these columns. */
+  groupBy?: string[]
+  /** The columns shown, in order (complete). */
+  columns?: string[]
+  /** Sort spec: "-Col", "Col:flag". Complete; [] clears. */
+  sort?: string[]
+  /** Complete filter list; [] clears. */
+  filters?: WidgetFilter[]
+  chart?: { type: ChartType; options?: Record<string, unknown> }
+  custom?: { url: string; access?: 'none' | 'read table' | 'full' }
 }
 
 /** set_page's widget: a PageWidget that may name the live section it reconciles against. */
@@ -60,6 +98,8 @@ export type PagesOperation =
       widgets: PageWidget[]
       /** Leaves are 0-based indexes into `widgets`; every widget exactly once. */
       layout?: LayoutRow[]
+      /** 0-based position in the page list. */
+      position?: number
     }
   | {
       op: 'set_page'
@@ -69,6 +109,7 @@ export type PagesOperation =
       widgets?: DeclaredWidget[]
       /** Leaves are 0-based indexes into `widgets`; requires `widgets`. */
       layout?: LayoutRow[]
+      position?: number
     }
   | { op: 'remove_page'; viewRef: number }
 
@@ -77,6 +118,8 @@ export interface PagesOpResult {
   resolvedViewRef?: number
   /** The page's final sectionRefs, in the op's `widgets` order (minted and matched alike). */
   resolvedSectionRefs?: number[]
+  /** Parallel to resolvedSectionRefs: the table each widget shows (a summary widget's minted id). */
+  resolvedWidgetTables?: string[]
   /** set_page only: what the reconcile actually did, counted from the diff. */
   changed?: { created: number; updated: number; removed: number }
 }
@@ -85,12 +128,14 @@ export interface PagesOpResult {
 export type ApplyRecorder = (actions: UserAction[]) => Promise<ApplyResult>
 
 /** User-facing widget type → engine `parentKey` (the _grist_Views_section discriminator). */
-const WIDGET_PARENT_KEY = {
+const WIDGET_PARENT_KEY: Record<WidgetType, string> = {
   grid: 'record',
   card: 'single',
   card_list: 'detail',
-  form: 'form'
-} as const
+  form: 'form',
+  chart: 'chart',
+  custom: 'custom'
+}
 
 /**
  * Grist's box-tree wire spec (`_grist_Views.layoutSpec`): a leaf is one section,
@@ -103,16 +148,16 @@ interface BoxSpec {
   children?: BoxSpec[]
 }
 
-/** A fetched meta table is column-major; zip it into plain rows for lookups. */
-type MetaRow = Record<string, CellValue> & { id: number }
+/** The engine's summary-table naming (summary.py encode_summary_table_name): sorted group col ids. */
+export function summaryTableId(tableId: string, groupBy: readonly string[]): string {
+  return groupBy.length === 0
+    ? `${tableId}_summary`
+    : `${tableId}_summary_${[...groupBy].sort().join('_')}`
+}
 
-function metaRows(table: TableDataAction): MetaRow[] {
-  const [, , rowIds, columns] = table
-  return rowIds.map((id, i) => {
-    const row: MetaRow = { id }
-    for (const [colId, values] of Object.entries(columns)) row[colId] = values[i] ?? null
-    return row
-  })
+/** The table a widget actually shows — the summary table for a groupBy widget. */
+function shownTable(widget: PageWidget): string {
+  return widget.groupBy ? summaryTableId(widget.tableId, widget.groupBy) : widget.tableId
 }
 
 /** Every widget id a layout references, in order (a row contributes its widget, or all its columns). */
@@ -170,57 +215,137 @@ function assertWidgetLayout(opName: string, rows: LayoutRow[], widgetCount: numb
     )
 }
 
+/** Every widget's own consistency: the type-specific blocks match the type, groupBy columns exist. */
+function assertWidgetShape(opName: string, index: number, w: PageWidget): void {
+  const type = w.widgetType
+  if (w.chart && type !== undefined && type !== 'chart')
+    throw new Error(
+      `${opName}: widget ${index} sets "chart" but widgetType is "${type}". Set widgetType:"chart" (or drop "chart").`
+    )
+  if (w.custom && type !== undefined && type !== 'custom')
+    throw new Error(
+      `${opName}: widget ${index} sets "custom" but widgetType is "${type}". Set widgetType:"custom" (or drop "custom").`
+    )
+  if (type === 'custom' && !w.custom && w.linkTo === undefined)
+    throw new Error(
+      `${opName}: widget ${index} is a custom widget with no "custom" block. Give it {custom:{url:"https://…", access?}}.`
+    )
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
-// Cursor links — one widget filtering by another's selected row (P-L1)
+// Cursor links — one widget following another's selected row
 // ─────────────────────────────────────────────────────────────────────────────
 
-/** A resolved `linkTo`: which widget is the source, and the Ref column that carries it. */
+/** A resolved `linkTo`: the source widget and the two column refs the section fields take. */
 interface LinkTarget {
   /** Index into the op's `widgets` of the source widget. */
   source: number
-  /** colRef of the Ref column in THIS widget's table pointing at the source's table. */
-  colRef: number
+  /** `linkSrcColRef`: a Ref in the SOURCE table pointing at this widget's table, else 0. */
+  srcColRef: number
+  /** `linkTargetColRef`: a Ref/RefList in THIS widget's table pointing at the source's, else 0. */
+  targetColRef: number
 }
 
 /** Cleared link fields — the engine reads linkSrcSectionRef 0 as "not linked". */
 const NO_LINK = { linkSrcSectionRef: 0, linkSrcColRef: 0, linkTargetColRef: 0 } as const
 
+const REF_TYPE_RE = /^(?:Ref|RefList):(.+)$/
+
 const colIds = (rows: MetaRow[]): string => rows.map((c) => String(c.colId)).join(', ')
 
-/** The Ref column `linkTo` travels through, or an error naming the real candidates. */
-function refColumn(
+/** Reference columns of `tableRef` pointing at `targetTableId` (Ref and RefList alike). */
+function refsTo(
+  columns: MetaRow[],
+  tableRef: number | undefined,
+  targetTableId: string
+): MetaRow[] {
+  return columns.filter(
+    (c) => c.parentId === tableRef && REF_TYPE_RE.exec(String(c.type))?.[1] === targetTableId
+  )
+}
+
+/**
+ * The link fields `widget` needs to follow `source`, from the two tables' shapes: a summary
+ * source selects its group's rows; the same table follows the record; a Ref in either table
+ * carries the link, `linkVia` choosing when several could.
+ */
+function resolveLink(
   opName: string,
   index: number,
   widget: PageWidget,
-  sourceTableId: string,
+  source: PageWidget,
   tables: MetaRow[],
   columns: MetaRow[]
-): number {
-  const tableRef = tables.find((t) => t.tableId === widget.tableId)?.id
-  const wanted = `Ref:${sourceTableId}`
-  const candidates = columns.filter((c) => c.parentId === tableRef && c.type === wanted)
+): Omit<LinkTarget, 'source'> {
+  if (widget.groupBy)
+    throw new Error(
+      `${opName}: widget ${index} groups ${widget.tableId} and sets linkTo. A groupBy widget can be linked ` +
+        'FROM (its selected group filters other widgets) but not linked TO — drop linkTo here, or link the other way.'
+    )
+  if (source.groupBy) {
+    if (widget.tableId !== source.tableId)
+      throw new Error(
+        `${opName}: widget ${index} links to widget ${widget.linkTo}, a groupBy widget on ${source.tableId}, ` +
+          `but shows ${widget.tableId}. A summary widget filters widgets on its OWN source table.`
+      )
+    return { srcColRef: 0, targetColRef: 0 }
+  }
+
+  const tableRef = (id: string) => tables.find((t) => t.tableId === id)?.id
+  const inTarget = refsTo(columns, tableRef(widget.tableId), source.tableId)
+  const inSource = refsTo(columns, tableRef(source.tableId), widget.tableId)
+  const listing =
+    `Columns in ${widget.tableId} referencing ${source.tableId}: ${colIds(inTarget) || '(none)'}; ` +
+    `in ${source.tableId} referencing ${widget.tableId}: ${colIds(inSource) || '(none)'}.`
 
   if (widget.linkVia !== undefined) {
-    const named = candidates.find((c) => c.colId === widget.linkVia)
-    if (named) return named.id
+    const viaTarget = inTarget.find((c) => c.colId === widget.linkVia)
+    if (viaTarget) return { srcColRef: 0, targetColRef: viaTarget.id }
+    const viaSource = inSource.find((c) => c.colId === widget.linkVia)
+    if (viaSource) return { srcColRef: viaSource.id, targetColRef: 0 }
     throw new Error(
-      `${opName}: widget ${index} sets linkVia "${widget.linkVia}", but ${widget.tableId}.${widget.linkVia} ` +
-        `is not a ${wanted} column. Columns in ${widget.tableId} that reference ${sourceTableId}: ` +
-        `${colIds(candidates) || '(none)'}.`
+      `${opName}: widget ${index} sets linkVia "${widget.linkVia}", but ${widget.tableId}.${widget.linkVia} is not a ` +
+        `Ref:${source.tableId} column (nor is ${source.tableId}.${widget.linkVia} a Ref:${widget.tableId} column). ${listing}`
     )
   }
-  const [only] = candidates
-  if (candidates.length === 1 && only) return only.id
-  if (candidates.length === 0)
+  // Same table: the cursor follows the selected record (the classic grid → detail card).
+  if (widget.tableId === source.tableId) return { srcColRef: 0, targetColRef: 0 }
+  return throughOneRef(opName, index, widget, source, inTarget, inSource, listing)
+}
+
+/**
+ * The one reference column connecting the two tables, or the error for none / several. A
+ * reference IN this widget's table wins (rows referencing the selection — the usual filter);
+ * one in the source table is the fallback (the referenced record, a detail card).
+ */
+function throughOneRef(
+  opName: string,
+  index: number,
+  widget: PageWidget,
+  source: PageWidget,
+  inTarget: MetaRow[],
+  inSource: MetaRow[],
+  listing: string
+): Omit<LinkTarget, 'source'> {
+  const [onlyTarget] = inTarget
+  const [onlySource] = inSource
+  if (inTarget.length === 1 && onlyTarget) return { srcColRef: 0, targetColRef: onlyTarget.id }
+  if (inTarget.length === 0 && inSource.length === 1 && onlySource)
+    return { srcColRef: onlySource.id, targetColRef: 0 }
+  if (inTarget.length + inSource.length === 0)
     throw new Error(
-      `${opName}: widget ${index} links to widget ${widget.linkTo} (${sourceTableId}), but ${widget.tableId} ` +
-        `has no ${wanted} column to filter by. Add one first ` +
-        `(op:"add_column", tableId:"${widget.tableId}", column:{colId:"${sourceTableId}", type:"${wanted}"}), ` +
-        `or link to a widget whose table ${widget.tableId} already references.`
+      `${opName}: widget ${index} links to widget ${widget.linkTo} (${source.tableId}), but ${widget.tableId} ` +
+        `has no Ref:${source.tableId} column to filter by, and ${source.tableId} has no Ref:${widget.tableId} ` +
+        `column to follow either. Add one first (op:"add_column", tableId:"${widget.tableId}", ` +
+        `column:{colId:"${source.tableId}", type:"Ref:${source.tableId}"}), or link to a widget whose table ` +
+        `${widget.tableId} already references.`
     )
+  const several = inTarget.length > 1 ? inTarget : inSource
+  const where = inTarget.length > 1 ? widget.tableId : source.tableId
   throw new Error(
-    `${opName}: widget ${index} could link to ${sourceTableId} through ${candidates.length} different columns ` +
-      `(${colIds(candidates)}). Set linkVia to the one you mean, e.g. linkVia:"${only?.colId}".`
+    `${opName}: widget ${index} could link to ${source.tableId} through ${several.length} different columns ` +
+      `(${colIds(several)}) of ${where}. ${listing} Set linkVia to the one you mean, e.g. ` +
+      `linkVia:"${several[0]?.colId}".`
   )
 }
 
@@ -260,10 +385,7 @@ function planLinks(
         `${opName}: widget ${i} sets linkTo ${w.linkTo}, but there are only ${widgets.length} widget(s) ` +
           `(valid indexes 0–${widgets.length - 1}). linkTo is an index into this op’s "widgets", not a sectionRef.`
       )
-    plan.set(i, {
-      source: w.linkTo,
-      colRef: refColumn(opName, i, w, source.tableId, tables, columns)
-    })
+    plan.set(i, { source: w.linkTo, ...resolveLink(opName, i, w, source, tables, columns) })
   }
   assertNoLinkCycle(opName, plan)
   return plan
@@ -286,7 +408,7 @@ function assertNoLinkCycle(opName: string, plan: Map<number, LinkTarget | null>)
   }
 }
 
-/** The three `_grist_Views_section` fields one resolved link writes (P-L1). */
+/** The three `_grist_Views_section` fields one resolved link writes. */
 function linkFields(
   target: LinkTarget | null,
   sectionRefs: readonly number[]
@@ -294,8 +416,8 @@ function linkFields(
   if (target === null) return { ...NO_LINK }
   return {
     linkSrcSectionRef: sectionRefs[target.source] as number,
-    linkSrcColRef: 0,
-    linkTargetColRef: target.colRef
+    linkSrcColRef: target.srcColRef,
+    linkTargetColRef: target.targetColRef
   }
 }
 
@@ -303,7 +425,7 @@ function linkFields(
 // The set_page diff — pure, so the matching rules are testable without an engine
 // ─────────────────────────────────────────────────────────────────────────────
 
-/** One live widget on the page, as the diff sees it. */
+/** One live widget on the page, as the diff sees it. `tableId` is the table SHOWN (a summary's own id). */
 export interface ExistingSection {
   sectionRef: number
   tableId: string
@@ -352,10 +474,10 @@ function bindExplicit(
         `set_page: widgets ${owner} and ${i} both name sectionRef ${w.sectionRef}. Each live widget can be ` +
           'claimed by one declared widget; drop the sectionRef from the one that should be new.'
       )
-    if (section.tableId !== w.tableId)
+    if (section.tableId !== shownTable(w))
       throw new Error(
         `set_page: widget ${i} names sectionRef ${w.sectionRef}, which shows ${section.tableId}, not ` +
-          `${w.tableId}. A widget's table cannot be changed in place — drop the sectionRef to replace the ` +
+          `${shownTable(w)}. A widget's table cannot be changed in place — drop the sectionRef to replace the ` +
           'widget, or correct the tableId.'
       )
     claimedBy.set(w.sectionRef, i)
@@ -378,7 +500,7 @@ function bindByTable(
   // that table to fight over; if there is none they are both plainly new.
   const sameTable = new Map<string, number[]>()
   for (const { w, i } of anonymous)
-    sameTable.set(w.tableId, [...(sameTable.get(w.tableId) ?? []), i])
+    sameTable.set(shownTable(w), [...(sameTable.get(shownTable(w)) ?? []), i])
   for (const [tableId, indexes] of sameTable) {
     if (indexes.length > 1 && free.some((s) => s.tableId === tableId))
       throw new Error(
@@ -391,7 +513,7 @@ function bindByTable(
 
   const taken = new Set<number>()
   for (const { w, i } of anonymous) {
-    const hit = free.find((s) => s.tableId === w.tableId && !taken.has(s.sectionRef))
+    const hit = free.find((s) => s.tableId === shownTable(w) && !taken.has(s.sectionRef))
     if (!hit) continue
     taken.add(hit.sectionRef)
     matched[i] = hit
@@ -400,7 +522,7 @@ function bindByTable(
 
 /**
  * Reconcile a declared widget set against a page's live sections. Matching is by explicit
- * sectionRef first, then by tableId in declaration order; whatever no widget claims is
+ * sectionRef first, then by shown table in declaration order; whatever no widget claims is
  * removed. Pure: the caller supplies both sides and turns the result into engine batches.
  */
 export function diffWidgets(
@@ -502,17 +624,314 @@ function preserveLayout(currentSpec: string, keep: readonly number[]): BoxSpec {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Per-widget configuration — columns, sort, filters, chart, custom
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** The live meta a config pass reads, fresh, AFTER the sections it configures exist. */
+interface LiveMeta {
+  tables: MetaRow[]
+  columns: MetaRow[]
+  sections: MetaRow[]
+  fields: MetaRow[]
+  filters: MetaRow[]
+  pages: MetaRow[]
+}
+
+async function readLive(doc: DocHandle): Promise<LiveMeta> {
+  const [tables, columns, sections, fields, filters, pages] = await Promise.all([
+    doc.fetchTable('_grist_Tables'),
+    doc.fetchTable('_grist_Tables_column'),
+    doc.fetchTable('_grist_Views_section'),
+    doc.fetchTable('_grist_Views_section_field'),
+    doc.fetchTable('_grist_Filters'),
+    doc.fetchTable('_grist_Pages')
+  ])
+  return {
+    tables: metaRows(tables),
+    columns: metaRows(columns),
+    sections: metaRows(sections),
+    fields: metaRows(fields),
+    filters: metaRows(filters),
+    pages: metaRows(pages)
+  }
+}
+
+function parseJson(stored: unknown): Record<string, unknown> {
+  if (typeof stored !== 'string' || !stored) return {}
+  try {
+    const parsed: unknown = JSON.parse(stored)
+    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {}
+  } catch {
+    return {}
+  }
+}
+
+/** colId → column row of the table a section shows, with an error that names the real columns. */
+function sectionColumn(
+  opName: string,
+  index: number,
+  live: LiveMeta,
+  section: MetaRow,
+  colId: string,
+  what: string
+): MetaRow {
+  const own = live.columns.filter((c) => c.parentId === section.tableRef)
+  const hit = own.find((c) => c.colId === colId)
+  if (hit) return hit
+  const tableId = live.tables.find((t) => t.id === section.tableRef)?.tableId
+  throw new Error(
+    `${opName}: widget ${index} ${what} names "${colId}", which is not a column of ${String(tableId)}. ` +
+      `Columns: ${own
+        .map((c) => String(c.colId))
+        .filter((c) => c !== 'manualSort' && !c.startsWith('gristHelper_'))
+        .join(', ')}.`
+  )
+}
+
+/** Fields the widget shows, in `columns` order — removes, adds and re-positions only what differs. */
+function fieldActions(
+  opName: string,
+  index: number,
+  widget: PageWidget,
+  section: MetaRow,
+  live: LiveMeta
+): UserAction[] {
+  if (!widget.columns) return []
+  const wanted = widget.columns.map(
+    (colId) => sectionColumn(opName, index, live, section, colId, '"columns"').id
+  )
+  if (new Set(wanted).size !== wanted.length)
+    throw new Error(`${opName}: widget ${index} lists a column twice in "columns".`)
+  const current = live.fields
+    .filter((f) => f.parentId === section.id)
+    .sort((a, b) => Number(a.parentPos) - Number(b.parentPos))
+  const currentOrder = current.map((f) => Number(f.colRef))
+  if (currentOrder.length === wanted.length && currentOrder.every((c, i) => c === wanted[i]))
+    return []
+
+  const actions: UserAction[] = []
+  const gone = current.filter((f) => !wanted.includes(Number(f.colRef))).map((f) => f.id)
+  if (gone.length > 0) actions.push(['BulkRemoveRecord', '_grist_Views_section_field', gone])
+  const byCol = new Map(current.map((f) => [Number(f.colRef), f.id]))
+  const keptIds: number[] = []
+  const keptPos: number[] = []
+  for (const [pos, colRef] of wanted.entries()) {
+    const fieldId = byCol.get(colRef)
+    if (fieldId === undefined) {
+      actions.push([
+        'AddRecord',
+        '_grist_Views_section_field',
+        null,
+        { parentId: section.id, colRef, parentPos: pos }
+      ])
+    } else {
+      keptIds.push(fieldId)
+      keptPos.push(pos)
+    }
+  }
+  if (keptIds.length > 0)
+    actions.push([
+      'BulkUpdateRecord',
+      '_grist_Views_section_field',
+      keptIds,
+      { parentPos: keptPos }
+    ])
+  return actions
+}
+
+const SORT_FLAGS = new Set(['emptyLast', 'naturalSort', 'orderByChoice'])
+
+/** `["-Amount", "Name:naturalSort"]` → Grist's `sortColRefs` JSON (`[-5, "3:naturalSort"]`). */
+function sortSpec(
+  opName: string,
+  index: number,
+  sort: readonly string[],
+  section: MetaRow,
+  live: LiveMeta
+): string {
+  const entries = sort.map((item) => {
+    const [head, ...flags] = item.split(':')
+    const descending = head?.startsWith('-') ?? false
+    const colId = descending ? (head as string).slice(1) : (head ?? '')
+    for (const flag of flags)
+      if (!SORT_FLAGS.has(flag))
+        throw new Error(
+          `${opName}: widget ${index} sort entry "${item}" has unknown flag "${flag}". ` +
+            'Flags are emptyLast, naturalSort and orderByChoice, e.g. "Name:naturalSort".'
+        )
+    const colRef = sectionColumn(opName, index, live, section, colId, '"sort"').id
+    const signed = descending ? -colRef : colRef
+    return flags.length > 0 ? `${signed}:${flags.join(':')}` : signed
+  })
+  return JSON.stringify(entries)
+}
+
+/** Filter values compare against STORED cells: ISO dates become the epoch seconds a Date column holds. */
+function filterValue(value: unknown, colType: string): unknown {
+  const base = colType.split(':')[0]
+  if ((base === 'Date' || base === 'DateTime') && typeof value === 'string') {
+    const ms = Date.parse(value)
+    if (!Number.isNaN(ms)) return ms / 1000
+  }
+  return value
+}
+
+/** The `_grist_Filters` rows a widget wants, as {colRef, filter JSON, pinned}. */
+function filterRows(
+  opName: string,
+  index: number,
+  filters: readonly WidgetFilter[],
+  section: MetaRow,
+  live: LiveMeta
+): Array<{ colRef: number; filter: string; pinned: boolean }> {
+  return filters.map((f) => {
+    const column = sectionColumn(opName, index, live, section, f.colId, '"filters"')
+    const type = String(column.type)
+    if (
+      f.included === undefined &&
+      f.excluded === undefined &&
+      f.min === undefined &&
+      f.max === undefined
+    )
+      throw new Error(
+        `${opName}: widget ${index} filter on "${f.colId}" sets no condition. Give included, excluded, min and/or max.`
+      )
+    if (f.included !== undefined && f.excluded !== undefined)
+      throw new Error(
+        `${opName}: widget ${index} filter on "${f.colId}" sets both included and excluded — pick one.`
+      )
+    const spec: Record<string, unknown> = {}
+    if (f.included !== undefined) spec.included = f.included.map((v) => filterValue(v, type))
+    if (f.excluded !== undefined) spec.excluded = f.excluded.map((v) => filterValue(v, type))
+    if (f.min !== undefined) spec.min = filterValue(f.min, type)
+    if (f.max !== undefined) spec.max = filterValue(f.max, type)
+    return { colRef: column.id, filter: JSON.stringify(spec), pinned: f.pinned ?? true }
+  })
+}
+
+/** Replace the section's filters when the declared set differs from what is stored. */
+function filterActions(
+  opName: string,
+  index: number,
+  widget: PageWidget,
+  section: MetaRow,
+  live: LiveMeta
+): UserAction[] {
+  if (!widget.filters) return []
+  const wanted = filterRows(opName, index, widget.filters, section, live)
+  const existing = live.filters.filter((f) => f.viewSectionRef === section.id)
+  const key = (f: Record<string, unknown>) =>
+    `${Number(f.colRef)}|${String(f.filter)}|${Boolean(f.pinned)}`
+  const same =
+    existing.length === wanted.length &&
+    existing.map(key).sort().join('\n') === wanted.map(key).sort().join('\n')
+  if (same) return []
+  const actions: UserAction[] = []
+  if (existing.length > 0)
+    actions.push(['BulkRemoveRecord', '_grist_Filters', existing.map((f) => f.id)])
+  for (const f of wanted)
+    actions.push(['AddRecord', '_grist_Filters', null, { viewSectionRef: section.id, ...f }])
+  return actions
+}
+
+/** chartType, chart options and custom widget config — all on the section row, options merged. */
+function sectionOptionChanges(widget: PageWidget, section: MetaRow): Record<string, CellValue> {
+  const changes: Record<string, CellValue> = {}
+  if (widget.chart && widget.chart.type !== String(section.chartType ?? ''))
+    changes.chartType = widget.chart.type
+  const current = parseJson(section.options)
+  const next = { ...current }
+  if (widget.chart?.options) Object.assign(next, widget.chart.options)
+  if (widget.custom) {
+    next.customView = JSON.stringify({
+      mode: 'url',
+      url: widget.custom.url,
+      access: widget.custom.access ?? 'read table',
+      widgetId: '',
+      pluginId: '',
+      sectionId: ''
+    })
+  }
+  if (JSON.stringify(next) !== JSON.stringify(current)) changes.options = JSON.stringify(next)
+  return changes
+}
+
+/** Everything a widget's config blocks want written, given the section as it now stands. */
+function configActions(
+  opName: string,
+  index: number,
+  widget: PageWidget,
+  sectionRef: number,
+  live: LiveMeta
+): UserAction[] {
+  const section = live.sections.find((s) => s.id === sectionRef)
+  if (!section)
+    throw new Error(`${opName}: section ${sectionRef} vanished while configuring widget ${index}.`)
+  const actions = [
+    ...fieldActions(opName, index, widget, section, live),
+    ...filterActions(opName, index, widget, section, live)
+  ]
+  const changes = sectionOptionChanges(widget, section)
+  if (widget.sort) {
+    const spec = sortSpec(opName, index, widget.sort, section, live)
+    if (
+      spec !== String(section.sortColRefs ?? '') &&
+      !(widget.sort.length === 0 && !section.sortColRefs)
+    )
+      changes.sortColRefs = spec
+  }
+  if (Object.keys(changes).length > 0)
+    actions.push(['UpdateRecord', '_grist_Views_section', sectionRef, changes])
+  return actions
+}
+
+/** Move a page to a 0-based position: a pagePos between its new neighbours (float PositionNumber). */
+function positionAction(
+  opName: string,
+  viewRef: number,
+  position: number,
+  pages: MetaRow[]
+): UserAction[] {
+  const ordered = [...pages].sort((a, b) => Number(a.pagePos) - Number(b.pagePos))
+  const self = ordered.find((p) => p.viewRef === viewRef)
+  if (!self) throw new Error(`${opName}: page ${viewRef} has no _grist_Pages entry to position.`)
+  const others = ordered.filter((p) => p.id !== self.id)
+  if (position < 0 || position > others.length)
+    throw new Error(
+      `${opName}: position ${position} is out of range — the document has ${ordered.length} page(s), so valid ` +
+        `positions are 0–${others.length}.`
+    )
+  if (ordered.indexOf(self) === position) return []
+  const before = others[position - 1]
+  const after = others[position]
+  const pagePos =
+    before === undefined
+      ? Number(after?.pagePos ?? 0) - 1
+      : after === undefined
+        ? Number(before.pagePos) + 1
+        : (Number(before.pagePos) + Number(after.pagePos)) / 2
+  return [['UpdateRecord', '_grist_Pages', self.id, { pagePos }]]
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Execution
 // ─────────────────────────────────────────────────────────────────────────────
 
 /** `CreateViewSection <tableRef> <viewRef> <parentKey> <groupbyColRefs> <tableId>`. */
-function sectionAction(widget: PageWidget, viewRef: number, tableRef: number): UserAction {
+function sectionAction(
+  widget: PageWidget,
+  viewRef: number,
+  tableRef: number,
+  groupBy: number[] | null
+): UserAction {
   return [
     'CreateViewSection',
     tableRef,
     viewRef,
     WIDGET_PARENT_KEY[widget.widgetType ?? 'grid'],
-    null,
+    groupBy,
     widget.tableId
   ]
 }
@@ -530,6 +949,30 @@ function tableRefLookup(opName: string, tables: MetaRow[]): (tableId: string) =>
   }
 }
 
+/** The groupby colRefs of a summary widget, resolved in its SOURCE table; null for a plain widget. */
+function groupByRefs(
+  opName: string,
+  index: number,
+  widget: PageWidget,
+  tableRef: number,
+  columns: MetaRow[]
+): number[] | null {
+  if (!widget.groupBy) return null
+  const own = columns.filter((c) => c.parentId === tableRef)
+  return widget.groupBy.map((colId) => {
+    const hit = own.find((c) => c.colId === colId)
+    if (!hit)
+      throw new Error(
+        `${opName}: widget ${index} groups ${widget.tableId} by "${colId}", which is not one of its columns: ` +
+          `${own
+            .map((c) => String(c.colId))
+            .filter((c) => c !== 'manualSort' && !c.startsWith('gristHelper_'))
+            .join(', ')}.`
+      )
+    return hit.id
+  })
+}
+
 /** CreateViewSection's retValue is `{tableRef, viewRef, sectionRef}` (live-locked v1.7.14). */
 function viewSectionRet(opName: string, value: unknown): { viewRef: number; sectionRef: number } {
   const rv = value as { viewRef?: unknown; sectionRef?: unknown } | undefined
@@ -541,21 +984,20 @@ function viewSectionRet(opName: string, value: unknown): { viewRef: number; sect
   return { viewRef: rv.viewRef, sectionRef: rv.sectionRef }
 }
 
-/** `_grist_Tables_column` is only needed when something actually links; skip the round-trip otherwise. */
-async function columnsIfLinking(
-  doc: DocHandle,
-  widgets: readonly PageWidget[]
-): Promise<MetaRow[]> {
-  return widgets.some((w) => typeof w.linkTo === 'number')
-    ? metaRows(await doc.fetchTable('_grist_Tables_column'))
-    : []
+/** The table each section shows, by its live tableRef — a summary widget's minted id included. */
+function shownTables(live: LiveMeta, sectionRefs: readonly number[]): string[] {
+  return sectionRefs.map((ref) => {
+    const section = live.sections.find((s) => s.id === ref)
+    return String(live.tables.find((t) => t.id === section?.tableRef)?.tableId ?? '')
+  })
 }
 
 /**
- * Three applies: #1 mints the page (view_ref 0) + its first section, #2 adds the
- * remaining sections to the now-known viewRef, #3 sets name, titles, links and the
- * layout. A fresh section is NOT auto-added to the view layout (doAddView seeds
- * none), so writing layoutSpec in #3 is what makes every widget actually render.
+ * Four applies at most: #1 mints the page (view_ref 0) + its first section, #2 adds the
+ * remaining sections to the now-known viewRef, then a fresh read (the summary tables and
+ * default fields now exist), and #3 sets name, titles, links, per-widget config, layout and
+ * position. A fresh section is NOT auto-added to the view layout (doAddView seeds none), so
+ * writing layoutSpec in #3 is what makes every widget actually render.
  */
 async function createPage(
   op: Extract<PagesOperation, { op: 'create_page' }>,
@@ -568,53 +1010,73 @@ async function createPage(
       'create_page needs at least one widget. Add one: {tableId:"YourTable", widgetType?:"grid", title?}.'
     )
   if (op.layout) assertWidgetLayout('create_page', op.layout, op.widgets.length)
+  for (const [i, w] of op.widgets.entries()) assertWidgetShape('create_page', i, w)
 
   // Fresh read: a table added by an earlier op in THIS spec is not in doc.meta.
-  const tables = metaRows(await doc.fetchTable('_grist_Tables'))
+  const [tables, columns] = await Promise.all([
+    doc.fetchTable('_grist_Tables').then(metaRows),
+    doc.fetchTable('_grist_Tables_column').then(metaRows)
+  ])
   const tableRef = tableRefLookup('create_page', tables)
-  // Resolve EVERY widget's table and link before the first write: an unknown tableId must
-  // fail the whole op rather than leave a half-built page — and a 0 tableRef makes the
-  // engine auto-create a stray raw table (live-verified gotcha).
-  for (const w of op.widgets) tableRef(w.tableId)
-  const links = planLinks(
-    'create_page',
-    op.widgets,
-    tables,
-    await columnsIfLinking(doc, op.widgets)
-  )
+  // Resolve EVERY widget's table, groupby and link before the first write: an unknown id must
+  // fail the whole op rather than leave a half-built page — and a 0 tableRef makes the engine
+  // auto-create a stray raw table (live-verified gotcha).
+  const mint = op.widgets.map((w, i) => {
+    const ref = tableRef(w.tableId)
+    return { ref, groupBy: groupByRefs('create_page', i, w, ref, columns) }
+  })
+  const links = planLinks('create_page', op.widgets, tables, columns)
 
   // #1 — view_ref 0 also mints the page (doAddView → _grist_Views + _grist_Pages + tabBar).
-  const r1 = await apply([sectionAction(first, 0, tableRef(first.tableId))])
+  const r1 = await apply([
+    sectionAction(first, 0, mint[0]?.ref as number, mint[0]?.groupBy ?? null)
+  ])
   const { viewRef, sectionRef } = viewSectionRet('create_page', r1.retValues[0])
   const sectionRefs = [sectionRef]
 
   // #2 — the remaining widgets against the now-known viewRef, in ONE atomic batch.
   const rest = op.widgets.slice(1)
   if (rest.length > 0) {
-    const r2 = await apply(rest.map((w) => sectionAction(w, viewRef, tableRef(w.tableId))))
+    const r2 = await apply(
+      rest.map((w, k) =>
+        sectionAction(w, viewRef, mint[k + 1]?.ref as number, mint[k + 1]?.groupBy ?? null)
+      )
+    )
     for (const rv of r2.retValues) sectionRefs.push(viewSectionRet('create_page', rv).sectionRef)
   }
 
-  // #3 — name, titles (the engine hardcodes '' on CreateViewSection), links and layout.
+  // #3 — name, titles (the engine hardcodes '' on CreateViewSection), links, config, layout, position.
+  const live = await readLive(doc)
   const spec = op.layout
     ? buildLayoutSpec(op.layout, (slot) => sectionRefs[slot] as number)
     : { children: sectionRefs.map((ref) => ({ leaf: ref })) }
   await apply([
     ['UpdateRecord', '_grist_Views', viewRef, { name: op.name }],
     ...sectionRefs.flatMap((ref, i): UserAction[] => {
+      const widget = op.widgets[i] as PageWidget
       const target = links.get(i)
       const fields = {
-        ...(op.widgets[i]?.title === undefined ? {} : { title: op.widgets[i]?.title }),
+        ...(widget.title === undefined ? {} : { title: widget.title }),
         ...(target ? linkFields(target, sectionRefs) : {})
       }
-      return Object.keys(fields).length > 0
-        ? [['UpdateRecord', '_grist_Views_section', ref, fields]]
-        : []
+      return [
+        ...(Object.keys(fields).length > 0
+          ? [['UpdateRecord', '_grist_Views_section', ref, fields] satisfies UserAction]
+          : []),
+        ...configActions('create_page', i, widget, ref, live)
+      ]
     }),
-    ['UpdateRecord', '_grist_Views', viewRef, { layoutSpec: JSON.stringify(spec) }]
+    ['UpdateRecord', '_grist_Views', viewRef, { layoutSpec: JSON.stringify(spec) }],
+    ...(op.position === undefined
+      ? []
+      : positionAction('create_page', viewRef, op.position, live.pages))
   ])
 
-  return { resolvedViewRef: viewRef, resolvedSectionRefs: sectionRefs }
+  return {
+    resolvedViewRef: viewRef,
+    resolvedSectionRefs: sectionRefs,
+    resolvedWidgetTables: shownTables(live, sectionRefs)
+  }
 }
 
 /** The page's live sections, oldest first — the shape diffWidgets reconciles against. */
@@ -636,36 +1098,51 @@ type SetPageOp = Extract<PagesOperation, { op: 'set_page' }>
 
 /**
  * The per-section writes: only what actually differs on a matched widget, plus the title/link a
- * freshly minted one still needs (CreateViewSection hardcodes an empty title and no link).
+ * freshly minted one still needs (CreateViewSection hardcodes an empty title and no link), and
+ * every widget's config blocks against the sections as they now stand.
  */
-function fieldActions(
+function widgetActions(
   diff: WidgetDiff,
   links: Map<number, LinkTarget | null>,
-  refs: readonly number[]
+  refs: readonly number[],
+  live: LiveMeta
 ): { actions: UserAction[]; updated: number } {
-  const actions: UserAction[] = []
-  let updated = 0
-  for (const { index, sectionRef, widget, existing } of diff.update) {
+  const updates = diff.update.map(({ index, sectionRef, widget, existing }) => {
     const link = links.has(index) ? linkFields(links.get(index) ?? null, refs) : null
-    const changes = sectionChanges(widget, existing, link)
-    if (Object.keys(changes).length === 0) continue
-    updated++
-    actions.push(['UpdateRecord', '_grist_Views_section', sectionRef, changes])
-  }
-  for (const { index, widget } of diff.create) {
+    return sectionWrites(index, sectionRef, widget, sectionChanges(widget, existing, link), live)
+  })
+  const creates = diff.create.map(({ index, widget }) => {
     const target = links.get(index)
-    const fields = {
+    const fields: Record<string, CellValue> = {
       ...(widget.title === undefined ? {} : { title: widget.title }),
       ...(target ? linkFields(target, refs) : {})
     }
-    if (Object.keys(fields).length > 0)
-      actions.push(['UpdateRecord', '_grist_Views_section', refs[index] as number, fields])
+    return sectionWrites(index, refs[index] as number, widget, fields, live)
+  })
+  return {
+    actions: [...updates, ...creates].flat(),
+    updated: updates.filter((a) => a.length > 0).length
   }
-  return { actions, updated }
+}
+
+/** One section's field changes (if any) followed by its config writes. */
+function sectionWrites(
+  index: number,
+  sectionRef: number,
+  widget: PageWidget,
+  fields: Record<string, CellValue>,
+  live: LiveMeta
+): UserAction[] {
+  return [
+    ...(Object.keys(fields).length > 0
+      ? [['UpdateRecord', '_grist_Views_section', sectionRef, fields] satisfies UserAction]
+      : []),
+    ...configActions('set_page', index, widget, sectionRef, live)
+  ]
 }
 
 /**
- * The single reconcile batch: rename, removals, per-widget field changes, layout. Removals go
+ * The single reconcile batch: rename, removals, per-widget changes, layout, position. Removals go
  * FIRST — the engine resets a dangling `linkSrcSectionRef` as it removes, which would otherwise
  * clobber a link this same batch just wired — and layoutSpec goes LAST, because the engine leaves
  * it stale after a removal (P-P2) and nothing may overwrite the rewrite.
@@ -676,9 +1153,10 @@ function reconcileActions(
   links: Map<number, LinkTarget | null>,
   refs: readonly number[],
   currentSpec: string,
-  rename: UserAction[]
+  rename: UserAction[],
+  live: LiveMeta
 ): { actions: UserAction[]; updated: number } {
-  const { actions: fields, updated } = fieldActions(diff, links, refs)
+  const { actions: fields, updated } = widgetActions(diff, links, refs, live)
   const actions: UserAction[] = [...rename]
   if (diff.remove.length > 0)
     actions.push(['BulkRemoveRecord', '_grist_Views_section', diff.remove])
@@ -691,6 +1169,8 @@ function reconcileActions(
       : preserveLayout(currentSpec, refs)
     actions.push(['UpdateRecord', '_grist_Views', op.viewRef, { layoutSpec: JSON.stringify(spec) }])
   }
+  if (op.position !== undefined)
+    actions.push(...positionAction('set_page', op.viewRef, op.position, live.pages))
   return { actions, updated }
 }
 
@@ -702,54 +1182,67 @@ function reconcileActions(
 async function reconcileWidgets(
   op: SetPageOp & { widgets: DeclaredWidget[] },
   view: MetaRow,
-  live: MetaRow[],
+  liveSections: MetaRow[],
   doc: DocHandle,
   apply: ApplyRecorder,
   rename: UserAction[]
 ): Promise<PagesOpResult> {
-  const tables = metaRows(await doc.fetchTable('_grist_Tables'))
+  const [tables, columns] = await Promise.all([
+    doc.fetchTable('_grist_Tables').then(metaRows),
+    doc.fetchTable('_grist_Tables_column').then(metaRows)
+  ])
   const tableRef = tableRefLookup('set_page', tables)
   // Resolve every table, match, layout and link BEFORE the first write, so a bad declaration
   // fails the whole op. The widget set is checked first: with `widgets: []` its "use remove_page"
   // error is the useful one, not "layout references widget 0 but there are only 0".
-  for (const w of op.widgets) tableRef(w.tableId)
-  const existing = readSections(live, new Map(tables.map((t) => [t.id, String(t.tableId)])))
+  const mint = op.widgets.map((w, i) => {
+    assertWidgetShape('set_page', i, w)
+    const ref = tableRef(w.tableId)
+    return { ref, groupBy: groupByRefs('set_page', i, w, ref, columns) }
+  })
+  const existing = readSections(liveSections, new Map(tables.map((t) => [t.id, String(t.tableId)])))
   const diff = diffWidgets(op.viewRef, op.widgets, existing)
   if (op.layout) assertWidgetLayout('set_page', op.layout, op.widgets.length)
-  const links = planLinks('set_page', op.widgets, tables, await columnsIfLinking(doc, op.widgets))
+  const links = planLinks('set_page', op.widgets, tables, columns)
 
   const refs: number[] = new Array(op.widgets.length).fill(0)
   for (const u of diff.update) refs[u.index] = u.sectionRef
   if (diff.create.length > 0) {
     const minted = await apply(
-      diff.create.map(({ widget }) => sectionAction(widget, op.viewRef, tableRef(widget.tableId)))
+      diff.create.map(({ index, widget }) =>
+        sectionAction(widget, op.viewRef, mint[index]?.ref as number, mint[index]?.groupBy ?? null)
+      )
     )
     for (const [k, { index }] of diff.create.entries())
       refs[index] = viewSectionRet('set_page', minted.retValues[k]).sectionRef
   }
 
+  const live = await readLive(doc)
   const { actions, updated } = reconcileActions(
     op,
     diff,
     links,
     refs,
     String(view.layoutSpec ?? ''),
-    rename
+    rename,
+    live
   )
   if (actions.length > 0) await apply(actions)
 
   return {
     resolvedViewRef: op.viewRef,
     resolvedSectionRefs: refs,
+    resolvedWidgetTables: shownTables(live, refs),
     changed: { created: diff.create.length, updated, removed: diff.remove.length }
   }
 }
 
 /**
  * Reconcile a page to a declared state. Field-level partial: an omitted `name` / `widgets` /
- * `layout` leaves that aspect alone, so {viewRef, name} is a pure rename. `widgets` when present
- * is the COMPLETE widget set — unmatched live sections are removed, new ones minted, matched ones
- * diffed in place (P-P1: parentKey is mutable, so a type change needs no remove/re-add).
+ * `layout` / `position` leaves that aspect alone, so {viewRef, name} is a pure rename. `widgets`
+ * when present is the COMPLETE widget set — unmatched live sections are removed, new ones
+ * minted, matched ones diffed in place (P-P1: parentKey is mutable, so a type change needs no
+ * remove/re-add).
  */
 async function setPage(
   op: SetPageOp,
@@ -762,10 +1255,10 @@ async function setPage(
         'Declare the page’s complete widget set (grist_get_schema with includePages lists what is ' +
         'there now).'
     )
-  if (op.name === undefined && !op.widgets)
+  if (op.name === undefined && !op.widgets && op.position === undefined)
     throw new Error(
-      `set_page: nothing to change on page ${op.viewRef}. Set "name" to retitle it, and/or "widgets" ` +
-        '(with optional "layout") to reconcile its widgets.'
+      `set_page: nothing to change on page ${op.viewRef}. Set "name" to retitle it, "position" to move it, ` +
+        'and/or "widgets" (with optional "layout") to reconcile its widgets.'
     )
 
   const views = metaRows(await doc.fetchTable('_grist_Views'))
@@ -786,7 +1279,18 @@ async function setPage(
   if (op.widgets)
     return reconcileWidgets({ ...op, widgets: op.widgets }, view, live, doc, apply, rename)
 
-  if (rename.length > 0) await apply(rename)
+  const actions = [
+    ...rename,
+    ...(op.position === undefined
+      ? []
+      : positionAction(
+          'set_page',
+          op.viewRef,
+          op.position,
+          metaRows(await doc.fetchTable('_grist_Pages'))
+        ))
+  ]
+  if (actions.length > 0) await apply(actions)
   return {
     resolvedViewRef: op.viewRef,
     resolvedSectionRefs: live.map((s) => s.id).sort((a, b) => a - b),

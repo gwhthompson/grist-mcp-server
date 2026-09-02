@@ -12,6 +12,7 @@
 
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { type GristEnv, getEnv } from '../src/env.js'
+import { rest } from '../src/rest.js'
 import { getSchema } from '../src/tools/get-schema.js'
 import { executePagesOp, type PagesOpResult } from '../src/tools/pages.js'
 import { type DocHandle, WsConnection } from '../src/ws.js'
@@ -251,7 +252,7 @@ describe('includePages', () => {
     const sales = pages.find((p) => p.name === 'Sales')
     expect(sales?.viewRef).toBe(salesViewRef)
     expect(sales?.widgets.map((w) => w.sectionRef).slice(0, 2)).toEqual(salesSectionRefs)
-    expect(sales?.widgets.slice(0, 2)).toEqual([
+    expect(sales?.widgets.slice(0, 2)).toMatchObject([
       {
         sectionRef: salesSectionRefs[0] as number,
         tableId: 'Contacts',
@@ -265,6 +266,8 @@ describe('includePages', () => {
         title: ''
       }
     ])
+    // A widget reports the columns it shows, in field order — a fresh section shows them all.
+    expect(sales?.widgets[0]?.columns).toEqual(['Name', 'Email', 'Age', 'Status', 'Born'])
 
     // A table's own page carries exactly its raw-data widget; the record-card
     // and raw sections (parentId 0) are not widgets on any page.
@@ -378,4 +381,199 @@ describe('includePages', () => {
     // A faithful round-trip changes nothing about the widgets themselves.
     expect(after.pages?.find((p) => p.name === 'Sales Review')?.widgets).toEqual(widgets)
   }, 60_000)
+})
+
+type Row = { id: number; fields: Record<string, unknown> }
+
+describe('includeColumns + widget config (the read half of formatting/rules round-trips)', () => {
+  let own: DocHandle
+  let ownConn: WsConnection
+  let viewRef = 0
+  let sectionRefs: number[] = []
+
+  beforeAll(async () => {
+    ownConn = await WsConnection.connect(env)
+    own = await ownConn.openDoc(docId)
+    const apply = (actions: unknown[]) =>
+      rest<{ retValues: unknown[] }>(env, 'POST', `/docs/${docId}/apply`, actions)
+    const colRefOf = async (tableId: string, colId: string) => {
+      const tables = await rest<{ records: Row[] }>(
+        env,
+        'GET',
+        `/docs/${docId}/tables/_grist_Tables/records`
+      )
+      const tref = tables.records.find((t) => t.fields.tableId === tableId)?.id
+      const cols = await rest<{ records: Row[] }>(
+        env,
+        'GET',
+        `/docs/${docId}/tables/_grist_Tables_column/records`
+      )
+      return cols.records.find((c) => c.fields.parentId === tref && c.fields.colId === colId)
+        ?.id as number
+    }
+    // A coloured, described Age with one cell rule; a row rule on Contacts; a trigger column;
+    // a reverse column on Orders.Contact — the settings includeColumns must hand back.
+    const age = await colRefOf('Contacts', 'Age')
+    const rule = await apply([['AddEmptyRule', 'Contacts', 0, age]])
+    const helper = (rule.retValues[0] as { colId: string }).colId
+    await apply([
+      ['ModifyColumn', 'Contacts', helper, { formula: '$Age > 60' }],
+      [
+        'UpdateRecord',
+        '_grist_Tables_column',
+        age,
+        {
+          description: 'Years',
+          widgetOptions: JSON.stringify({
+            alignment: 'right',
+            rulesOptions: [{ fillColor: '#FFE7B1' }]
+          })
+        }
+      ],
+      ['AddEmptyRule', 'Contacts', 0, 0],
+      [
+        'AddColumn',
+        'Contacts',
+        'Touched',
+        { type: 'DateTime:UTC', isFormula: false, formula: 'NOW()', recalcWhen: 1 }
+      ],
+      ['AddReverseColumn', 'Orders', 'Contact']
+    ])
+    const rowHelper = (await colRefOf('Contacts', 'gristHelper_RowConditionalRule')) as number
+    const raw = (
+      await rest<{ records: Row[] }>(env, 'GET', `/docs/${docId}/tables/_grist_Tables/records`)
+    ).records.find((t) => t.fields.tableId === 'Contacts')?.fields.rawViewSectionRef
+    await apply([
+      [
+        'ModifyColumn',
+        'Contacts',
+        'gristHelper_RowConditionalRule',
+        { formula: "$Status == 'Active'" }
+      ],
+      [
+        'UpdateRecord',
+        '_grist_Views_section',
+        raw,
+        { options: JSON.stringify({ rulesOptions: [{ fontBold: true }] }) }
+      ]
+    ])
+    if (!rowHelper) throw new Error('the row rule helper was not minted')
+
+    const result = await executePagesOp(
+      {
+        op: 'create_page',
+        name: 'Configured',
+        widgets: [
+          {
+            tableId: 'Contacts',
+            columns: ['Name', 'Age'],
+            sort: ['-Age', 'Name:naturalSort'],
+            filters: [
+              { colId: 'Status', included: ['Active'] },
+              { colId: 'Born', min: '2000-01-01', pinned: false }
+            ]
+          },
+          {
+            tableId: 'Contacts',
+            widgetType: 'chart',
+            chart: { type: 'pie', options: { showTotal: true } },
+            columns: ['Status', 'Age']
+          },
+          {
+            tableId: 'Contacts',
+            widgetType: 'custom',
+            custom: { url: 'https://example.com/w', access: 'none' }
+          },
+          { tableId: 'Orders', groupBy: ['Contact'] },
+          { tableId: 'Contacts', widgetType: 'card', linkTo: 0 }
+        ]
+      },
+      own,
+      (actions) => own.applyUserActions(actions)
+    )
+    viewRef = result.resolvedViewRef as number
+    sectionRefs = result.resolvedSectionRefs as number[]
+  }, 60_000)
+
+  afterAll(() => ownConn?.close())
+
+  test('every column’s editable settings, in modify_column vocabulary', async () => {
+    const result = await getSchema(env, {
+      docId,
+      includeColumns: true,
+      tables: ['Contacts', 'Orders']
+    })
+    expect(result.message).toContain('with column settings')
+    const contacts = result.tables?.find((t) => t.tableId === 'Contacts')
+    expect(contacts?.rowRules).toEqual([
+      { formula: "$Status == 'Active'", style: { fontBold: true } }
+    ])
+    // 'Orders' is the reverse column AddReverseColumn minted on Contacts.
+    expect(contacts?.columns.map((c) => c.colId)).toEqual([
+      'Name',
+      'Email',
+      'Age',
+      'Status',
+      'Born',
+      'Touched',
+      'Orders'
+    ])
+    const age = contacts?.columns.find((c) => c.colId === 'Age')
+    expect(age).toMatchObject({
+      type: 'Int',
+      isFormula: false,
+      description: 'Years',
+      widgetOptions: { alignment: 'right' },
+      rules: [{ formula: '$Age > 60', style: { fillColor: '#FFE7B1' } }]
+    })
+    expect(age?.widgetOptions).not.toHaveProperty('rulesOptions')
+    expect(contacts?.columns.find((c) => c.colId === 'Status')?.widgetOptions).toEqual({
+      choices: ['Active', 'Inactive', 'Pending']
+    })
+    expect(contacts?.columns.find((c) => c.colId === 'Touched')).toMatchObject({
+      formula: 'NOW()',
+      isFormula: false,
+      recalcWhen: 'never'
+    })
+    const orders = result.tables?.find((t) => t.tableId === 'Orders')
+    const contact = orders?.columns.find((c) => c.colId === 'Contact')
+    expect(contact?.visibleCol).toBe('Name')
+    expect(contact?.reverseCol).toMatch(/^Contacts\./)
+    // Helper columns never surface as columns of their own.
+    expect(contacts?.columns.some((c) => c.colId.startsWith('gristHelper_'))).toBe(false)
+  }, 30_000)
+
+  test('widgets report columns, sort, filters, chart, custom, groupBy and the link shape', async () => {
+    const result = await getSchema(env, { docId, includePages: true })
+    const page = result.pages?.find((p) => p.viewRef === viewRef)
+    const [grid, chart, custom, summary, card] = page?.widgets ?? []
+    expect(grid).toMatchObject({
+      sectionRef: sectionRefs[0],
+      widgetType: 'grid',
+      columns: ['Name', 'Age'],
+      sort: ['-Age', 'Name:naturalSort'],
+      filters: [
+        { colId: 'Status', included: ['Active'], pinned: true },
+        { colId: 'Born', min: '2000-01-01', pinned: false }
+      ]
+    })
+    expect(chart).toMatchObject({
+      widgetType: 'chart',
+      chart: { type: 'pie', options: { showTotal: true } },
+      columns: ['Status', 'Age']
+    })
+    expect(custom).toMatchObject({
+      widgetType: 'custom',
+      custom: { url: 'https://example.com/w', access: 'none' }
+    })
+    expect(summary).toMatchObject({
+      tableId: 'Orders_summary_Contact',
+      summarySourceTable: 'Orders',
+      groupBy: ['Contact']
+    })
+    expect(summary?.columns).toEqual(expect.arrayContaining(['Contact', 'count']))
+    // A same-record link has no column: linkedTo without linkVia.
+    expect(card).toMatchObject({ widgetType: 'card', linkedTo: sectionRefs[0] })
+    expect(card?.linkVia).toBeUndefined()
+  }, 30_000)
 })

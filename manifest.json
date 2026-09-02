@@ -1,7 +1,7 @@
 {
   "manifest_version": "0.3",
   "name": "grist-mcp-server",
-  "version": "3.0.0",
+  "version": "3.1.0",
   "display_name": "Grist",
   "description": "5 tools for managing Grist documents with AI",
   "long_description": "Work with Grist documents from Claude: discover workspaces and documents, read a typed schema view, query tables or run SQL across a document, and change schema, records and pages through one declarative, validated, reversible write tool. Every write can be dry-run on a throwaway fork first and undone in one call afterwards. Works with Grist Cloud and self-hosted Grist; your API key stays on this machine and never enters the model context.",

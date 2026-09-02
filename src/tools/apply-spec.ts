@@ -33,6 +33,7 @@
 
 import { z } from 'zod'
 import {
+  type ColumnInfo,
   type CompiledBatch,
   CompileError,
   type Operation as CompileOp,
@@ -43,6 +44,7 @@ import {
 } from '../compile.js'
 import type { GristEnv } from '../env.js'
 import { rest } from '../rest.js'
+import { type RulesSync, syncColumnRules, syncRowRules } from '../rules.js'
 import { validateActions } from '../validate.js'
 import {
   type ApplyResult,
@@ -53,6 +55,8 @@ import {
   withDoc
 } from '../ws.js'
 import { executePagesOp, type PagesOperation, type PagesOpResult } from './pages.js'
+
+const HEX_COLOR_RE = /^#[0-9A-Fa-f]{6}(?:[0-9A-Fa-f]{2})?$/
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Input schema — flat ordered `operations` z.union + top-level `mode`.
@@ -126,6 +130,31 @@ const RecordFields = z
     'Column-named natural values, e.g. {"Name":"Alice","Due":"2026-01-31","Tags":["a","b"]}'
   )
 
+const HexColor = z
+  .string()
+  .describe('Hex color "#RRGGBB" or "#RRGGBBAA" (named colors are not supported).')
+  .refine((v) => HEX_COLOR_RE.test(v), { error: 'Color must be a hex color like "#FD8182"' })
+
+/** The style keys Grist's conditional rules carry (app/common/Styles.ts). */
+const RuleStyle = z.strictObject({
+  fillColor: HexColor.optional(),
+  textColor: HexColor.optional(),
+  fontBold: z.boolean().optional(),
+  fontItalic: z.boolean().optional(),
+  fontUnderline: z.boolean().optional(),
+  fontStrikethrough: z.boolean().optional()
+})
+
+const ConditionalRule = z.strictObject({
+  formula: z
+    .string()
+    .describe(
+      'Python predicate evaluated per row, e.g. "$Amount > 1000" or "$Status == \'Overdue\'" ' +
+        '(any formula syntax, including lookups); the style applies where it is truthy.'
+    ),
+  style: RuleStyle.describe('What to apply where the formula is true.')
+})
+
 /** One column shape, shared by add_table / add_column; modify_column uses .partial(). */
 const ColumnDef = z.strictObject({
   colId: ColId,
@@ -138,9 +167,13 @@ const ColumnDef = z.strictObject({
     )
     .optional(),
   label: z.string().optional(),
+  description: z.string().describe('Column description (the header tooltip).').optional(),
   formula: z
     .string()
-    .describe('Python formula. Its presence implies a formula column unless isFormula:false.')
+    .describe(
+      'Python formula. Its presence implies a formula column unless isFormula:false, which makes ' +
+        'a DATA column whose formula runs as a default/trigger (see recalcWhen / recalcDeps).'
+    )
     .optional(),
   isFormula: z.boolean().optional(),
   choices: z
@@ -154,8 +187,42 @@ const ColumnDef = z.strictObject({
   ).optional(),
   widgetOptions: z
     .record(z.string(), z.unknown())
-    .describe('Raw widgetOptions object. Must NOT contain visibleCol (use the top-level field).')
-    .optional()
+    .describe(
+      'Grist widget settings, e.g. {numMode:"currency", currency:"GBP", decimals:2}, ' +
+        '{dateFormat:"DD/MM/YYYY"}, {widget:"HyperLink"|"Markdown"|"Switch"|"CheckBox"}, {wrap:true}, ' +
+        '{alignment:"right"}, cell/header styles (fillColor, textColor, fontBold, headerFillColor …), ' +
+        'choiceOptions:{<choice>:{fillColor,textColor,fontBold}}. On modify_column these MERGE over ' +
+        'the stored options (set a key to null to delete it); a change of base type starts clean. ' +
+        'Must NOT contain visibleCol (top-level field) or rulesOptions (use `rules`).'
+    )
+    .optional(),
+  rules: z
+    .array(ConditionalRule)
+    .describe(
+      'Conditional cell styles for this column — the COMPLETE list, in priority order (a later ' +
+        'rule overrides an earlier one on the keys it sets). [] removes them all. Omit to leave ' +
+        'existing rules alone. Whole-row styles are a separate op: set_row_rules.'
+    )
+    .optional(),
+  recalcWhen: z
+    .enum(['default', 'never', 'manual'])
+    .describe(
+      'Trigger timing for a DATA column with a formula (isFormula:false): "default" = on new ' +
+        'records and whenever a recalcDeps column changes; "never" = only when triggered by hand; ' +
+        '"manual" = on new records and on any manual edit of the row. Ignored on pure formula columns.'
+    )
+    .optional(),
+  recalcDeps: z
+    .array(ColId)
+    .describe(
+      'Trigger dependencies: colIds of THIS table whose change re-runs the formula (with recalcWhen ' +
+        '"default"). Name the column itself for a data-cleaning formula that reacts to its own edits.'
+    )
+    .optional(),
+  reverseCol: ColId.describe(
+    'Ref/RefList ONLY: also create a two-way reverse reference column with this colId in the ' +
+      'referenced table (a RefList back to this table). Editing either side updates the other.'
+  ).optional()
 })
 
 const WhereFilter = z
@@ -198,16 +265,94 @@ const LayoutRow = z.union([
   })
 ])
 
+const WidgetFilter = z.strictObject({
+  colId: ColId.describe('The column to filter (a summary column for a groupBy widget).'),
+  included: z
+    .array(Cell)
+    .describe('Show only rows whose value is one of these (Ref: row ids; Date: ISO strings).')
+    .optional(),
+  excluded: z.array(Cell).describe('Hide rows whose value is one of these.').optional(),
+  min: z
+    .union([z.number(), z.string()])
+    .describe('Range lower bound (number, or ISO date for Date/DateTime columns).')
+    .optional(),
+  max: z.union([z.number(), z.string()]).describe('Range upper bound.').optional(),
+  pinned: z
+    .boolean()
+    .describe('Show the filter as a button in the widget’s filter bar (default true).')
+    .optional()
+})
+
 /** The widget object create_page and set_page share. */
 const PageWidget = z.strictObject({
-  tableId: TableId.describe('The existing data table this widget shows.'),
+  tableId: TableId.describe(
+    'The existing data table this widget shows (the SOURCE table for a groupBy widget).'
+  ),
   widgetType: z
-    .enum(['grid', 'card', 'card_list', 'form'])
+    .enum(['grid', 'card', 'card_list', 'form', 'chart', 'custom'])
     .describe(
-      'grid (table) | card (single record) | card_list (cards) | form. Charts are not yet supported ' +
-        'here. A NEW widget defaults to grid; on an EXISTING widget, omit this to keep whatever type ' +
-        'it already has (which is how a chart or custom widget survives a set_page).'
+      'grid (table) | card (single record) | card_list (cards) | form | chart (needs `chart`) | ' +
+        'custom (needs `custom`). A NEW widget defaults to grid; on an EXISTING widget, omit this ' +
+        'to keep whatever type it already has.'
     )
+    .optional(),
+  groupBy: z
+    .array(ColId)
+    .describe(
+      'Make this a SUMMARY widget: group tableId by these columns. Grist creates (or reuses) the ' +
+        'summary table "<tableId>_summary_<Col>_<Col>" (ids sorted) holding the group columns, ' +
+        '`count`, and a SUM per numeric column; add more with add_column on that table (e.g. ' +
+        'formula "AVG($group.Amount)"). `columns`, `sort`, `filters` and `chart` then name the ' +
+        'summary table’s columns. [] groups everything into one row.'
+    )
+    .optional(),
+  columns: z
+    .array(ColId)
+    .describe(
+      'The columns this widget SHOWS, in order — the complete list; the rest are hidden in this ' +
+        'widget only (data untouched). Omit on a new widget → every column (a chart: the first two). ' +
+        'For a chart this is the axes: first = X axis, then one series per column (with ' +
+        'chart.options.multiseries, the second column splits the series instead).'
+    )
+    .optional(),
+  sort: z
+    .array(z.string())
+    .describe(
+      'Widget sort order: colIds, "-" prefix for descending, optional flag suffix ":emptyLast", ' +
+        '":naturalSort" or ":orderByChoice" — e.g. ["-Amount", "Name:naturalSort"]. Complete list; ' +
+        '[] clears; omit to leave alone.'
+    )
+    .optional(),
+  filters: z
+    .array(WidgetFilter)
+    .describe(
+      'Widget filters, one per column — the complete list ([] clears; omit to leave alone). ' +
+        'Each is included OR excluded values, and/or a min/max range.'
+    )
+    .optional(),
+  chart: z
+    .strictObject({
+      type: z.enum(['bar', 'pie', 'donut', 'area', 'line', 'scatter', 'kaplan_meier']),
+      options: z
+        .record(z.string(), z.unknown())
+        .describe(
+          'Chart options, merged over the existing ones: stacked, orientation ("v"|"h"), ' +
+            'invertYAxis, logYAxis, multiseries, isXAxisUndefined, lineConnectGaps, lineMarkers, ' +
+            'errorBars ("symmetric"|"separate"), donutHoleSize (0–1), showTotal, textSize.'
+        )
+        .optional()
+    })
+    .describe('widgetType "chart": the chart type and options. Axes come from `columns`.')
+    .optional(),
+  custom: z
+    .strictObject({
+      url: z.string().describe('The widget URL (a Grist widget gallery URL works).'),
+      access: z
+        .enum(['none', 'read table', 'full'])
+        .describe('Data access granted to the widget (default "read table").')
+        .optional()
+    })
+    .describe('widgetType "custom": the widget URL and its access level.')
     .optional(),
   title: z
     .string()
@@ -218,17 +363,26 @@ const PageWidget = z.strictObject({
   linkTo: z
     .union([z.number().int(), z.null()])
     .describe(
-      'Filter this widget by the row selected in another widget on the same page: the 0-based INDEX ' +
-        'into this op’s `widgets` (NOT a sectionRef). Requires a Ref column in this widget’s table ' +
-        'pointing at the source widget’s table — see linkVia. Forward references are fine; ' +
-        'self-links and cycles are rejected. null removes an existing link; omit to leave it alone.'
+      'Link this widget to the row selected in another widget on the same page: the 0-based INDEX ' +
+        'into this op’s `widgets` (NOT a sectionRef). Resolved automatically from the two tables: ' +
+        'same table → this widget follows the selected record (a detail card); this table has a ' +
+        'Ref/RefList to the source table → rows referencing the selection; the source table has a ' +
+        'Ref to this table → the referenced record; a groupBy source → the rows of the selected ' +
+        'group. See linkVia when several columns qualify. Forward references are fine; self-links ' +
+        'and cycles are rejected. null removes an existing link; omit to leave it alone.'
     )
     .optional(),
   linkVia: ColId.describe(
-    'colId of the Ref column that carries `linkTo`. Needed only when this widget’s table has SEVERAL ' +
-      'Ref columns pointing at the source widget’s table — the error lists the candidates.'
+    'colId of the Ref/RefList column that carries `linkTo`, in either table. Needed only when ' +
+      'SEVERAL columns qualify — the error lists the candidates.'
   ).optional()
 })
+
+const PagePosition = z
+  .number()
+  .int()
+  .describe('0-based position in the page list (0 = first). Omit to append (create) or keep (set).')
+  .optional()
 
 const operation = z.union([
   // ── TABLE ──
@@ -266,6 +420,18 @@ const operation = z.union([
     newColId: ColId
   }),
   z.strictObject({ op: z.literal('remove_column'), tableId: TableId, colId: ColId }),
+  z
+    .strictObject({
+      op: z.literal('set_row_rules'),
+      tableId: TableId,
+      rules: z
+        .array(ConditionalRule)
+        .describe('The complete list of row rules, in priority order. [] removes them all.')
+    })
+    .describe(
+      'Conditional ROW styles for a table: Grist stores them on the table, so every widget showing it ' +
+        'applies them. Per-column cell styles are the column’s own `rules` (add_column / modify_column).'
+    ),
   // ── RECORDS ──
   z.strictObject({
     op: z.literal('add_records'),
@@ -386,7 +552,8 @@ const operation = z.union([
           'Optional arrangement; leaves are 0-based indexes into `widgets`. Every widget must appear ' +
             'exactly once. Omit → a vertical stack in widget order.'
         )
-        .optional()
+        .optional(),
+      position: PagePosition
     })
     .describe(
       'Create a new page (view) and its widgets in one reversible operation. Resolves each table, mints ' +
@@ -433,7 +600,8 @@ const operation = z.union([
             'every widget exactly once. Omit to keep the page’s current arrangement — removed widgets ' +
             'are dropped from it and new ones appended as full-width rows.'
         )
-        .optional()
+        .optional(),
+      position: PagePosition
     })
     .describe(
       'Reconcile an existing page to a desired state, in one reversible operation: rename it, and/or ' +
@@ -544,7 +712,10 @@ const AppliedStepSchema = z.object({
   // Pages: the page id and its widget/section ids — minted by create_page, or the final
   // reconciled set (minted + matched, in declaration order) from set_page.
   resolvedViewRef: z.number().optional(),
-  resolvedSectionRefs: z.array(z.number()).optional()
+  resolvedSectionRefs: z.array(z.number()).optional(),
+  // Pages: parallel to resolvedSectionRefs, the table each widget shows — a groupBy widget
+  // reports the engine-minted summary table id, which is what add_column / grist_query take.
+  resolvedWidgetTables: z.array(z.string()).optional()
 })
 
 const FormulaErrorSchema = z.object({
@@ -627,8 +798,9 @@ const BUNDLE_NOTE =
 
 type PagesSpecOp = Extract<SpecOperation, { op: 'create_page' | 'set_page' | 'remove_page' }>
 type WhereSpecOp = Extract<SpecOperation, { op: 'update_where' | 'delete_where' }>
+type RowRulesSpecOp = Extract<SpecOperation, { op: 'set_row_rules' }>
 /** Everything compile.ts takes verbatim (the where-ops need row-id resolution first). */
-type PlainSpecOp = Exclude<SpecOperation, PagesSpecOp | WhereSpecOp>
+type PlainSpecOp = Exclude<SpecOperation, PagesSpecOp | WhereSpecOp | RowRulesSpecOp>
 
 const PAGES_OPS = new Set<SpecOperation['op']>(['create_page', 'set_page', 'remove_page'])
 
@@ -638,6 +810,10 @@ function isPagesOp(op: SpecOperation): op is PagesSpecOp {
 
 function isWhereOp(op: SpecOperation): op is WhereSpecOp {
   return op.op === 'update_where' || op.op === 'delete_where'
+}
+
+function isRowRulesOp(op: SpecOperation): op is RowRulesSpecOp {
+  return op.op === 'set_row_rules'
 }
 
 /** A failure attributed to one operation — the only throw shape the spec walk produces. */
@@ -680,17 +856,22 @@ function buildDocSchema(meta: Record<string, TableDataAction>): DocSchema {
     if (typeof tableId === 'string') tableIdByRef.set(ref, tableId)
   }
 
-  const schema = new Map<string, Map<string, string>>()
+  const schema = new Map<string, Map<string, ColumnInfo>>()
   for (const tableId of tableIdByRef.values()) schema.set(tableId, new Map())
 
   const parentIds = metaColumn(columns, 'parentId')
   const colIds = metaColumn(columns, 'colId')
   const types = metaColumn(columns, 'type')
+  const widgetOptions = metaColumn(columns, 'widgetOptions')
   for (let i = 0; i < colIds.length; i++) {
     const tableId = tableIdByRef.get(parentIds[i] as number)
     const colId = colIds[i]
     if (tableId === undefined || typeof colId !== 'string') continue
-    schema.get(tableId)?.set(colId, typeof types[i] === 'string' ? (types[i] as string) : 'Any')
+    const stored = widgetOptions[i]
+    schema.get(tableId)?.set(colId, {
+      type: typeof types[i] === 'string' ? (types[i] as string) : 'Any',
+      ...(typeof stored === 'string' && stored ? { widgetOptions: stored } : {})
+    })
   }
   return schema
 }
@@ -814,12 +995,20 @@ function whereToCompileOp(op: WhereSpecOp, matchedRowIds: number[]): CompileOp {
 
 const REF_TYPE_RE = /^(?:Ref|RefList):(.+)$/
 
-/** `tableId.colId` → colRef, read FRESH: the openDoc snapshot predates this spec's own columns. */
-async function readColRefs(doc: DocHandle): Promise<Map<string, number>> {
+/** The two meta tables the compiler's schema is built from, read FRESH from the engine. */
+async function liveMeta(doc: DocHandle): Promise<Record<string, TableDataAction>> {
   const [tables, columns] = await Promise.all([
     doc.fetchTable('_grist_Tables'),
     doc.fetchTable('_grist_Tables_column')
   ])
+  return { _grist_Tables: tables, _grist_Tables_column: columns }
+}
+
+/** `tableId.colId` → colRef, read FRESH: the openDoc snapshot predates this spec's own columns. */
+async function readColRefs(doc: DocHandle): Promise<Map<string, number>> {
+  const { _grist_Tables: tables, _grist_Tables_column: columns } = await liveMeta(doc)
+  if (!tables || !columns)
+    throw new Error('the engine returned no _grist_Tables / _grist_Tables_column')
   const tableIdByRef = new Map<number, string>()
   const tableIds = metaColumn(tables, 'tableId')
   for (const [i, ref] of tables[2].entries()) {
@@ -890,45 +1079,227 @@ async function wireDisplay(
   }
 }
 
-/** The (column, resolved id) pairs of one op that asked for a readable Ref display. */
-function displayTargets(
+type ColumnDefSpec = Partial<z.infer<typeof ColumnDef>>
+
+/** The settings whose wiring carries a formula or a cross-table effect the fork replay never sees. */
+function needsReplayCaveat(c: ColumnDefSpec): boolean {
+  return (
+    c.rules !== undefined ||
+    c.recalcWhen !== undefined ||
+    c.recalcDeps !== undefined ||
+    c.reverseCol !== undefined
+  )
+}
+
+/**
+ * The settings a column op cannot carry in its own AddColumn/AddTable payload: each needs an
+ * engine-minted id, and `description` is silently dropped by doAddColumn (it copies a fixed key
+ * set; ModifyColumn stores it), so on add it follows as a ModifyColumn against the resolved id.
+ */
+function needsWiring(c: ColumnDefSpec, onAdd: boolean): boolean {
+  return (
+    c.visibleCol !== undefined || needsReplayCaveat(c) || (onAdd && c.description !== undefined)
+  )
+}
+
+/**
+ * The (table, resolved colId, spec) triples of one op that asked for post-write wiring. The ids
+ * come off the retValue, so a collision-suffixed column (Foo → Foo2) is wired under its real id.
+ */
+function columnWirings(
   op: PlainSpecOp,
   rets: unknown[]
-): Array<{ tableId: string; colId: string; type: string; visibleCol: string }> {
+): Array<{ tableId: string; colId: string; spec: ColumnDefSpec }> {
   if (op.op === 'add_table') {
     const rv = rets[0] as { table_id?: string; columns?: string[] } | undefined
     const tableId = rv?.table_id ?? op.tableId
     return op.columns.flatMap((c, i) =>
-      c.visibleCol && c.type
-        ? [{ tableId, colId: rv?.columns?.[i] ?? c.colId, type: c.type, visibleCol: c.visibleCol }]
-        : []
+      needsWiring(c, true) ? [{ tableId, colId: rv?.columns?.[i] ?? c.colId, spec: c }] : []
     )
   }
   if (op.op === 'add_column') {
     const rv = rets[0] as { colId?: string } | undefined
-    const c = op.column
-    return c.visibleCol && c.type
-      ? [
-          {
-            tableId: op.tableId,
-            colId: rv?.colId ?? c.colId,
-            type: c.type,
-            visibleCol: c.visibleCol
-          }
-        ]
+    return needsWiring(op.column, true)
+      ? [{ tableId: op.tableId, colId: rv?.colId ?? op.column.colId, spec: op.column }]
       : []
   }
-  if (op.op === 'modify_column' && op.changes.visibleCol && op.changes.type) {
-    return [
-      {
-        tableId: op.tableId,
-        colId: op.colId,
-        type: op.changes.type,
-        visibleCol: op.changes.visibleCol
-      }
-    ]
+  if (op.op === 'modify_column' && needsWiring(op.changes, false)) {
+    return [{ tableId: op.tableId, colId: op.colId, spec: op.changes }]
   }
   return []
+}
+
+/** A step for a wiring that ran through the recorder: named after its first apply, or -1 if it wrote nothing. */
+function wiringStep(
+  session: ApplySession,
+  before: number,
+  opIndex: number,
+  op: string,
+  summary: string,
+  extra: Partial<AppliedStep> = {}
+): AppliedStep {
+  const first = session.recorded[before]
+  return {
+    opIndex,
+    op,
+    actionNum: first?.actionNum ?? -1,
+    actionHash: first?.actionHash ?? null,
+    summary,
+    ...extra
+  }
+}
+
+/** Conditional cell styles — src/rules.ts does the reconcile, through the recorder. */
+async function wireRules(
+  session: ApplySession,
+  opIndex: number,
+  op: string,
+  tableId: string,
+  colId: string,
+  rules: NonNullable<ColumnDefSpec['rules']>
+): Promise<AppliedStep> {
+  const before = session.recorded.length
+  let sync: RulesSync
+  try {
+    sync = await syncColumnRules(session.doc, session.apply, tableId, colId, rules)
+  } catch (err) {
+    throw new OpFailure(
+      opIndex,
+      op,
+      `conditional rules on ${tableId}.${colId}: ${(err as Error).message}`
+    )
+  }
+  return wiringStep(session, before, opIndex, op, describeRules(`${tableId}.${colId}`, sync))
+}
+
+function describeRules(owner: string, sync: RulesSync): string {
+  if (sync.added === 0 && sync.removed === 0) return `${owner}: no conditional rules to change`
+  return `Set ${sync.added} conditional rule(s) on ${owner}${sync.removed > 0 ? ` (replaced ${sync.removed})` : ''}`
+}
+
+const RECALC_WHEN = { default: 0, never: 1, manual: 2 } as const
+
+/** Trigger-formula settings: recalcDeps are colRefs of the same table, so they resolve after the write. */
+async function wireRecalc(
+  session: ApplySession,
+  opIndex: number,
+  op: string,
+  tableId: string,
+  colId: string,
+  spec: ColumnDefSpec
+): Promise<AppliedStep> {
+  const refs = await readColRefs(session.doc)
+  const colRef = refs.get(`${tableId}.${colId}`)
+  if (colRef === undefined)
+    throw new OpFailure(
+      opIndex,
+      op,
+      `Could not resolve colRef for "${tableId}.${colId}" to set its trigger settings.`
+    )
+  const fields: Record<string, unknown> = {}
+  if (spec.recalcWhen !== undefined) fields.recalcWhen = RECALC_WHEN[spec.recalcWhen]
+  if (spec.recalcDeps !== undefined) {
+    const deps = spec.recalcDeps.map((dep) => {
+      const ref = refs.get(`${tableId}.${dep}`)
+      if (ref === undefined)
+        throw new OpFailure(
+          opIndex,
+          op,
+          `recalcDeps on "${tableId}.${colId}" names "${dep}", which is not a column of ${tableId}. ` +
+            'Dependencies are colIds of the SAME table (check them with grist_get_schema).'
+        )
+      return ref
+    })
+    fields.recalcDeps = deps.length > 0 ? ['L', ...deps] : null
+  }
+  const before = session.recorded.length
+  await applyOrFail(session, opIndex, op, [
+    ['UpdateRecord', '_grist_Tables_column', colRef, fields]
+  ])
+  const parts = [
+    ...(spec.recalcWhen !== undefined ? [`recalcWhen ${spec.recalcWhen}`] : []),
+    ...(spec.recalcDeps !== undefined ? [`deps [${spec.recalcDeps.join(', ')}]`] : [])
+  ]
+  return wiringStep(
+    session,
+    before,
+    opIndex,
+    op,
+    `Set trigger settings on ${tableId}.${colId} (${parts.join(', ')})`
+  )
+}
+
+/** A two-way reverse column: the engine mints it under its own label, then it is renamed to the requested id. */
+async function wireReverse(
+  session: ApplySession,
+  opIndex: number,
+  op: string,
+  tableId: string,
+  colId: string,
+  colType: string | undefined,
+  reverseCol: string
+): Promise<AppliedStep> {
+  const refTable = REF_TYPE_RE.exec(colType ?? '')?.[1]
+  if (refTable === undefined)
+    throw new OpFailure(
+      opIndex,
+      op,
+      `Column "${tableId}.${colId}" sets reverseCol "${reverseCol}" but its type ` +
+        `${colType ? `"${colType}"` : 'is unknown'} — a reverse column needs a Ref:Table or RefList:Table column.`
+    )
+  const before = session.recorded.length
+  const added = await applyOrFail(session, opIndex, op, [['AddReverseColumn', tableId, colId]])
+  const minted = (added.retValues[0] as { colId?: string } | undefined)?.colId ?? reverseCol
+  let finalId = minted
+  if (minted !== reverseCol) {
+    const renamed = await applyOrFail(session, opIndex, op, [
+      ['RenameColumn', refTable, minted, reverseCol]
+    ])
+    finalId = typeof renamed.retValues[0] === 'string' ? renamed.retValues[0] : reverseCol
+    // RenameColumn keeps the engine's label; the id the caller asked for is the label they meant.
+    await applyOrFail(session, opIndex, op, [
+      ['ModifyColumn', refTable, finalId, { label: finalId }]
+    ])
+  }
+  const renamedAway = finalId !== reverseCol
+  return wiringStep(
+    session,
+    before,
+    opIndex,
+    op,
+    `Created reverse column ${refTable}.${finalId} ↔ ${tableId}.${colId}` +
+      (renamedAway ? ` (stored as "${finalId}" to avoid a collision)` : ''),
+    renamedAway ? { resolvedColId: finalId } : {}
+  )
+}
+
+/** Run every wiring one column asked for, in a fixed order: description, display, rules, trigger, reverse. */
+async function wireColumn(
+  session: ApplySession,
+  opIndex: number,
+  op: string,
+  tableId: string,
+  colId: string,
+  spec: ColumnDefSpec
+): Promise<AppliedStep[]> {
+  const type = spec.type ?? session.schema.get(tableId)?.get(colId)?.type
+  const steps: AppliedStep[] = []
+  if (spec.description !== undefined && op !== 'modify_column') {
+    const before = session.recorded.length
+    await applyOrFail(session, opIndex, op, [
+      ['ModifyColumn', tableId, colId, { description: spec.description }]
+    ])
+    steps.push(wiringStep(session, before, opIndex, op, `Set description on ${tableId}.${colId}`))
+  }
+  if (spec.visibleCol !== undefined)
+    steps.push(await wireDisplay(session, opIndex, op, tableId, colId, type ?? '', spec.visibleCol))
+  if (spec.rules !== undefined)
+    steps.push(await wireRules(session, opIndex, op, tableId, colId, spec.rules))
+  if (spec.recalcWhen !== undefined || spec.recalcDeps !== undefined)
+    steps.push(await wireRecalc(session, opIndex, op, tableId, colId, spec))
+  if (spec.reverseCol !== undefined)
+    steps.push(await wireReverse(session, opIndex, op, tableId, colId, type, spec.reverseCol))
+  return steps
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1167,24 +1538,20 @@ async function applyBatch(
     const opIndex = indexes[local] as number
     const rets = result.retValues.filter((_, k) => batch.opIndexes[k] === local)
     steps.push(describeOp(op, opIndex, result, rets, locals.length === 1))
-    // visibleCol is wired AFTER the column exists — its colRef is the engine's to hand out.
-    for (const target of displayTargets(op, rets)) {
-      steps.push(
-        await wireDisplay(
-          session,
-          opIndex,
-          op.op,
-          target.tableId,
-          target.colId,
-          target.type,
-          target.visibleCol
-        )
-      )
+    // Display, rules, trigger and reverse wiring run AFTER the column exists — every one of
+    // them needs an id the engine only hands out on the write.
+    for (const w of columnWirings(op, rets)) {
+      steps.push(...(await wireColumn(session, opIndex, op.op, w.tableId, w.colId, w.spec)))
     }
   }
   return steps
 }
 
+/**
+ * Compile against the schema as it stands, apply, then re-read the schema from the engine: after
+ * a segment has landed, the live meta is the truth (it carries the widgetOptions the rule wiring
+ * just added, and any collision-suffixed ids), where a projection would only be our guess.
+ */
 async function runSegment(
   session: ApplySession,
   ops: PlainSpecOp[],
@@ -1193,8 +1560,24 @@ async function runSegment(
   const batches = compileSegment(ops, indexes, session.schema)
   const steps: AppliedStep[] = []
   for (const batch of batches) steps.push(...(await applyBatch(session, batch, ops, indexes)))
-  session.schema = projectSchema(session.schema, ops)
+  session.schema = buildDocSchema(await liveMeta(session.doc))
   return steps
+}
+
+/** set_row_rules — table-scoped, engine-state op (needs the raw section), so it breaks a segment. */
+async function runRowRulesOp(
+  session: ApplySession,
+  op: RowRulesSpecOp,
+  opIndex: number
+): Promise<AppliedStep> {
+  const before = session.recorded.length
+  let sync: RulesSync
+  try {
+    sync = await syncRowRules(session.doc, session.apply, op.tableId, op.rules)
+  } catch (err) {
+    throw new OpFailure(opIndex, op.op, (err as Error).message)
+  }
+  return wiringStep(session, before, opIndex, op.op, describeRules(`rows of ${op.tableId}`, sync))
 }
 
 async function runWhereOp(
@@ -1286,6 +1669,9 @@ async function runPagesOp(
     ...(result.resolvedViewRef !== undefined ? { resolvedViewRef: result.resolvedViewRef } : {}),
     ...(result.resolvedSectionRefs !== undefined
       ? { resolvedSectionRefs: result.resolvedSectionRefs }
+      : {}),
+    ...(result.resolvedWidgetTables !== undefined
+      ? { resolvedWidgetTables: result.resolvedWidgetTables }
       : {})
   }
 }
@@ -1315,6 +1701,9 @@ async function walkSpec(
     } else if (isWhereOp(op)) {
       await flush()
       applied.push(await runWhereOp(session, op, i))
+    } else if (isRowRulesOp(op)) {
+      await flush()
+      applied.push(await runRowRulesOp(session, op, i))
     } else {
       pending.push(op)
       indexes.push(i)
@@ -1377,7 +1766,7 @@ function applySuccess(
     (previewed.length > 0
       ? `; ${previewed.length} op(s) previewed (dry run, nothing written)`
       : '') +
-    (noOps > 0 ? `; ${noOps} op(s) matched 0 rows (no change)` : '') +
+    (noOps > 0 ? `; ${noOps} op(s) changed nothing (0 rows matched, or already current)` : '') +
     (skipped > 0 ? `; ${skipped} upsert record(s) skipped (no write)` : '')
   const undoHint =
     recorded.length > 0 ? ' Pass the undoToken back with mode:"undo" to revert the whole spec.' : ''
@@ -1493,6 +1882,8 @@ interface ValidationPlan {
   skippedPagesOps: number
   /** where-ops on tables this spec creates: type-checked, but row matching not simulated. */
   unresolvedWhereOps: number
+  /** Post-write wirings (conditional rules, trigger settings, reverse columns) — apply-only. */
+  skippedWirings: number
 }
 
 /** A where-op's rows for the replay: none for a dryRun (it writes nothing to replay). */
@@ -1544,7 +1935,8 @@ async function planValidation(
     owners: [],
     structuralError: null,
     skippedPagesOps: 0,
-    unresolvedWhereOps: 0
+    unresolvedWhereOps: 0,
+    skippedWirings: 0
   }
   const trunkTables = new Set(initialSchema.keys())
   let schema = initialSchema
@@ -1564,34 +1956,38 @@ async function planValidation(
     indexes = []
   }
 
+  // A where-op on a spec-created table compiles with no matched rows — encodeFilter and the
+  // set's type checks still run, row matching does not (there are no trunk rows; rows added
+  // earlier in the spec carry the dryRun caveat). On a trunk table the real rows are resolved.
+  const planWhere = async (op: WhereSpecOp, i: number) => {
+    if (!trunkTables.has(op.tableId)) {
+      try {
+        encodeFilter(op.tableId, op.where, schema)
+      } catch (err) {
+        throw new OpFailure(i, op.op, (err as Error).message)
+      }
+      push([whereToCompileOp(op, [])], [i])
+      plan.unresolvedWhereOps++
+      return
+    }
+    const matched = await matchedRowsForValidation(env, docId, op, i, schema)
+    if (matched.length > 0) push([whereToCompileOp(op, matched)], [i])
+  }
+
   try {
     for (const [i, op] of operations.entries()) {
-      if (isPagesOp(op)) {
+      if (isPagesOp(op) || isRowRulesOp(op)) {
         flush()
-        plan.skippedPagesOps++
-        continue
-      }
-      if (!isWhereOp(op)) {
+        if (isPagesOp(op)) plan.skippedPagesOps++
+        else plan.skippedWirings++
+      } else if (isWhereOp(op)) {
+        flush()
+        await planWhere(op, i)
+      } else {
+        plan.skippedWirings += columnWirings(op, []).filter((w) => needsReplayCaveat(w.spec)).length
         pending.push(op)
         indexes.push(i)
-        continue
       }
-      flush()
-      if (!trunkTables.has(op.tableId)) {
-        // Spec-created table: compile the op with no matched rows — encodeFilter
-        // and the set's type checks still run, row matching does not (there are
-        // no trunk rows; rows added earlier in the spec carry the dryRun caveat).
-        try {
-          encodeFilter(op.tableId, op.where, schema)
-        } catch (err) {
-          throw new OpFailure(i, op.op, (err as Error).message)
-        }
-        push([whereToCompileOp(op, [])], [i])
-        plan.unresolvedWhereOps++
-        continue
-      }
-      const matched = await matchedRowsForValidation(env, docId, op, i, schema)
-      if (matched.length > 0) push([whereToCompileOp(op, matched)], [i])
     }
     flush()
   } catch (err) {
@@ -1633,13 +2029,6 @@ async function runValidate(
   }
 
   const ok = structuralError === null && formulaErrors.length === 0
-  const pagesNote =
-    (plan.skippedPagesOps > 0
-      ? ` ${plan.skippedPagesOps} pages op(s) were skipped — they write only view metadata, which holds no formulas to validate.`
-      : '') +
-    (plan.unresolvedWhereOps > 0
-      ? ` ${plan.unresolvedWhereOps} where-op(s) target tables this spec creates: filter and set were type-checked, but row matching was not simulated (no trunk rows exist yet).`
-      : '')
   return {
     success: true,
     mode: 'validate',
@@ -1649,8 +2038,23 @@ async function runValidate(
       (ok
         ? `Validation passed: ${operations.length} operation(s) applied cleanly on a fork; no structural or formula errors.`
         : `Validation found issues: ${structuralError ? '1 structural error; ' : ''}${formulaErrors.length} formula error(s). Nothing was written to the real doc.`) +
-      pagesNote
+      validationCaveats(plan)
   }
+}
+
+/** What the fork replay could not exercise, so the caller knows what a green verdict covers. */
+function validationCaveats(plan: ValidationPlan): string {
+  return (
+    (plan.skippedPagesOps > 0
+      ? ` ${plan.skippedPagesOps} pages op(s) were skipped — they write only view metadata, which holds no formulas to validate.`
+      : '') +
+    (plan.unresolvedWhereOps > 0
+      ? ` ${plan.unresolvedWhereOps} where-op(s) target tables this spec creates: filter and set were type-checked, but row matching was not simulated (no trunk rows exist yet).`
+      : '') +
+    (plan.skippedWirings > 0
+      ? ` ${plan.skippedWirings} post-write wiring(s) (conditional rules, trigger settings, reverse columns) run only on apply — they need engine-minted ids, so their formulas were not replayed.`
+      : '')
+  )
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1750,11 +2154,14 @@ export const APPLY_SPEC_TOOL = {
   name: 'grist_apply_spec',
   title: 'Apply Spec',
   description:
-    'Declarative, validated, reversible document mutation. Run an ordered list of operations (create/modify/remove ' +
-    'tables & columns, add/update/remove records, keyed upsert, conditional update/delete, and pages: ' +
-    'create_page/set_page/remove_page, including widget links and layout) as one call, in one undo bundle. ' +
-    'mode:"validate" dry-runs on a throwaway fork and returns real formula-error tracebacks without touching the doc. ' +
-    'mode:"undo" reverts a prior apply via its undoToken. Readable Ref displays via visibleCol are wired automatically.',
+    'Declarative, validated, reversible document mutation. Run an ordered list of operations as one call, in one ' +
+    'undo bundle: create/modify/remove tables & columns (types, formulas, widgetOptions formatting, conditional ' +
+    'cell rules, descriptions, trigger formulas, two-way reverse refs), add/update/remove records, keyed upsert, ' +
+    'conditional update/delete, table row rules (set_row_rules), and pages: create_page/set_page/remove_page with ' +
+    'grid/card/card_list/form/chart/custom widgets, summary (groupBy) widgets, cursor links, per-widget columns, ' +
+    'sort, filters, layout and page position. mode:"validate" dry-runs on a throwaway fork and returns real ' +
+    'formula-error tracebacks without touching the doc. mode:"undo" reverts a prior apply via its undoToken. ' +
+    'Readable Ref displays via visibleCol are wired automatically.',
   purpose:
     'The write/validate primitive: declarative spec → bundled applies, engine-validated, reversible',
   annotations: {

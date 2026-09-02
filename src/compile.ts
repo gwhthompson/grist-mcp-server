@@ -52,18 +52,47 @@ import type { CellValue, UserAction } from './ws.js'
 /** Column-named NATURAL values: `{Name:"Alice", Tags:["a","b"]}` — never wire-encoded form. */
 export type RecordFields = Record<string, unknown>
 
+/** One conditional style — the exact keys Grist's `Style` carries (app/common/Styles.ts). */
+export interface RuleStyle {
+  fillColor?: string
+  textColor?: string
+  fontBold?: boolean
+  fontItalic?: boolean
+  fontUnderline?: boolean
+  fontStrikethrough?: boolean
+}
+
+/** A conditional formatting rule: a Python predicate and the style applied where it is true. */
+export interface ColumnRule {
+  formula: string
+  style: RuleStyle
+}
+
 export interface ColumnSpec {
   colId: string
   /** Text, Numeric, Int, Bool, Date, DateTime, Choice, ChoiceList, Ref:T, RefList:T, Attachments. */
   type?: string
   label?: string
+  description?: string
   formula?: string
   isFormula?: boolean
   /** Choice/ChoiceList allowed values; folded into widgetOptions.choices. */
   choices?: string[]
   /** Ref/RefList only. Not emitted here — the orchestrator wires the display after AddColumn. */
   visibleCol?: string
+  /**
+   * On add: the column's whole widgetOptions. On modify: MERGED over the column's current options
+   * (a key set to null is deleted) — unless `type` changes to a different base type, which starts
+   * from the given options alone, as the Grist UI does.
+   */
   widgetOptions?: Record<string, unknown>
+  /** Conditional cell styles, the COMPLETE list. Wired by the orchestrator: AddEmptyRule needs the colRef. */
+  rules?: ColumnRule[]
+  /** Trigger-formula settings of a data column with a formula. Orchestrator-wired: recalcDeps needs colRefs. */
+  recalcWhen?: 'default' | 'never' | 'manual'
+  recalcDeps?: string[]
+  /** Ref/RefList only: also mint a two-way reverse column of this id in the referenced table (orchestrator). */
+  reverseCol?: string
 }
 
 export interface UpsertRecord {
@@ -96,10 +125,15 @@ export type Operation =
   | { op: 'update_where'; tableId: string; matchedRowIds: number[]; set: RecordFields }
   | { op: 'delete_where'; tableId: string; matchedRowIds: number[] }
 
-/** colId → Grist type, for one table. */
-export type ColumnTypes = ReadonlyMap<string, string>
+/** What the compiler knows about one live column: its type, and its stored widgetOptions JSON. */
+export interface ColumnInfo {
+  type: string
+  widgetOptions?: string
+}
+/** colId → ColumnInfo, for one table. */
+export type TableColumns = ReadonlyMap<string, ColumnInfo>
 /** tableId → its columns. Built by the caller from the openDoc meta tables. */
-export type DocSchema = ReadonlyMap<string, ColumnTypes>
+export type DocSchema = ReadonlyMap<string, TableColumns>
 
 export interface CompiledBatch {
   kind: 'schema' | 'data'
@@ -276,9 +310,9 @@ function encodeCell(value: unknown, base: string): CellValue {
 // Schema lookup
 // ─────────────────────────────────────────────────────────────────────────────
 
-type WorkingSchema = Map<string, Map<string, string>>
+type WorkingSchema = Map<string, Map<string, ColumnInfo>>
 
-function tableColumns(schema: DocSchema, tableId: string): ColumnTypes {
+function tableColumns(schema: DocSchema, tableId: string): TableColumns {
   const cols = schema.get(tableId)
   if (cols === undefined) {
     throw new Error(
@@ -292,8 +326,8 @@ function tableColumns(schema: DocSchema, tableId: string): ColumnTypes {
 
 /** Resolve a column's type, THROWING on an unknown id rather than defaulting to Text (a typo'd
  *  column otherwise writes to nothing, or — on the filter path — silently 0-matches). */
-function columnTypeOf(cols: ColumnTypes, colId: string, tableId: string): string {
-  const type = cols.get(colId)
+function columnTypeOf(cols: TableColumns, colId: string, tableId: string): string {
+  const type = cols.get(colId)?.type
   if (type === undefined) {
     throw new Error(
       `Column "${colId}" does not exist in table "${tableId}". Known columns: ` +
@@ -307,7 +341,7 @@ function columnTypeOf(cols: ColumnTypes, colId: string, tableId: string): string
 /** Validate + wire-encode every field of one record against its column's type. */
 function encodeFields(
   fields: RecordFields,
-  cols: ColumnTypes,
+  cols: TableColumns,
   tableId: string
 ): Record<string, CellValue> {
   const out: Record<string, CellValue> = {}
@@ -498,24 +532,46 @@ const ALIGNMENTS = new Set(['left', 'center', 'right'])
 function widgetOptionsJson(
   raw: unknown,
   choices: string[] | undefined,
-  colId: string
+  colId: string,
+  base: Record<string, unknown> = {}
 ): string | undefined {
+  if (raw === undefined && choices === undefined) return undefined
   if (raw !== undefined && (typeof raw !== 'object' || raw === null || Array.isArray(raw))) {
     throw new Error(
       `Column "${colId}": widgetOptions must be a plain object of Grist widget settings ` +
         `(e.g. {"alignment":"right"}), received ${JSON.stringify(raw)}.`
     )
   }
-  const options: Record<string, unknown> = { ...(raw as Record<string, unknown> | undefined) }
-  if ('visibleCol' in options) {
+  const given = (raw as Record<string, unknown> | undefined) ?? {}
+  if ('visibleCol' in given) {
     throw new Error(
       `Column "${colId}": visibleCol is a top-level column property, not a widgetOptions key. ` +
         'Move it out: {colId:"Owner", type:"Ref:People", visibleCol:"Email"}.'
     )
   }
+  // Merge over the base (the column's current options on modify): a null deletes the key, which
+  // is the only way to drop a setting without restating every other one.
+  const options: Record<string, unknown> = { ...base }
+  for (const [key, value] of Object.entries(given)) {
+    if (value === null) delete options[key]
+    else options[key] = value
+  }
   assertWidgetOptionValues(options, colId)
   if (choices !== undefined) options.choices = choices
-  return Object.keys(options).length > 0 ? JSON.stringify(options) : undefined
+  return JSON.stringify(options)
+}
+
+/** The stored widgetOptions of a live column, parsed; free-form JSON, so unreadable means empty. */
+function parseWidgetOptions(stored: string | undefined): Record<string, unknown> {
+  if (!stored) return {}
+  try {
+    const parsed: unknown = JSON.parse(stored)
+    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {}
+  } catch {
+    return {}
+  }
 }
 
 /** The keys where a typo is silent breakage in the UI — everything else passes through. */
@@ -593,16 +649,24 @@ function assertVisibleColType(spec: Partial<ColumnSpec>, colId: string, schema: 
 function colInfo(
   spec: Partial<ColumnSpec>,
   colId: string,
-  schema: DocSchema
+  schema: DocSchema,
+  /** modify_column only: the column as it stands, so widgetOptions merge over what is stored. */
+  current?: ColumnInfo
 ): Record<string, unknown> {
-  assertVisibleColType(spec, colId, schema)
+  // On modify the stored type stands in for an omitted one, so visibleCol alone can re-point a display.
+  assertVisibleColType({ ...spec, type: spec.type ?? current?.type }, colId, schema)
   const info: Record<string, unknown> = {}
   if (spec.type !== undefined) info.type = spec.type
   if (spec.label !== undefined) info.label = spec.label
+  if (spec.description !== undefined) info.description = spec.description
   if (spec.formula !== undefined) info.formula = spec.formula
   if (spec.isFormula !== undefined) info.isFormula = spec.isFormula
   else if (spec.formula) info.isFormula = true
-  const options = widgetOptionsJson(spec.widgetOptions, spec.choices, colId)
+  // A change of base type (Numeric → Text) makes the stored options meaningless, so it starts
+  // clean — exactly what the Grist UI does. Same type (or no type) merges.
+  const keepsType = spec.type === undefined || baseType(spec.type) === baseType(current?.type ?? '')
+  const base = current && keepsType ? parseWidgetOptions(current.widgetOptions) : {}
+  const options = widgetOptionsJson(spec.widgetOptions, spec.choices, colId, base)
   if (options !== undefined) info.widgetOptions = options
   return info
 }
@@ -640,7 +704,7 @@ function isSchemaOp(op: Operation): op is SchemaOperation {
   return SCHEMA_OPS.has(op.op)
 }
 
-function emitSchema(op: SchemaOperation, schema: DocSchema): UserAction[] {
+function emitSchema(op: SchemaOperation, schema: DocSchema, current?: ColumnInfo): UserAction[] {
   switch (op.op) {
     case 'add_table': {
       if (op.columns.length === 0) {
@@ -674,7 +738,9 @@ function emitSchema(op: SchemaOperation, schema: DocSchema): UserAction[] {
             `"${op.changes.colId}" — use a rename_column op for that.`
         )
       }
-      return [['ModifyColumn', op.tableId, op.colId, colInfo(op.changes, op.colId, schema)]]
+      return [
+        ['ModifyColumn', op.tableId, op.colId, colInfo(op.changes, op.colId, schema, current)]
+      ]
     }
     case 'rename_column':
       return [['RenameColumn', op.tableId, op.colId, op.newColId]]
@@ -683,7 +749,7 @@ function emitSchema(op: SchemaOperation, schema: DocSchema): UserAction[] {
   }
 }
 
-function emitAddRecords(op: Extract<Operation, { op: 'add_records' }>, cols: ColumnTypes) {
+function emitAddRecords(op: Extract<Operation, { op: 'add_records' }>, cols: TableColumns) {
   const encoded = op.records.map((r) => encodeFields(r, cols, op.tableId))
   // Union the keys across ALL records — null-fill is correct here and ONLY here: these are new
   // rows, so a column a record never named should be empty.
@@ -695,7 +761,7 @@ function emitAddRecords(op: Extract<Operation, { op: 'add_records' }>, cols: Col
   return ['BulkAddRecord', op.tableId, encoded.map(() => null), columns] satisfies UserAction
 }
 
-function emitUpsert(op: Extract<Operation, { op: 'upsert_records' }>, cols: ColumnTypes) {
+function emitUpsert(op: Extract<Operation, { op: 'upsert_records' }>, cols: TableColumns) {
   if (op.records.some((r) => Object.keys(r.require).length === 0)) {
     throw new Error(
       `upsert_records on "${op.tableId}": every record needs a non-empty "require" — the key ` +
@@ -774,7 +840,7 @@ function project(schema: WorkingSchema, op: SchemaOperation): void {
         new Map(
           op.columns.map((c) => [
             c.colId,
-            c.type ?? (c.formula && c.isFormula !== false ? 'Any' : 'Text')
+            { type: c.type ?? (c.formula && c.isFormula !== false ? 'Any' : 'Text') }
           ])
         )
       )
@@ -787,22 +853,25 @@ function project(schema: WorkingSchema, op: SchemaOperation): void {
       schema.delete(op.tableId)
       return
     case 'add_column':
-      schema
-        .get(op.tableId)
-        ?.set(
-          op.column.colId,
+      schema.get(op.tableId)?.set(op.column.colId, {
+        type:
           op.column.type ?? (op.column.formula && op.column.isFormula !== false ? 'Any' : 'Text')
-        )
+      })
       return
-    case 'modify_column':
-      if (op.changes.type !== undefined) schema.get(op.tableId)?.set(op.colId, op.changes.type)
+    case 'modify_column': {
+      const cols = schema.get(op.tableId)
+      const info = cols?.get(op.colId)
+      if (cols && info && op.changes.type !== undefined) {
+        cols.set(op.colId, { ...info, type: op.changes.type })
+      }
       return
+    }
     case 'rename_column': {
       const cols = schema.get(op.tableId)
-      const type = cols?.get(op.colId)
-      if (cols !== undefined && type !== undefined) {
+      const info = cols?.get(op.colId)
+      if (cols !== undefined && info !== undefined) {
         cols.delete(op.colId)
-        cols.set(op.newColId, type)
+        cols.set(op.newColId, info)
       }
       return
     }
@@ -810,6 +879,43 @@ function project(schema: WorkingSchema, op: SchemaOperation): void {
       schema.get(op.tableId)?.delete(op.colId)
       return
   }
+}
+
+/**
+ * Carry the widgetOptions the emitted actions wrote into the working schema, so a later
+ * modify_column in the same spec merges over THIS spec's options, not the doc's stale ones.
+ * Read off the wire form rather than the op, so projection and emission can never disagree.
+ */
+function projectOptions(schema: WorkingSchema, op: SchemaOperation, actions: UserAction[]): void {
+  const cols = schema.get(op.op === 'rename_table' ? op.newTableId : op.tableId)
+  if (!cols) return
+  const setOptions = (colId: string, info: unknown) => {
+    const options = (info as { widgetOptions?: unknown } | undefined)?.widgetOptions
+    const current = cols.get(colId)
+    if (current && typeof options === 'string')
+      cols.set(colId, { ...current, widgetOptions: options })
+  }
+  const [action] = actions
+  if (!action) return
+  if (op.op === 'add_table') {
+    for (const c of action[2] as Array<{ id: string }>) setOptions(c.id, c)
+  } else if (op.op === 'add_column') {
+    setOptions(op.column.colId, action[3])
+  } else if (op.op === 'modify_column') {
+    setOptions(op.colId, action[3])
+  }
+}
+
+/** Project one schema op onto the working schema and return what it emits. */
+function projectOp(working: WorkingSchema, op: SchemaOperation): UserAction[] {
+  // Project BEFORE emitting so intra-op references resolve — a self-referential add_table
+  // (Manager Ref:Employees inside Employees, visibleCol Name) must see its own table. The
+  // pre-projection column is what modify_column merges its widgetOptions over.
+  const current = op.op === 'modify_column' ? working.get(op.tableId)?.get(op.colId) : undefined
+  project(working, op)
+  const actions = emitSchema(op, working, current)
+  projectOptions(working, op, actions)
+  return actions
 }
 
 function cloneSchema(schema: DocSchema): WorkingSchema {
@@ -825,7 +931,7 @@ function cloneSchema(schema: DocSchema): WorkingSchema {
 export function projectSchema(schema: DocSchema, ops: Operation[]): DocSchema {
   const working = cloneSchema(schema)
   for (const op of ops) {
-    if (isSchemaOp(op)) project(working, op)
+    if (isSchemaOp(op)) projectOp(working, op)
   }
   return working
 }
@@ -863,16 +969,8 @@ export function compileOps(ops: Operation[], schema: DocSchema): CompiledBatch[]
     const schemaOp = isSchemaOp(op)
     let actions: UserAction[]
     try {
-      if (schemaOp) {
-        // Project BEFORE emitting so intra-op references resolve — a self-referential
-        // add_table (Manager Ref:Employees inside Employees, visibleCol Name) must see
-        // its own table. Compile is all-or-nothing, so mutating `working` ahead of a
-        // throw discards with the rest.
-        project(working, op)
-        actions = emitSchema(op, working)
-      } else {
-        actions = emitData(op, working)
-      }
+      // Compile is all-or-nothing, so mutating `working` ahead of a throw discards with the rest.
+      actions = schemaOp ? projectOp(working, op) : emitData(op, working)
     } catch (err) {
       throw new CompileError(index, op.op, (err as Error).message, err)
     }

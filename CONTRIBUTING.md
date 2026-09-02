@@ -5,32 +5,44 @@ Thanks for your interest in grist-mcp-server.
 ## Development
 
 ```bash
-npm install            # or: bun install
-npm run build          # tsc -> dist/, regenerates manifest.json + README tools table
-npm run check          # format + lint (Biome)
-npm test               # unit + integration (Docker auto-managed)
+bun install
+bun run build          # tsc -> dist/, regenerates the manifest/README/server.json tool tables
+bun run check          # format + lint (Biome, writes fixes)
+bun test tests         # full suite (Docker Grist auto-managed)
+bun run gate           # definition of done (below)
 ```
 
-Bun is supported as a dev runtime (`bun run test:unit`, `bun run dev`). The
-published artifact stays Node-compatible (`dist/` via `tsc`); CI exercises both
-Node and Bun.
+Bun ≥ 1.3 is the only runtime: for development, for the tests, and for the
+product (`bunx grist-mcp-server`, or the `bun build --compile` binary inside the
+per-platform `.mcpb`). There is no Node lane.
 
 ## Definition of done
 
-`npm run build && npm run check && npm run lint:strict-mode && npm test` all
-pass, with no `any` types in non-vendored source.
+`bun run gate` passes: Biome lint, `tsc` for `src/` and for `tests/` + `scripts/`,
+the strict-mode schema lint, the apply-chokepoint lint, and the full test suite.
+No `any` types.
 
 ## Non-negotiable: integration-test wire changes against live Grist
 
-Anything that touches the Grist wire format (record encode/decode, UserActions,
-column types, response shapes) **must** be verified against a live Grist
-instance — release notes are not a contract. `npm test` spins up Docker Grist
-automatically; add an integration test for the behaviour you changed.
+Anything that touches the Grist wire format (UserActions, cell encodings, meta
+tables, WebSocket Comm calls, response shapes) **must** be verified against a
+live Grist instance — release notes are not a contract. `bun test tests` spins
+up Docker Grist automatically (pinned to the tag every wire fact was probed
+on); add a live test for the behaviour you changed, and record new wire facts in
+`.claude/research/`.
 
-## The tool surface is generated
+## The MCP surface is tested twice
 
-Tool definitions are the single source of truth. `manifest.json`, the
-`server.json` description, the `package.json` description, and the README tools
-table are all generated from `ALL_TOOLS` by `scripts/generate.mjs`, and CI fails
-if they drift. Don't hand-edit generated sections — change the tool definition
-and run `npm run build`.
+`tests/mcp-surface.test.ts` drives the server through the SDK's in-memory
+transport with no Docker: server identity, instructions, every tool's
+title/annotations/input schema/output schema, and how bad calls are rejected.
+`tests/stdio-server.test.ts` and `tests/e2e-crm.test.ts` drive the real process
+over stdio. Change a tool's product surface and both suites tell you.
+
+## The tool tables are generated
+
+Tool definitions are the single source of truth. `manifest.json`'s tool list,
+the `server.json` and `package.json` descriptions, and the README tools table
+are generated from the tool files by `scripts/generate.mjs` (part of
+`bun run build`), and CI fails if they drift. Don't hand-edit generated sections
+— change the tool file and run `bun run build`.

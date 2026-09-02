@@ -37,17 +37,15 @@
  * so materializing it would silently answer from part of the input — the failure
  * mode this codebase exists to prevent. It gets a specific error instead.
  *
- * The `bun:sqlite` import is dynamic and behind a non-literal specifier on
- * purpose: it must not be reachable from the module graph at load time, or
- * importing this tool would crash a non-Bun runtime.
  */
 
+import { Database, type SQLQueryBindings } from 'bun:sqlite'
 import { randomUUID } from 'node:crypto'
 import { rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { z } from 'zod'
-import type { GristEnv } from '../env.js'
+import { type GristEnv, isCancelled, requestSignal } from '../env.js'
 import { RestError, rest } from '../rest.js'
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -150,7 +148,8 @@ export type QueryParams = z.infer<typeof QuerySchema>
 /** QueryParams after the stringified-`where` repair — what the records lane takes. */
 type RecordsParams = Omit<QueryParams, 'where'> & { where?: z.infer<typeof WhereRecord> }
 
-const QueryOutputSchema = z.object({
+/** The report shape — declared as the tool's outputSchema, so it is also the type the core returns. */
+export const QueryOutputSchema = z.object({
   success: z.boolean(),
   via: z
     .enum(['records', 'sql', 'local'])
@@ -337,19 +336,6 @@ function localLaneReason(sql: string, engineError: string): string | null {
   return null
 }
 
-const BUN_SQLITE = 'bun:sqlite'
-
-interface SqliteStatement {
-  all(...params: unknown[]): Array<Record<string, unknown>>
-}
-interface SqliteDatabase {
-  query(sql: string): SqliteStatement
-  close(): void
-}
-interface SqliteModule {
-  Database: new (path: string, options?: { readonly?: boolean }) => SqliteDatabase
-}
-
 /**
  * Answer from a throwaway copy of the document: GET /download → temp file →
  * read-only bun:sqlite → delete. The snapshot is point-in-time, which the
@@ -361,21 +347,19 @@ async function runLocalSql(
   sql: string,
   sqlArgs: unknown[] | undefined
 ): Promise<Array<Record<string, unknown>>> {
-  if (!('Bun' in globalThis)) {
-    throw new Error(
-      'This statement can only be answered from a local copy of the document, which needs the Bun ' +
-        'runtime (bun:sqlite). Rewrite it as a SELECT that Grist can run server-side, or run this ' +
-        'server under Bun.'
-    )
-  }
-
   // Binary body, so this is a raw fetch rather than the JSON rest() helper.
   // Generous timeout: a large document is a legitimately slow download, but a
   // wedged instance must not hang the tool call forever.
-  const res = await fetch(`${env.baseUrl}/api/docs/${docId}/download`, {
-    headers: { Authorization: `Bearer ${env.apiKey}` },
-    signal: AbortSignal.timeout(120_000)
-  })
+  let res: Response
+  try {
+    res = await fetch(`${env.baseUrl}/api/docs/${docId}/download`, {
+      headers: { Authorization: `Bearer ${env.apiKey}` },
+      signal: requestSignal(env, 120_000)
+    })
+  } catch (err) {
+    if (isCancelled(env)) throw new Error('the document download was cancelled by the client')
+    throw err
+  }
   if (!res.ok) {
     throw new RestError(res.status, await res.text(), 'GET', `/docs/${docId}/download`)
   }
@@ -384,12 +368,11 @@ async function runLocalSql(
   const path = join(tmpdir(), `grist-query-${docId}-${randomUUID()}.grist`)
   await writeFile(path, bytes)
   try {
-    const { Database } = (await import(BUN_SQLITE)) as SqliteModule
     const db = new Database(path, { readonly: true })
     try {
       return db
-        .query(sql)
-        .all(...(sqlArgs ?? []))
+        .query<Record<string, unknown>, SQLQueryBindings[]>(sql)
+        .all(...((sqlArgs ?? []) as SQLQueryBindings[]))
         .map((row) => {
           // Grist stores marshalled Python (formula errors, complex values) as BLOBs;
           // a raw byte array would serialize into unreadable JSON.

@@ -41,24 +41,6 @@ interface WorkspaceRow {
 // Core — MCP-free; the surface the tests drive
 // ─────────────────────────────────────────────────────────────────────────────
 
-export interface WorkspaceDoc {
-  docId: string
-  name: string
-}
-
-export interface WorkspaceSummary {
-  id: number
-  name: string
-  org: string
-  docCount: number
-  docs: WorkspaceDoc[]
-  access: string
-  /** detail_level 'detailed' only. */
-  orgDomain?: string
-  createdAt?: string
-  updatedAt?: string
-}
-
 export interface GetWorkspacesParams {
   name_contains?: string
   detail_level?: 'summary' | 'detailed'
@@ -66,15 +48,36 @@ export interface GetWorkspacesParams {
   limit?: number
 }
 
-export interface GetWorkspacesOutput {
-  items: WorkspaceSummary[]
-  total: number
-  offset: number
-  limit: number
-  hasMore: boolean
-  nextOffset: number | null
-  nextSteps?: string[]
-}
+const WorkspaceSummarySchema = z.object({
+  id: z.number().describe('Workspace id — what grist_create_document takes as workspaceId.'),
+  name: z.string(),
+  org: z.string().describe('Name of the org that owns the workspace.'),
+  docCount: z.number(),
+  docs: z.array(
+    z.object({
+      docId: z.string().describe('The 22-char document id every doc-scoped tool takes.'),
+      name: z.string()
+    })
+  ),
+  access: z.string().describe('Your role on the workspace: owners, editors or viewers.'),
+  orgDomain: z.string().optional().describe('detail_level "detailed" only.'),
+  createdAt: z.string().optional().describe('detail_level "detailed" only.'),
+  updatedAt: z.string().optional().describe('detail_level "detailed" only.')
+})
+
+/** The report shape — declared as the tool's outputSchema, so it is also the type the core returns. */
+export const GetWorkspacesOutputSchema = z.object({
+  items: z.array(WorkspaceSummarySchema),
+  total: z.number().describe('Workspaces matching name_contains across every org, before paging.'),
+  offset: z.number(),
+  limit: z.number(),
+  hasMore: z.boolean(),
+  nextOffset: z.number().nullable().describe('Pass as offset for the next page; null on the last.'),
+  nextSteps: z.array(z.string()).optional()
+})
+
+export type WorkspaceSummary = z.infer<typeof WorkspaceSummarySchema>
+export type GetWorkspacesOutput = z.infer<typeof GetWorkspacesOutputSchema>
 
 const DEFAULT_LIMIT = 100
 
@@ -173,7 +176,12 @@ export const GetWorkspacesSchema = z.strictObject({
 export const GET_WORKSPACES_TOOL = {
   name: 'grist_get_workspaces',
   title: 'Get Workspaces',
-  description: 'List and search Grist workspaces and their documents to find a docId',
+  description:
+    'List every Grist workspace you can access, across all orgs, with the documents each one holds — ' +
+    'this is how you find a docId for the other tools and a workspaceId for grist_create_document. ' +
+    'Filter by workspace name with name_contains and page with offset/limit; detail_level "detailed" ' +
+    'adds the org domain and timestamps. Each document comes back as {docId, name}; the docId is the ' +
+    '22-character id every document-scoped tool takes. Read-only and safe to repeat.',
   purpose: 'List workspaces with their documents',
   annotations: {
     readOnlyHint: true,

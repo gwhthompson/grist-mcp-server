@@ -198,10 +198,10 @@ jobs:
           fail_ci_if_error: false
 
   # ========================================
-  # Bundle and Package (MCPB)
+  # Package: one self-contained binary + .mcpb per platform (bun cross-compiles)
   # ========================================
-  bundle-and-package:
-    name: Bundle & Package
+  package:
+    name: Package (binaries + MCPB)
     runs-on: ubuntu-latest
     needs: [test]
     permissions:
@@ -219,26 +219,34 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
-      - name: Create bundle (Vite tree-shaking + MCPB)
-        run: bun run bundle
+      - name: Validate the MCPB manifest
+        run: bun run pack:validate
 
-      - name: Verify bundle was created
+      - name: Build binaries and bundles for every platform
+        run: bun run package
+
+      - name: Verify the release set
         run: |
-          if [ ! -f grist-mcp-server.mcpb ]; then
-            echo "❌ ERROR: MCPB bundle was not created!"
-            exit 1
-          fi
+          ls -lh release/
+          for suffix in darwin-arm64 darwin-x64 linux-x64 windows-x64; do
+            ls release/grist-mcp-server-*-"$suffix".mcpb > /dev/null
+          done
+          ls release/grist-mcp-server-*-windows-x64.exe > /dev/null
+          echo "✅ 4 binaries + 4 MCPB bundles"
 
-          BUNDLE_SIZE=$(du -h grist-mcp-server.mcpb | cut -f1)
-          echo "✅ MCPB bundle created successfully"
-          echo "📦 Bundle size: $BUNDLE_SIZE (tree-shaken with Vite)"
-          ls -lh grist-mcp-server.mcpb
+      - name: Smoke the Linux binary over stdio (initialize round-trip)
+        run: |
+          BIN=$(ls release/grist-mcp-server-*-linux-x64)
+          REQ='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"ci","version":"0"}}}'
+          OUT=$(printf '%s\n' "$REQ" | GRIST_URL=http://127.0.0.1:1 GRIST_API_KEY=ci "$BIN" 2>/dev/null)
+          echo "$OUT" | grep -q '"serverInfo":{"name":"grist-mcp-server"' || { echo "::error::binary did not answer initialize"; echo "$OUT"; exit 1; }
+          echo "✅ compiled binary answers initialize"
 
-      - name: Upload MCPB bundle
+      - name: Upload release artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: mcpb-bundle
-          path: grist-mcp-server.mcpb
+          name: release
+          path: release/
           retention-days: 30
 
   # ========================================
@@ -247,7 +255,7 @@ jobs:
   quality-gates:
     name: Quality Gates
     runs-on: ubuntu-latest
-    needs: [test, bundle-and-package]
+    needs: [test, package]
     permissions:
       contents: read
 
@@ -255,10 +263,11 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v6
 
-      - name: Download MCPB bundle
+      - name: Download release artifacts
         uses: actions/download-artifact@v5
         with:
-          name: mcpb-bundle
+          name: release
+          path: release
 
       - name: Extract version info
         run: |
@@ -284,10 +293,10 @@ jobs:
           echo "- ✅ TypeScript type checking"
           echo "- ✅ Build compilation"
           echo "- ✅ Test suite (bun test, Docker-backed)"
-          echo "- ✅ MCPB bundle generation"
+          echo "- ✅ Binaries + MCPB bundles for darwin-arm64, darwin-x64, linux-x64, windows-x64"
           echo ""
           echo "### Artifacts"
-          echo "- 📦 MCPB Bundle: \`grist-mcp-server.mcpb\`"
+          echo "- 📦 release/ (binaries + .mcpb per platform)"
           echo "- 📁 Build Output: \`dist/\`"
           echo ""
           echo "**Ready for deployment!** 🚀"
@@ -307,10 +316,11 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v6
 
-      - name: Download MCPB bundle
+      - name: Download release artifacts
         uses: actions/download-artifact@v5
         with:
-          name: mcpb-bundle
+          name: release
+          path: release
 
       - name: Extract version from tag
         run: |
@@ -345,7 +355,7 @@ jobs:
           name: v${{ steps.version.outputs.version }}
           body_path: release-notes.md
           files: |
-            grist-mcp-server.mcpb
+            release/*
           draft: false
           prerelease: false
           token: ${{ secrets.GITHUB_TOKEN }}
@@ -356,7 +366,7 @@ jobs:
           echo ""
           echo "- **Version:** v${{ steps.version.outputs.version }}"
           echo "- **Tag:** ${{ github.ref_name }}"
-          echo "- **Bundle:** grist-mcp-server.mcpb"
+          echo "- **Assets:** one binary + one .mcpb per platform (see release/)"
           echo ""
           echo "🔗 View release: ${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ github.ref_name }}"
 

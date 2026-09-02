@@ -54,7 +54,7 @@ interface StubColumn {
   widgetOptions: string
 }
 
-interface TableSchema {
+export interface TableSchema {
   tableId: string
   columns: StubColumn[]
 }
@@ -104,8 +104,8 @@ function pythonType(column: StubColumn): string {
   return BASIC_TYPE_MAP[base] ?? 'Any'
 }
 
-/** One `.pyi` class per table: typed attributes plus the two lookup signatures. */
-function synthesizeStubs(tables: TableSchema[]): string {
+/** One `.pyi` class per table: typed attributes plus the two lookup signatures. Pure; exported for its tests. */
+export function synthesizeStubs(tables: TableSchema[]): string {
   const lines: string[] = ['import datetime', 'from typing import Any, Literal', '']
 
   for (const table of tables) {
@@ -228,24 +228,30 @@ function pageWidget(
 // Core — MCP-free; the surface the tests drive
 // ─────────────────────────────────────────────────────────────────────────────
 
-export interface PageWidgetInfo {
-  sectionRef: number
-  tableId: string
-  widgetType: string
-  title: string
-  /** Present only when `tableId` is a summary table: the tableId it summarizes. */
-  summarySourceTable?: string
-  /** Present when this widget filters by another widget's cursor: that widget's sectionRef. */
-  linkedTo?: number
-  /** The colId of the Ref column the link travels through (reported with `linkedTo`). */
-  linkVia?: string
-}
+const PageWidgetInfoSchema = z.object({
+  sectionRef: z.number().describe('The widget id set_page reconciles against.'),
+  tableId: z.string(),
+  widgetType: z.string().describe('grid | card | card_list | form | chart | custom.'),
+  title: z.string().describe('"" means Grist shows the table name.'),
+  summarySourceTable: z
+    .string()
+    .optional()
+    .describe('Present only when tableId is a summary table: the table it summarizes.'),
+  linkedTo: z
+    .number()
+    .optional()
+    .describe('Present when this widget filters by another widget’s cursor: that sectionRef.'),
+  linkVia: z
+    .string()
+    .optional()
+    .describe('The colId of the Ref column the link travels through (reported with linkedTo).')
+})
 
-export interface PageInfo {
-  viewRef: number
-  name: string
-  widgets: PageWidgetInfo[]
-}
+const PageInfoSchema = z.object({
+  viewRef: z.number().describe('The page id set_page / remove_page take.'),
+  name: z.string(),
+  widgets: z.array(PageWidgetInfoSchema).describe('In creation order.')
+})
 
 export interface GetSchemaParams {
   docId: string
@@ -253,15 +259,28 @@ export interface GetSchemaParams {
   includePages?: boolean
 }
 
-export interface GetSchemaOutput {
-  success: boolean
-  docId: string
-  python: string
-  stubs: string
-  tableCount: number
-  pages?: PageInfo[]
-  message: string
-}
+/** The report shape — declared as the tool's outputSchema, so it is also the type the core returns. */
+export const GetSchemaOutputSchema = z.object({
+  success: z.boolean(),
+  docId: z.string(),
+  python: z
+    .string()
+    .describe(
+      'The verbatim Python the data engine compiles for this document: one class per table.'
+    ),
+  stubs: z
+    .string()
+    .describe(
+      '.pyi-style declarations with Choice values as Literal[...], Ref targets, and lookup signatures.'
+    ),
+  tableCount: z.number(),
+  pages: z.array(PageInfoSchema).optional().describe('Present when includePages was set.'),
+  message: z.string()
+})
+
+export type PageWidgetInfo = z.infer<typeof PageWidgetInfoSchema>
+export type PageInfo = z.infer<typeof PageInfoSchema>
+export type GetSchemaOutput = z.infer<typeof GetSchemaOutputSchema>
 
 export function getSchema(env: GristEnv, params: GetSchemaParams): Promise<GetSchemaOutput> {
   const { docId } = params

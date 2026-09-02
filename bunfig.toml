@@ -2,8 +2,11 @@
 # lazy ensureGrist() + run-scoped teardown.
 [test]
 preload = ["./tests/preload.ts"]
-# Coverage measures src only (test files self-execute at ~100% and would inflate
-# the numbers). Thresholds are a ratchet under the current ~91/93 — raise them as
-# coverage grows, never lower them. (Old vitest floors were 61 lines / 65 funcs.)
+# Coverage measures product src only. Thresholds are a ratchet just under the
+# current figure — raise them as coverage grows, never lower them.
 coverageSkipTestFiles = true
-coverageThreshold = { line = 0.85, function = 0.85 }
+# The harness (scripts/, tests/) is not product code, and src/bin.ts is the process
+# shell that only runs in a spawned child — covered by tests/stdio-boot.test.ts, but
+# invisible to in-process coverage.
+coveragePathIgnorePatterns = ["scripts/**", "tests/**", "src/bin.ts"]
+coverageThreshold = { line = 0.95, function = 0.95 }

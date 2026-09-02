@@ -7,7 +7,7 @@
  * One generic verb; single-caller conveniences live inline at their call sites.
  */
 
-import type { GristEnv } from './env.js'
+import { type GristEnv, isCancelled, requestSignal } from './env.js'
 
 export class RestError extends Error {
   constructor(
@@ -39,10 +39,13 @@ export async function rest<T>(
         ...(body !== undefined ? { 'Content-Type': 'application/json' } : {})
       },
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-      signal: AbortSignal.timeout(REST_TIMEOUT_MS)
+      signal: requestSignal(env, REST_TIMEOUT_MS)
     })
     text = await res.text()
   } catch (err) {
+    // A client cancel rejects with the signal's reason (not necessarily an Error), so
+    // ask the signal rather than the exception which of the two aborts fired.
+    if (isCancelled(env)) throw new Error(`${method} ${path} was cancelled by the client`)
     if ((err as Error).name === 'TimeoutError') {
       throw new Error(
         `${method} ${path} timed out after ${REST_TIMEOUT_MS / 1000}s — the Grist instance is unresponsive`

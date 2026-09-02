@@ -385,6 +385,52 @@ describe('mode:"validate" — where-ops on tables the spec itself creates', () =
     expect(result.message).toMatch(/row matching was not simulated/)
   }, 90_000)
 
+  test('a where-op on an EXISTING table resolves real rows on the trunk and replays them', async () => {
+    // The trunk table exists, so the filter is resolved for real (unlike the
+    // spec-created case above) and the matched rows are what the fork replays.
+    await createTable(env, docId, 'Existing', [{ id: 'N', fields: { type: 'Int', label: 'N' } }])
+    await addRecords(env, docId, 'Existing', [{ N: 1 }, { N: 1 }, { N: 5 }])
+    const result = await runApplySpec(env, {
+      docId,
+      mode: 'validate',
+      operations: [{ op: 'update_where', tableId: 'Existing', where: { N: 1 }, set: { N: 2 } }]
+    })
+    expect(result.success).toBe(true)
+    expect(result.validation?.ok).toBe(true)
+    expect(result.validation?.scannedTables).toEqual(['Existing'])
+    expect(result.message).not.toMatch(/row matching was not simulated/)
+    // Nothing reached the trunk.
+    const rows = await sql<{ N: number }>(docId, 'SELECT N FROM Existing ORDER BY id')
+    expect(rows.map((r) => r.N)).toEqual([1, 1, 5])
+  }, 90_000)
+
+  test('a filter the trunk table cannot match is a structural error naming the fix', async () => {
+    const result = await runApplySpec(env, {
+      docId,
+      mode: 'validate',
+      operations: [{ op: 'update_where', tableId: 'Existing', where: { N: 'one' }, set: { N: 2 } }]
+    })
+    expect(result.success).toBe(true)
+    expect(result.validation?.ok).toBe(false)
+    expect(result.validation?.structuralError).toMatch(/operation 0 \(update_where\)/)
+    expect(result.validation?.structuralError).toMatch(/filter by a number/)
+  }, 90_000)
+
+  test('a table the spec creates and then removes is not scanned (nothing left to scan)', async () => {
+    const result = await runApplySpec(env, {
+      docId,
+      mode: 'validate',
+      operations: [
+        { op: 'add_table', tableId: 'Ephemeral', columns: [{ colId: 'N', type: 'Int' }] },
+        { op: 'add_records', tableId: 'Ephemeral', records: [{ N: 1 }] },
+        { op: 'remove_table', tableId: 'Ephemeral' }
+      ]
+    })
+    expect(result.success).toBe(true)
+    expect(result.validation?.ok).toBe(true)
+    expect(result.validation?.scannedTables).toEqual([])
+  }, 90_000)
+
   test('a mistyped set on the spec-created table still fails validation', async () => {
     const result = await runApplySpec(env, {
       docId,

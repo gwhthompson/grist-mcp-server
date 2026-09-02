@@ -3,14 +3,18 @@
 ## Commands
 
 ```bash
-bun run build              # tsc → dist/ (Node-target artifact) + regen manifest/README
+bun run build              # tsc → dist/ + regen manifest/README/server.json tool tables
 bun test tests             # Full suite (Docker auto-managed by tests/preload.ts)
 bun run check              # Format + lint with Biome (writes fixes)
 bun run gate               # Definition of done: lint + tsc(src+tests) + strict-mode + apply + tests
+bun run compile            # One self-contained binary → build/grist-mcp-server
+bun run package [target]   # Binaries + .mcpb per platform → release/ (scripts/package.ts)
 bun run grist              # Docker management (see below)
 ```
 
-**Bun-only.** Bun ≥1.3 is the runtime for dev, tests, and scripts; `bun.lock` is the only lockfile. The `dist/` build artifact is still compiled by `tsc` and Node-runnable (packaging/runtime story finalizes at 3.0.0). Vitest and Node test lanes are gone.
+**Bun-only.** Bun ≥1.3 is the runtime for dev, tests, scripts AND the product: `dist/bin.js` (from `src/bin.ts`) carries a `bun` shebang and refuses to run under Node with an explanation. Distribution is `bunx grist-mcp-server` (npm) or a `bun build --compile` binary wrapped in a per-platform `.mcpb` (Claude Desktop). `bun.lock` is the only lockfile.
+
+**MCP SDK v2** (`@modelcontextprotocol/server`, `@modelcontextprotocol/client` for tests). `serveStdio(createServer)` is the entry and serves both protocol eras (2025 `initialize`, 2026-07-28 `server/discover`) from the one factory. Tool handlers get `(params, ctx)`; `ctx.mcpReq.signal` is the cancellation signal.
 
 **Definition of done:** `bun run gate` passes (read-only lint, both typechecks, strict-mode + apply-chokepoint lints, full test suite). No `any` types.
 
@@ -51,8 +55,11 @@ management, no teardown). Tests require `dangerouslyDisableSandbox: true` in Bas
 ## Key Paths
 
 - `src/{env,rest,ws,compile,validate}.ts` - the spine: env, REST residue, WS doc lane, pure spec compiler, fork validate
-- `src/tools/*.ts` - the 5 tools: MCP-free core + exported schema + `*_TOOL` metadata per file
-- `src/index.ts` - stdio bootstrap serving the cores directly
+- `src/tools/*.ts` - the 5 tools: MCP-free core + exported input/output schemas + `*_TOOL` metadata per file
+- `src/index.ts` - the server: `createServer()` + `SERVER_INSTRUCTIONS`; registers each tool concretely (in-process testable)
+- `src/bin.ts` - the process shell: Bun refusal, env fail-fast, `serveStdio`, shutdown (covered by spawning; excluded from coverage)
+- `tests/mcp-surface.test.ts` - the advertised MCP surface over the in-memory transport (no Docker)
+- `scripts/package.ts` - release packaging (compile per target + mcpb pack)
 - `.claude/research/v6-plan-approved.md` + `v6-probe-results.md` - architecture plan + live wire-fact locks
 - Grist API reference: Invoke `grist-reference` skill
 
@@ -60,13 +67,20 @@ management, no teardown). Tests require `dangerouslyDisableSandbox: true` in Bas
 
 ## Tool Patterns
 
-Each tool file exports three things; `src/index.ts` wires them:
+Each tool file exports four things; `src/index.ts` wires them:
 
 ```typescript
-export const QuerySchema = z.strictObject({ ... })   // audited product surface
+export const QuerySchema = z.strictObject({ ... })        // audited input surface (strict)
+export const QueryOutputSchema = z.object({ ... })        // declared outputSchema; the report type derives from it
 export async function runQuery(env: GristEnv, params: QueryParams): Promise<QueryOutput>
 export const QUERY_TOOL = { name, title, description, annotations, purpose }
 ```
+
+index.ts registers each tool with `toolConfig(meta, input, output)` and wraps the core in
+`call(meta, ctx, run)`, which publishes the report as `structuredContent` + the same JSON as
+text, turns a throw into an `isError` result prefixed by the tool name, and attaches
+`ctx.mcpReq.signal` as `env.signal` for read-only tools only (a cancelled write would strand
+committed applies with no socket to roll them back on).
 
 Cores are MCP-free (take `GristEnv`, return a plain JSON report) — tests call them
 directly; only index.ts speaks MCP. WS is THE doc lane (one socket per tool call via

@@ -1,6 +1,6 @@
 {
   "name": "grist-mcp-server",
-  "version": "2.0.38",
+  "version": "3.0.0",
   "mcpName": "io.github.gwhthompson/grist-mcp-server",
   "description": "5 tools for managing Grist documents with AI",
   "license": "Apache-2.0",
@@ -8,19 +8,30 @@
     "type": "git",
     "url": "https://github.com/gwhthompson/grist-mcp-server.git"
   },
+  "homepage": "https://github.com/gwhthompson/grist-mcp-server",
   "type": "module",
   "main": "dist/index.js",
   "bin": {
-    "grist-mcp-server": "dist/index.js"
+    "grist-mcp-server": "dist/bin.js"
   },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    "NOTICE",
+    "CHANGELOG.md"
+  ],
   "scripts": {
     "prebuild": "bun scripts/sync-version.mjs",
     "build": "tsc",
     "postbuild": "bun scripts/generate.mjs",
-    "clean": "rm -rf dist tsconfig.tsbuildinfo",
+    "clean": "rm -rf dist build release tsconfig.tsbuildinfo",
     "prepack": "bun run clean && bun run build",
-    "start": "bun dist/index.js",
-    "dev": "bun --watch src/index.ts",
+    "start": "bun dist/bin.js",
+    "dev": "bun --watch src/bin.ts",
+    "compile": "bun build --compile --minify --no-compile-autoload-dotenv --no-compile-autoload-bunfig src/bin.ts --outfile build/grist-mcp-server",
+    "package": "bun scripts/package.ts",
+    "pack:validate": "bunx mcpb validate manifest.json",
     "grist": "bun scripts/docker-grist.ts",
     "test": "bun test tests",
     "test:watch": "bun test tests --watch",
@@ -31,10 +42,6 @@
     "lint": "biome check .",
     "lint:strict-mode": "bun scripts/lint-strict-mode-schemas.ts",
     "lint:apply": "bash scripts/check-apply-chokepoint.sh",
-    "pack": "bunx @anthropic-ai/mcpb@2.0.1 pack",
-    "pack:validate": "bunx @anthropic-ai/mcpb@2.0.1 validate .",
-    "bundle:vite": "vite build",
-    "bundle": "bun run build && bun run bundle:vite && bun run pack",
     "prepare": "husky || true"
   },
   "keywords": [
@@ -50,15 +57,16 @@
     "bun": ">=1.3"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.25.2",
-    "zod": "^4.0"
+    "@modelcontextprotocol/server": "2.0.0",
+    "zod": "^4.5.4"
   },
   "devDependencies": {
+    "@anthropic-ai/mcpb": "2.1.2",
     "@biomejs/biome": "^2.3.10",
+    "@modelcontextprotocol/client": "2.0.0",
     "@types/node": "^25.0.3",
     "bun-types": "^1.3.14",
     "husky": "^9.1.7",
-    "typescript": "^5.7.2",
-    "vite": "^7.3.0"
+    "typescript": "^5.7.2"
   }
 }

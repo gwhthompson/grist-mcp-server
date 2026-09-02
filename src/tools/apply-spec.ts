@@ -488,6 +488,29 @@ type SpecOperation = z.infer<typeof operation>
 /** The parsed tool input — what runApplySpec takes. */
 export type ApplySpecParams = z.infer<typeof ApplySpecSchema>
 
+/**
+ * The VALIDATION twin of ApplySpecSchema. Same members, different dispatch: the
+ * wire schema above must stay a plain union (Anthropic strict mode rejects
+ * `oneOf`, which is what a discriminated union emits), but a plain union's
+ * failure reads "operations: Invalid input" — every member failed, so zod
+ * reports none of them. Dispatching on `op` here makes a rejection name the
+ * bad op ("Invalid discriminator value. Expected 'add_table' | …") or the bad
+ * field inside the right member. The string form of `operations` is parsed
+ * BEFORE the array check for the same reason: wrapped in a union with the
+ * array, its issues would vanish too. src/index.ts registers this twin as the
+ * validator and ApplySpecSchema as the advertised shape.
+ */
+export const ApplySpecValidator = ApplySpecSchema.extend({
+  operations: z.preprocess((value) => {
+    if (typeof value !== 'string') return value
+    try {
+      return JSON.parse(value)
+    } catch {
+      return value
+    }
+  }, z.array(z.discriminatedUnion('op', operation.options)).optional())
+})
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Output schema
 // ─────────────────────────────────────────────────────────────────────────────
@@ -533,32 +556,56 @@ const FormulaErrorSchema = z.object({
   traceback: z.string()
 })
 
-const ApplySpecOutputSchema = z.object({
-  success: z.boolean(),
+/** The report shape — declared as the tool's outputSchema, so it is also the type the core returns. */
+export const ApplySpecOutputSchema = z.object({
+  success: z.boolean().describe('false when an apply failed mid-spec (see partial/reverted).'),
   mode: z.enum(['apply', 'validate', 'undo']),
   docId: z.string(),
-  applied: z.array(AppliedStepSchema).optional(),
+  applied: z
+    .array(AppliedStepSchema)
+    .optional()
+    .describe(
+      'apply mode: one step per operation that ran, in spec order, with engine-resolved ids.'
+    ),
   undoToken: z
     .object({ actionNums: z.array(z.number()), actionHashes: z.array(z.string()) })
-    .optional(),
-  partial: z.boolean().optional(),
-  failedOpIndex: z.number().optional(),
+    .optional()
+    .describe(
+      'apply mode: pass back verbatim with mode:"undo" to revert every operation in one call. ' +
+        'Also returned after a failed rollback, so the committed part can still be reverted.'
+    ),
+  partial: z
+    .boolean()
+    .optional()
+    .describe('apply mode, on failure: true if some operations had committed before the failure.'),
+  failedOpIndex: z
+    .number()
+    .optional()
+    .describe('apply mode, on failure: the operation that failed.'),
   reverted: z
     .object({ attempted: z.boolean(), reverted: z.boolean(), note: z.string() })
-    .optional(),
+    .optional()
+    .describe('apply mode, on failure: what the automatic compensating rollback did.'),
   validation: z
     .object({
       ok: z.boolean(),
       structuralError: z.string().nullable(),
       formulaErrors: z.array(FormulaErrorSchema),
-      scannedTables: z.array(z.string())
+      scannedTables: z.array(z.string()),
+      // Present only when the throwaway fork could not be deleted afterwards.
+      note: z.string().optional()
     })
-    .optional(),
+    .optional()
+    .describe(
+      'validate mode: the fork replay verdict — a structural rejection, and every formula error ' +
+        'cell with its Python traceback. The real document was not touched.'
+    ),
   undoResult: z
     .object({ reverted: z.boolean(), undoSemantics: z.string(), warning: z.string() })
-    .optional(),
+    .optional()
+    .describe('undo mode: confirmation plus the caveats of inverse replay.'),
   atomicityNote: z.string().optional(),
-  message: z.string()
+  message: z.string().describe('Human-readable summary of what happened.')
 })
 
 /** The report shape is the schema above — derived, so the two can never drift apart. */
@@ -1567,6 +1614,7 @@ async function runValidate(
   let structuralError = plan.structuralError
   let formulaErrors: FormulaError[] = []
   let scannedTables: string[] = []
+  let note: string | undefined
 
   // Nothing compiled ⇒ nothing to replay; forking would only cost a round-trip.
   if (plan.batches.length > 0) {
@@ -1576,6 +1624,11 @@ async function runValidate(
     if (structuralError === null && result.failure !== null) {
       const owner = plan.owners[result.failure.batchIndex] ?? 0
       structuralError = `operation ${owner} (${operations[owner]?.op ?? 'operation'}): ${result.failure.message}`
+    }
+    if (result.forkCleanupError !== null) {
+      note =
+        `The throwaway fork ${result.forkDocId} could not be deleted (${result.forkCleanupError}). ` +
+        'It belongs to no workspace and holds a copy of the document; Grist garbage-collects it after 30 days.'
     }
   }
 
@@ -1591,7 +1644,7 @@ async function runValidate(
     success: true,
     mode: 'validate',
     docId,
-    validation: { ok, structuralError, formulaErrors, scannedTables },
+    validation: { ok, structuralError, formulaErrors, scannedTables, ...(note ? { note } : {}) },
     message:
       (ok
         ? `Validation passed: ${operations.length} operation(s) applied cleanly on a fork; no structural or formula errors.`

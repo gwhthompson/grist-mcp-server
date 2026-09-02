@@ -28,16 +28,19 @@ export interface CreateDocumentParams {
   forkFromDocId?: string
 }
 
-export interface CreateDocumentOutput {
-  success: boolean
-  docId: string
-  documentName: string
-  workspaceId: number
-  url: string
-  forkedFrom: string | null
-  message: string
-  nextSteps: string[]
-}
+/** The report shape — declared as the tool's outputSchema, so it is also the type the core returns. */
+export const CreateDocumentOutputSchema = z.object({
+  success: z.boolean(),
+  docId: z.string().describe('The new document id — what every doc-scoped tool takes.'),
+  documentName: z.string(),
+  workspaceId: z.number(),
+  url: z.string().describe('Where a person can open the document.'),
+  forkedFrom: z.string().nullable().describe('The source docId when copied; null for a blank doc.'),
+  message: z.string(),
+  nextSteps: z.array(z.string())
+})
+
+export type CreateDocumentOutput = z.infer<typeof CreateDocumentOutputSchema>
 
 export async function createDocument(
   env: GristEnv,
@@ -118,7 +121,12 @@ export const CreateDocumentSchema = z.strictObject({
 export const CREATE_DOCUMENT_TOOL = {
   name: 'grist_create_document',
   title: 'Create Document',
-  description: 'Create a new Grist document or fork (copy) an existing one',
+  description:
+    'Create a new, empty Grist document in a workspace, or copy an existing one (forkFromDocId) ' +
+    'into a workspace — schema, data and pages included. Needs a workspaceId from grist_get_workspaces; ' +
+    'returns the new docId and its URL. A blank document starts with Grist’s stock empty Table1, which ' +
+    'grist_apply_spec removes automatically when your first add_table runs. Writes a new document and ' +
+    'never modifies an existing one.',
   purpose: 'Create new Grist documents or copy existing ones',
   annotations: {
     readOnlyHint: false,

@@ -157,6 +157,40 @@ describe('ws', () => {
   }, 60_000)
 })
 
+describe('client cancellation (env.signal)', () => {
+  const aborted = () => {
+    const ac = new AbortController()
+    ac.abort('user cancelled')
+    return { ...env, signal: ac.signal }
+  }
+
+  test('rest: an already-cancelled request never leaves the process', async () => {
+    expect(rest(aborted(), 'GET', '/orgs')).rejects.toThrow(/cancelled by the client/)
+  })
+
+  test('ws: connect refuses an already-cancelled request', async () => {
+    expect(WsConnection.connect(aborted())).rejects.toThrow(/cancelled by the client/)
+  })
+
+  test('ws: a cancel mid-call rejects the pending call and every later one', async () => {
+    const ac = new AbortController()
+    const conn = await WsConnection.connect({ ...env, signal: ac.signal })
+    const inFlight = conn.call('openDoc', docId)
+    ac.abort()
+    expect(inFlight).rejects.toThrow(/cancelled by the client/)
+    expect(conn.call('openDoc', docId)).rejects.toThrow(/cancelled by the client/)
+  })
+
+  test('ws: a connection closed normally stops listening to its signal', async () => {
+    const ac = new AbortController()
+    const conn = await WsConnection.connect({ ...env, signal: ac.signal })
+    conn.close()
+    // Aborting after close must not throw or touch the closed socket.
+    expect(() => ac.abort()).not.toThrow()
+    expect(conn.call('openDoc', docId)).rejects.toThrow(/closed/)
+  })
+})
+
 describe('closed-socket guard', () => {
   test('call() on a closed connection rejects instead of hanging forever', async () => {
     // send() on a non-OPEN WebSocket is silently discarded (WHATWG), and the close

@@ -8,8 +8,10 @@
  * every tool's input schema and flags unsupported keywords so we don't
  * silently break strict-mode clients.
  *
- * Disallowed features (per Anthropic docs as of May 2026):
- *   - oneOf (use anyOf with a discriminator)
+ * Disallowed features (per Anthropic docs, re-verified 2026-09-01 at
+ * platform.claude.com/docs/en/build-with-claude/structured-outputs#json-schema-limitations):
+ *   - oneOf / discriminated unions (use anyOf; validate with a discriminated twin
+ *     if precise errors matter — see ApplySpecValidator)
  *   - minimum / maximum / exclusiveMinimum / exclusiveMaximum / multipleOf
  *   - minLength / maxLength
  *   - minItems / maxItems

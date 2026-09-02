@@ -21,9 +21,11 @@
  *
  * No per-call timeout: the engine makes no latency promise and a timer would
  * kill slow large-doc fetches. Connect has one; socket close rejects pending.
+ * A client cancel (env.signal — read-only tools only, see env.ts) closes the
+ * socket and rejects everything in flight with a message that says so.
  */
 
-import type { GristEnv } from './env.js'
+import { type GristEnv, isCancelled } from './env.js'
 
 export type CellValue = number | string | boolean | null | [string, ...unknown[]]
 export type UserAction = [string, ...unknown[]]
@@ -76,20 +78,28 @@ interface CommSocket {
 const CONNECT_TIMEOUT_MS = 15_000
 const HTTP_PREFIX = /^http/
 
+const CANCELLED = 'the tool call was cancelled by the client'
+
 export class WsConnection {
   private nextReqId = 0
+  private cancelled = false
   private readonly pending = new Map<
     number,
     { resolve: (data: unknown) => void; reject: (err: Error) => void }
   >()
 
-  private constructor(private readonly ws: CommSocket) {}
+  private constructor(
+    private readonly ws: CommSocket,
+    private readonly signal: AbortSignal | undefined
+  ) {}
 
   static async connect(env: GristEnv): Promise<WsConnection> {
+    if (isCancelled(env)) throw new Error(CANCELLED)
     const ws: CommSocket = new WebSocket(`${env.baseUrl.replace(HTTP_PREFIX, 'ws')}/`, {
       headers: { Authorization: `Bearer ${env.apiKey}` }
     })
-    const conn = new WsConnection(ws)
+    const conn = new WsConnection(ws, env.signal)
+    env.signal?.addEventListener('abort', conn.cancel)
 
     await new Promise<void>((resolve, reject) => {
       const timer = setTimeout(
@@ -113,13 +123,22 @@ export class WsConnection {
       })
       ws.addEventListener('close', () => {
         clearTimeout(timer)
-        const closed = new Error('WebSocket closed before response')
+        const closed = new Error(conn.cancelled ? CANCELLED : 'WebSocket closed before response')
         for (const slot of conn.pending.values()) slot.reject(closed)
         conn.pending.clear()
         reject(closed)
       })
     })
     return conn
+  }
+
+  /** Client cancel: fail everything in flight with the cancel message, then drop the socket. */
+  private readonly cancel = (): void => {
+    this.cancelled = true
+    const err = new Error(CANCELLED)
+    for (const slot of this.pending.values()) slot.reject(err)
+    this.pending.clear()
+    this.close()
   }
 
   private dispatch(frame: CommFrame): void {
@@ -131,6 +150,7 @@ export class WsConnection {
   }
 
   call(method: string, ...args: unknown[]): Promise<unknown> {
+    if (this.cancelled) return Promise.reject(new Error(CANCELLED))
     // send() on a closing/closed socket is silently discarded (WHATWG), and the
     // close event has already drained `pending` — without this guard the promise
     // would never settle and the tool call would hang forever.
@@ -155,6 +175,7 @@ export class WsConnection {
   }
 
   close(): void {
+    this.signal?.removeEventListener('abort', this.cancel)
     try {
       this.ws.close()
     } catch {
@@ -219,10 +240,6 @@ export class DocHandle {
 
   async stopBundle(): Promise<void> {
     await this.conn.call('stopBundleUserActions', this.fd)
-  }
-
-  async waitForInitialization(): Promise<void> {
-    await this.conn.call('waitForInitialization', this.fd)
   }
 
   async closeDoc(): Promise<void> {

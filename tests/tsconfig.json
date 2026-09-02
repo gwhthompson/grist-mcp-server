@@ -5,7 +5,7 @@
     "noEmit": true,
     "types": ["bun-types"]
   },
-  "include": ["./**/*", "../scripts/grist-docker.ts"],
+  "include": ["./**/*", "../scripts/**/*.ts"],
   // The root config excludes "tests" (resolved relative to ITS directory), which
   // would silently empty this project — bun strips types at runtime, so without
   // this override no test file is ever typechecked anywhere.

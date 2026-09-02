@@ -1,10 +1,10 @@
 {
   "manifest_version": "0.3",
   "name": "grist-mcp-server",
-  "version": "2.0.38",
-  "display_name": "Grist Database Integration",
+  "version": "3.0.0",
+  "display_name": "Grist",
   "description": "5 tools for managing Grist documents with AI",
-  "long_description": "Discover workspaces and documents, inspect a typed Python schema view, create or copy documents, and apply bulk record updates by filter. Works with Grist Cloud or self-hosted instances; your Grist API key stays server-side and never enters the model sandbox.",
+  "long_description": "Work with Grist documents from Claude: discover workspaces and documents, read a typed schema view, query tables or run SQL across a document, and change schema, records and pages through one declarative, validated, reversible write tool. Every write can be dry-run on a throwaway fork first and undone in one call afterwards. Works with Grist Cloud and self-hosted Grist; your API key stays on this machine and never enters the model context.",
   "author": {
     "name": "George Thompson"
   },
@@ -27,19 +27,21 @@
     "url": "https://github.com/gwhthompson/grist-mcp-server.git"
   },
   "documentation": "https://github.com/gwhthompson/grist-mcp-server#readme",
+  "icon": "icon.png",
   "server": {
-    "type": "node",
-    "entry_point": "bundle/index.js",
+    "type": "binary",
+    "entry_point": "server/grist-mcp-server",
     "mcp_config": {
-      "command": "node",
-      "args": [
-        "${__dirname}/bundle/index.js"
-      ],
+      "command": "${__dirname}/server/grist-mcp-server",
+      "args": [],
       "env": {
         "GRIST_API_KEY": "${user_config.grist_api_key}",
-        "GRIST_BASE_URL": "${user_config.grist_base_url}",
-        "GRIST_MCP_DEBUG_MODE": "${user_config.enable_debug_mode}",
-        "GRIST_MCP_ENABLE_METRICS": "${user_config.enable_metrics}"
+        "GRIST_URL": "${user_config.grist_url}"
+      },
+      "platform_overrides": {
+        "win32": {
+          "command": "${__dirname}/server/grist-mcp-server.exe"
+        }
       }
     }
   },
@@ -47,30 +49,16 @@
     "grist_api_key": {
       "type": "string",
       "title": "Grist API Key",
-      "description": "Your Grist API key. Visit https://docs.getgrist.com/settings/keys to create one.",
+      "description": "Your Grist API key: Profile Settings → API in Grist (https://docs.getgrist.com/settings/keys on Grist Cloud).",
       "required": true,
       "sensitive": true
     },
-    "grist_base_url": {
+    "grist_url": {
       "type": "string",
-      "title": "Grist Base URL",
-      "description": "Base URL for your Grist instance. Use https://docs.getgrist.com for Grist Cloud or your self-hosted URL.",
+      "title": "Grist URL",
+      "description": "The Grist server origin. https://docs.getgrist.com for Grist Cloud, or your self-hosted URL (for multi-org hosts, include the org subdomain).",
       "required": false,
       "default": "https://docs.getgrist.com"
-    },
-    "enable_debug_mode": {
-      "type": "boolean",
-      "title": "Debug Mode",
-      "description": "Enable detailed logging and diagnostics. Automatically sets log level to 'debug' and enables tool call logging.",
-      "required": false,
-      "default": false
-    },
-    "enable_metrics": {
-      "type": "boolean",
-      "title": "Performance Metrics",
-      "description": "Collect and log performance statistics every 60 seconds.",
-      "required": false,
-      "default": false
     }
   },
   "compatibility": {
@@ -79,10 +67,7 @@
       "darwin",
       "win32",
       "linux"
-    ],
-    "runtimes": {
-      "node": ">=18.0.0"
-    }
+    ]
   },
   "tools": [
     {

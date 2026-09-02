@@ -50,8 +50,10 @@ export interface ValidationResult {
   findings: ValidationFinding[]
   /** Touched tables that still existed to be scanned, in first-touch order. */
   scannedTables: string[]
-  /** The throwaway fork the batches ran on. Deleted before this returns. */
+  /** The throwaway fork the batches ran on. Deleted before this returns — unless `forkCleanupError` says otherwise. */
   forkDocId: string
+  /** Why the fork is still there, or null when teardown succeeded. A leaked fork is GC'd after 30 days. */
+  forkCleanupError: string | null
 }
 
 /** Data tables a batch touches. Meta (`_grist_*`) tables hold no formulas we author. */
@@ -127,6 +129,7 @@ export async function validateActions(
   const conn = await WsConnection.connect(env)
   let fork: DocHandle | null = null
   let forkDocId = ''
+  let cleaned = false
   try {
     const trunk = await conn.openDoc(docId)
     forkDocId = (await trunk.fork()).docId
@@ -153,21 +156,38 @@ export async function validateActions(
       findings.push(...found)
     }
 
+    // Teardown BEFORE returning, so its outcome is part of the result: a leaked fork
+    // is invisible (no workspace), self-owned and Housekeeper-GC'd after 30 days, but
+    // the caller deserves to hear about it rather than have it swallowed.
+    const forkCleanupError = await deleteFork(env, fork, forkDocId)
+    cleaned = true
     return {
       ok: failure === null && findings.length === 0,
       failure,
       findings,
       scannedTables,
-      forkDocId
+      forkDocId,
+      forkCleanupError
     }
   } finally {
-    try {
-      if (fork) await fork.closeDoc()
-      if (forkDocId) await rest(env, 'DELETE', `/docs/${forkDocId}`)
-    } catch {
-      // A leaked fork is invisible (no workspace), self-owned and Housekeeper-GC'd
-      // after 30 days — never let teardown mask the result or the real error.
-    }
+    // Reached uncleaned only when the fork/replay itself threw; teardown must never
+    // mask that error, so its own failure is dropped here.
+    if (forkDocId && !cleaned) await deleteFork(env, fork, forkDocId)
     conn.close()
+  }
+}
+
+/** closeDoc (if the fork was opened) then REST DELETE — that order, see the header. Failure text, or null. */
+async function deleteFork(
+  env: GristEnv,
+  fork: DocHandle | null,
+  forkDocId: string
+): Promise<string | null> {
+  try {
+    if (fork) await fork.closeDoc()
+    await rest(env, 'DELETE', `/docs/${forkDocId}`)
+    return null
+  } catch (err) {
+    return (err as Error).message
   }
 }

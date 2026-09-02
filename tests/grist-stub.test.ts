@@ -1,0 +1,153 @@
+/**
+ * Error paths that need a Grist that MISBEHAVES: a stub HTTP server answering
+ * canned statuses and bodies, with the real server driven in-process over the
+ * in-memory transport. Covers the status hints the MCP layer adds, the REST
+ * error path, the document tool's non-404 rethrow, the SQL lane's non-JSON
+ * refusal, and the typed-cell decoder's unknown-tag passthrough — none of which
+ * a healthy Docker Grist can be made to produce. No Docker.
+ */
+
+import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
+import { Client, InMemoryTransport } from '@modelcontextprotocol/client'
+import { getEnv } from '../src/env.js'
+import { createServer } from '../src/index.js'
+import { WsConnection } from '../src/ws.js'
+
+/** Per-path canned answers; a test sets what it needs. */
+const answers = new Map<string, { status: number; body: string }>()
+
+let stub: ReturnType<typeof Bun.serve>
+let client: Client
+const savedEnv = { url: process.env.GRIST_URL, key: process.env.GRIST_API_KEY }
+
+beforeAll(async () => {
+  stub = Bun.serve({
+    port: 0,
+    fetch(req) {
+      const path = new URL(req.url).pathname.replace(/^\/api/, '')
+      const hit = answers.get(path) ?? { status: 599, body: `no stub for ${path}` }
+      return new Response(hit.body, {
+        status: hit.status,
+        headers: { 'content-type': 'application/json' }
+      })
+    }
+  })
+  process.env.GRIST_URL = `http://127.0.0.1:${stub.port}`
+  process.env.GRIST_API_KEY = 'stub-key'
+
+  const [clientSide, serverSide] = InMemoryTransport.createLinkedPair()
+  await createServer().connect(serverSide)
+  client = new Client({ name: 'stub-test', version: '0.0.0' })
+  await client.connect(clientSide)
+})
+
+afterAll(async () => {
+  await client?.close()
+  stub?.stop(true)
+  if (savedEnv.url === undefined) delete process.env.GRIST_URL
+  else process.env.GRIST_URL = savedEnv.url
+  if (savedEnv.key === undefined) delete process.env.GRIST_API_KEY
+  else process.env.GRIST_API_KEY = savedEnv.key
+})
+
+/** The text of a failed call; throws (not asserts — Biome) if the call did not fail. */
+async function text(name: string, args: Record<string, unknown>): Promise<string> {
+  const result = await client.callTool({ name, arguments: args })
+  if (!result.isError) throw new Error(`expected an isError result, got ${JSON.stringify(result)}`)
+  return (result.content as Array<{ text: string }>).map((c) => c.text).join('\n')
+}
+
+const DOC = 'aaaaaaaaaaaaaaaaaaaaaa'
+
+describe('HTTP status hints (index.ts describeError)', () => {
+  test('401/403: the key is refused, and the fix names both env vars', async () => {
+    answers.set('/orgs', { status: 401, body: '{"error":"invalid API key"}' })
+    const t = await text('grist_get_workspaces', {})
+    expect(t).toStartWith('grist_get_workspaces failed: GET /orgs → 401')
+    expect(t).toContain('GRIST_API_KEY')
+    expect(t).toContain('GRIST_URL')
+
+    answers.set('/orgs', { status: 403, body: '{"error":"access denied"}' })
+    expect(await text('grist_get_workspaces', {})).toContain('refused the API key')
+  })
+
+  test('404 on a records read points at the discovery tools', async () => {
+    answers.set(`/docs/${DOC}/tables/T/records`, { status: 404, body: '{"error":"not found"}' })
+    const t = await text('grist_query', { docId: DOC, tableId: 'T' })
+    expect(t).toContain('→ 404')
+    expect(t).toContain('grist_get_workspaces')
+    expect(t).toContain('grist_get_schema')
+  })
+
+  test('429 says to wait; 5xx says the server failed', async () => {
+    answers.set('/orgs', { status: 429, body: '{"error":"slow down"}' })
+    expect(await text('grist_get_workspaces', {})).toContain('rate-limiting')
+
+    answers.set('/orgs', { status: 503, body: 'upstream down' })
+    expect(await text('grist_get_workspaces', {})).toContain('The Grist server failed')
+  })
+
+  test('an ordinary 4xx is passed through with its body, no invented advice', async () => {
+    answers.set('/orgs', { status: 418, body: 'teapot' })
+    const t = await text('grist_get_workspaces', {})
+    expect(t).toBe('grist_get_workspaces failed: GET /orgs → 418: teapot')
+  })
+})
+
+describe('tool-specific error paths', () => {
+  test('create_document rethrows a non-404 (only 404 has a tool-specific reading)', async () => {
+    answers.set('/workspaces/7/docs', { status: 500, body: 'boom' })
+    const t = await text('grist_create_document', { name: 'x', workspaceId: 7 })
+    expect(t).toContain('POST /workspaces/7/docs → 500')
+    expect(t).toContain('The Grist server failed')
+  })
+
+  test('sql lane: a 400 whose body is not JSON is surfaced as-is, never sent to the local lane', async () => {
+    answers.set(`/docs/${DOC}/sql`, { status: 400, body: '<html>bad gateway</html>' })
+    const t = await text('grist_query', { docId: DOC, sql: 'select 1' })
+    expect(t).toContain('→ 400')
+    expect(t).not.toContain('local copy')
+  })
+
+  test('records lane: an unknown typed-cell tag passes through verbatim', async () => {
+    answers.set(`/docs/${DOC}/tables/T/records`, {
+      status: 200,
+      body: JSON.stringify({ records: [{ id: 1, fields: { X: ['Z', 'mystery'], Y: 2 } }] })
+    })
+    const result = await client.callTool({
+      name: 'grist_query',
+      arguments: { docId: DOC, tableId: 'T' }
+    })
+    expect(result.isError).toBeFalsy()
+    const report = result.structuredContent as { records: Array<Record<string, unknown>> }
+    expect(report.records[0]).toEqual({ id: 1, X: ['Z', 'mystery'], Y: 2 })
+  })
+})
+
+describe('env + transport edges (pure)', () => {
+  test('getEnv: only the API key has no default', () => {
+    const key = process.env.GRIST_API_KEY
+    delete process.env.GRIST_API_KEY
+    try {
+      expect(() => getEnv()).toThrow(/GRIST_API_KEY must be set/)
+    } finally {
+      process.env.GRIST_API_KEY = key
+    }
+    const url = process.env.GRIST_URL
+    delete process.env.GRIST_URL
+    try {
+      process.env.GRIST_BASE_URL = 'https://alias.example/'
+      expect(getEnv().baseUrl).toBe('https://alias.example')
+      delete process.env.GRIST_BASE_URL
+      expect(getEnv().baseUrl).toBe('https://docs.getgrist.com')
+    } finally {
+      process.env.GRIST_URL = url
+    }
+  })
+
+  test('ws: a connection failure is reported as one, not as a hang', async () => {
+    expect(WsConnection.connect({ baseUrl: 'http://127.0.0.1:1', apiKey: 'x' })).rejects.toThrow(
+      /WS connection error/
+    )
+  }, 20_000)
+})

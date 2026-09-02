@@ -1,16 +1,16 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 
 /**
  * Generate manifest.json tools and README.md tools table from the five tool
  * files' exported metadata (there is no registry — src/index.ts wires the same
  * five by hand, so this list and that one are the only two places they appear).
  *
- * This script reads the compiled tool metadata and updates:
+ * This script reads the tool metadata and updates:
  * - package.json: description with tool count
  * - manifest.json: tools array, description with tool count
  * - README.md: intro line with tool count, tools table between markers
  *
- * Usage: node scripts/generate.mjs
+ * Usage: bun scripts/generate.mjs
  */
 
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
@@ -21,16 +21,16 @@ const __dirname = dirname(fileURLToPath(import.meta.url))
 const ROOT = join(__dirname, '..')
 
 /**
- * Load the five tools' metadata from compiled output, in the order
- * src/index.ts registers them.
+ * Load the five tools' metadata straight from the source (bun runs TypeScript),
+ * in the order src/index.ts registers them — no build prerequisite.
  */
 async function loadTools() {
   const modules = await Promise.all([
-    import(join(ROOT, 'dist/tools/discovery.js')),
-    import(join(ROOT, 'dist/tools/documents.js')),
-    import(join(ROOT, 'dist/tools/get-schema.js')),
-    import(join(ROOT, 'dist/tools/query.js')),
-    import(join(ROOT, 'dist/tools/apply-spec.js'))
+    import(join(ROOT, 'src/tools/discovery.ts')),
+    import(join(ROOT, 'src/tools/documents.ts')),
+    import(join(ROOT, 'src/tools/get-schema.ts')),
+    import(join(ROOT, 'src/tools/query.ts')),
+    import(join(ROOT, 'src/tools/apply-spec.ts'))
   ])
   const [discovery, documents, getSchema, query, applySpec] = modules
   return [

@@ -1,6 +1,6 @@
 /**
  * The CRM ship proof — the full product driven END TO END through the real
- * stdio server (`bun src/index.ts`), exactly as Claude Desktop drives it:
+ * stdio server (`bun src/bin.ts`), exactly as Claude Desktop drives it:
  * SDK client → MCP stdio → tool cores → WS/REST → live Grist.
  *
  * One continuous scenario, in order: create a document; build a three-table
@@ -13,8 +13,8 @@
  */
 
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
-import { Client } from '@modelcontextprotocol/sdk/client/index.js'
-import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
+import { Client } from '@modelcontextprotocol/client'
+import { StdioClientTransport } from '@modelcontextprotocol/client/stdio'
 import { type GristEnv, getEnv } from '../src/env.js'
 import { createTestWorkspace, deleteWorkspace } from './helpers.js'
 import { ensureGrist } from './preload.js'
@@ -29,17 +29,22 @@ let companyIds: Record<string, number> = {}
 let buildToken: { actionNums: number[]; actionHashes: string[] }
 
 /**
- * Call a tool over stdio; throw the server's text on isError. Every success must
- * carry the report on BOTH channels (SDK docs pattern): structuredContent for
+ * Call a tool over stdio. A thrown failure arrives as isError text and is
+ * rethrown; a REPORTED failure (apply mode's `success: false`, rolled back) is
+ * also flagged isError but still carries the report, which is returned. Every
+ * report must ride BOTH channels (SDK docs pattern): structuredContent for
  * typed clients, identical JSON as text for backwards compatibility.
  */
 async function call<R>(name: string, args: Record<string, unknown>): Promise<R> {
   const result = await client.callTool({ name, arguments: args })
   const text = (result.content as Array<{ text: string }>)[0]?.text ?? ''
-  if (result.isError) throw new Error(text)
+  if (result.isError && !result.structuredContent) throw new Error(text)
   const parsed = JSON.parse(text) as R
   if (JSON.stringify(result.structuredContent) !== JSON.stringify(parsed)) {
     throw new Error(`${name}: structuredContent diverges from the text content JSON`)
+  }
+  if (result.isError && (parsed as { success?: boolean }).success !== false) {
+    throw new Error(`${name}: isError set on a report that does not say success:false`)
   }
   return parsed
 }
@@ -80,7 +85,7 @@ beforeAll(async () => {
   await client.connect(
     new StdioClientTransport({
       command: 'bun',
-      args: ['src/index.ts'],
+      args: ['src/bin.ts'],
       env: { ...process.env, GRIST_URL: env.baseUrl, GRIST_API_KEY: env.apiKey } as Record<
         string,
         string

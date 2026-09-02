@@ -43,7 +43,7 @@ async function runInspector(
   }
 
   // Determine the server command
-  const serverCmd = mode === 'dev' ? ['bun', '--watch', 'src/index.ts'] : ['node', 'dist/index.js']
+  const serverCmd = mode === 'dev' ? ['bun', '--watch', 'src/bin.ts'] : ['bun', 'dist/bin.js']
 
   // Build inspector command
   const inspectorArgs = ['@modelcontextprotocol/inspector']

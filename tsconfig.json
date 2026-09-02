@@ -15,6 +15,7 @@
     "declarationMap": true,
     "sourceMap": true,
     "resolveJsonModule": true,
+    "types": ["bun-types"],
     "isolatedModules": true,
     "verbatimModuleSyntax": true,
     "incremental": true

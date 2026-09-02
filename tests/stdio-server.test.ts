@@ -1,13 +1,13 @@
 /**
- * Step-7 stdio round-trip: the REAL server (src/index.ts) spawned under bun,
+ * Step-7 stdio round-trip: the REAL server (src/bin.ts) spawned under bun,
  * driven end-to-end by the SDK client over stdio against Docker Grist. This is
  * the ONE test of the MCP layer itself — every tool's behavior is covered by
  * its own suite calling the core directly.
  */
 
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
-import { Client } from '@modelcontextprotocol/sdk/client/index.js'
-import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
+import { Client } from '@modelcontextprotocol/client'
+import { StdioClientTransport } from '@modelcontextprotocol/client/stdio'
 import { ensureGrist } from './preload.js'
 
 let client: Client
@@ -18,7 +18,7 @@ beforeAll(async () => {
   await client.connect(
     new StdioClientTransport({
       command: 'bun',
-      args: ['src/index.ts'],
+      args: ['src/bin.ts'],
       env: {
         ...process.env,
         GRIST_URL: grist.url,
@@ -33,7 +33,13 @@ afterAll(async () => {
 })
 
 describe('stdio server', () => {
-  test('serves exactly the five v6 tools', async () => {
+  test('initialize carries the server identity and the instructions', () => {
+    expect(client.getServerVersion()?.name).toBe('grist-mcp-server')
+    expect(client.getServerVersion()?.title).toBe('Grist')
+    expect(client.getInstructions()).toContain('grist_apply_spec')
+  })
+
+  test('serves exactly the five v6 tools, each with an output schema', async () => {
     const { tools } = await client.listTools()
     expect(tools.map((t) => t.name).sort()).toEqual([
       'grist_apply_spec',
@@ -42,18 +48,21 @@ describe('stdio server', () => {
       'grist_get_workspaces',
       'grist_query'
     ])
+    for (const tool of tools) expect(tool.outputSchema?.type).toBe('object')
     const applySpec = tools.find((t) => t.name === 'grist_apply_spec')
     expect(applySpec?.description).toContain('undo')
     expect(applySpec?.inputSchema.properties).toHaveProperty('operations')
   })
 
-  test('a real call round-trips: get_workspaces answers with the core report', async () => {
+  test('a real call round-trips: the report on both channels, identical', async () => {
     const result = await client.callTool({ name: 'grist_get_workspaces', arguments: {} })
     expect(result.isError).toBeFalsy()
     const text = (result.content as Array<{ text: string }>)[0]?.text ?? ''
     const parsed = JSON.parse(text) as { items: Array<{ name: string }>; total: number }
     expect(parsed.total).toBeGreaterThanOrEqual(0)
     expect(Array.isArray(parsed.items)).toBe(true)
+    // structuredContent is what the declared outputSchema validated server-side.
+    expect(result.structuredContent).toEqual(parsed)
   }, 30_000)
 
   test('a tool failure comes back as isError text, not a protocol error', async () => {

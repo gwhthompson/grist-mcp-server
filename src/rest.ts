@@ -1,7 +1,7 @@
 /**
  * REST lane — exactly the residue the Comm WebSocket cannot carry (v1.7.14,
  * .claude/research/v6-probe-results.md): the home API (orgs/workspaces/doc
- * creation), /sql, typed record reads, .grist download, and DELETE /docs/:id
+ * creation), /sql, typed record reads, and DELETE /docs/:id
  * (fork cleanup — there is no WS delete).
  *
  * One generic verb; single-caller conveniences live inline at their call sites.

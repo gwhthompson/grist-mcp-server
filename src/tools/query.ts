@@ -1,6 +1,6 @@
 /**
- * grist_query — the read tool. Three lanes, and the answer always says which one
- * served it (`via`).
+ * grist_query — the read tool. Two lanes, and the answer says which one served
+ * it (`via`).
  *
  *  - `via: 'records'` (pass `tableId`): the typed, filtered read of one table —
  *    equality/IN filter, column subset, sort, pagination. It reads
@@ -11,42 +11,17 @@
  *    numbers or bare ["L",…] arrays you cannot tell apart without the column
  *    types. Typed is the server doing that decode for us, so this lane needs no
  *    schema read at all: one HTTP call, no cache, nothing to invalidate.
- *  - `via: 'sql'` (pass `sql`): read-only SELECT over the document's SQLite via
- *    Grist's POST /docs/:id/sql — joins, aggregates, GROUP BY, metatables.
- *  - `via: 'local'`: the fallback for statements the /sql endpoint structurally
- *    cannot run (see the taxonomy below). Downloads the doc to a temp file, runs
- *    the statement read-only through bun:sqlite, deletes the file.
- *
- * Why the local lane exists — live taxonomy against v1.7.14, from the server's
- * own code (`runSQLQuery.ts`) and confirmed on the wire:
- *
- *   - the endpoint wraps the statement as `select * from (YOUR SQL)`, so PRAGMA,
- *     EXPLAIN and VALUES are syntax errors there but perfectly valid locally;
- *   - a statement with no "select" substring is refused outright ("only select
- *     statements are supported");
- *   - execution is capped at GRIST_SQL_TIMEOUT_MSEC (default 1s, and a caller's
- *     `timeout` may only LOWER it), so a heavy aggregate can never complete
- *     server-side — it returns "a slow statement resulted in a database
- *     interrupt". Locally there is no such cap.
- *
- * Everything else propagates. `no such table`/`no such column`/a plain syntax
- * error would fail identically on a local copy, so we surface Grist's message
- * instead of paying for a download; auth, 404 and 5xx never reach the fallback.
- * Multi-statement input deliberately does NOT fall back, whichever way the
- * engine refused it: SQLite runs only the first statement of a prepared string,
- * so materializing it would silently answer from part of the input — the failure
- * mode this codebase exists to prevent. It gets a specific error instead.
- *
+ *  - `via: 'sql'` (pass `sql`): the statement goes to Grist's POST /docs/:id/sql
+ *    and nowhere else. Grist refuses text without "select", runs the rest as
+ *    `select * from (…)`, and interrupts it at GRIST_SQL_TIMEOUT_MSEC (one second
+ *    by default; a caller cannot raise it). It is sent trimmed, without a final ";"
+ *    and ending in a newline, so a closing `--` comment cannot swallow the bracket.
+ *    `sqlRefusal` turns each refusal into the next step to take.
  */
 
-import { Database, type SQLQueryBindings } from 'bun:sqlite'
-import { randomUUID } from 'node:crypto'
-import { rm, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
 import { z } from 'zod'
 import { baseType, dateFilterValue, isoToEpochSeconds } from '../compile.js'
-import { type GristEnv, isCancelled, requestSignal } from '../env.js'
+import type { GristEnv } from '../env.js'
 import { RestError, rest } from '../rest.js'
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -108,7 +83,10 @@ export const QuerySchema = z.strictObject({
   columns: z
     .array(z.string())
     .optional()
-    .describe('Records lane. Subset of columns to return (omit for all). `id` is always included.'),
+    .describe(
+      'Records lane. Subset of columns to return (omit for all). `id` is always included. An id ' +
+        'the table does not have is refused when the read returns rows; an empty result is not checked.'
+    ),
   sort: z
     .array(z.string())
     .optional()
@@ -127,6 +105,7 @@ export const QuerySchema = z.strictObject({
     .describe('Records lane. Rows to skip for pagination (default 0).'),
   sql: z
     .string()
+    .refine((v) => v.trim() !== '', { error: 'Empty statement. Pass one SELECT, or use tableId.' })
     .optional()
     .describe(
       'SQL lane: a read-only SELECT over the document, e.g. joins, GROUP BY, aggregates, or the ' +
@@ -154,8 +133,8 @@ type RecordsParams = Omit<QueryParams, 'where'> & { where?: z.infer<typeof Where
 export const QueryOutputSchema = z.object({
   success: z.boolean(),
   via: z
-    .enum(['records', 'sql', 'local'])
-    .describe('Which lane answered: the typed table read, Grist /sql, or a local copy of the doc.'),
+    .enum(['records', 'sql'])
+    .describe('Which lane answered: the typed table read or Grist /sql.'),
   docId: z.string(),
   tableId: z.string().optional(),
   statement: z.string().optional(),
@@ -252,7 +231,7 @@ async function encodeDateFilters(
   return encoded
 }
 
-/** Query string for the typed read: cell format, the over-fetch limit, the (date-converted) filter, the sort. */
+/** Query string for the typed read: cell format, over-fetch limit, hidden columns for `columns`, date-converted filter, sort. */
 async function recordsSearchParams(
   env: GristEnv,
   docId: string,
@@ -261,7 +240,8 @@ async function recordsSearchParams(
   fetchLimit: number
 ): Promise<URLSearchParams> {
   const search = new URLSearchParams({ cellFormat: 'typed', limit: String(fetchLimit) })
-  const { where, sort } = params
+  const { where, sort, columns } = params
+  if (columns && columns.length > 0) search.set('hidden', 'true')
   if (where && Object.keys(where).length > 0) {
     const filter: Record<string, unknown[]> = {}
     for (const [col, val] of Object.entries(where)) filter[col] = Array.isArray(val) ? val : [val]
@@ -270,6 +250,8 @@ async function recordsSearchParams(
   if (sort && sort.length > 0) search.set('sort', sort.join(','))
   return search
 }
+
+const SORT_REFUSAL = /^(?:unknown key|invalid column id) (.*)/s
 
 async function runRecordsLane(
   env: GristEnv,
@@ -294,12 +276,39 @@ async function runRecordsLane(
     env,
     'GET',
     `/docs/${docId}/tables/${tableId}/records?${search}`
-  )
+  ).catch((err: unknown) => {
+    if (!(err instanceof RestError) || err.status !== 500) throw err
+    let engineError: unknown
+    try {
+      engineError = (JSON.parse(err.body) as { error?: unknown }).error
+    } catch {
+      throw err
+    }
+    const sortKey = SORT_REFUSAL.exec(String(engineError))?.[1]
+    if (sortKey === undefined) throw err
+    throw new Error(
+      `"sort" names ${JSON.stringify(sortKey)}, which ${tableId} does not have. Sort by column ids ` +
+        '(case-sensitive), each optionally prefixed with "-" for descending, e.g. ["-Amount", ' +
+        '"Name"]; list them with grist_get_schema.'
+    )
+  })
 
   const all = response.records ?? []
   const hasMore = all.length > safeOffset + cappedLimit
   const page = all.slice(safeOffset, safeOffset + cappedLimit)
   const select = columns && columns.length > 0 ? new Set(columns) : null
+
+  const returnedColumns = Object.keys(all[0]?.fields ?? {})
+  const unknownColumns =
+    all.length > 0
+      ? (columns ?? []).filter((colId) => colId !== 'id' && !returnedColumns.includes(colId))
+      : []
+  if (unknownColumns.length > 0) {
+    throw new Error(
+      `"columns" names ${unknownColumns.join(', ')}, which ${tableId} does not have. Its ` +
+        `columns are ${returnedColumns.join(', ')} (ids are case-sensitive).`
+    )
+  }
 
   const records = page.map((record) => {
     const decoded: Record<string, unknown> = { id: record.id }
@@ -310,7 +319,7 @@ async function runRecordsLane(
   })
 
   const emptyFilterHint =
-    records.length === 0 && where && Object.keys(where).length > 0
+    all.length === 0 && where && Object.keys(where).length > 0
       ? 'No rows matched. `where` compares against the STORED value, not the displayed one: filter a ' +
         'Ref column by row id (not by the text it shows), a Numeric column by a number (not a ' +
         'numeric string), and a Date/DateTime column by an ISO date ("2026-01-31") or datetime ' +
@@ -335,115 +344,45 @@ async function runRecordsLane(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// SQL lane, and the local fallback for what the endpoint cannot run
+// SQL lane
 // ─────────────────────────────────────────────────────────────────────────────
 
-/** Statements that would write. Refused before the request: this lane is a read. */
-const MUTATING_SQL =
-  /^\s*(?:insert|update|delete|replace|drop|create|alter|attach|detach|vacuum|reindex|begin|commit|rollback|savepoint|release)\b/i
-
-/** Valid standalone SQLite, but not valid inside the endpoint's `select * from (…)` wrapper. */
-const WRAPPER_INCOMPATIBLE_SQL = /^\s*(?:pragma|explain|values)\b/i
-
-/** A `;` with more input after it — a second statement, rather than a trailing terminator. */
-const MULTI_STATEMENT_SQL = /;\s*\S/
-
-/** Quoted literals/identifiers blanked (SQLite '' and "" escapes included), so a `;` inside `'a; b'` cannot read as a statement break. */
-function stripQuotedSql(sql: string): string {
-  return sql.replace(/'[^']*(?:''[^']*)*'|"[^"]*(?:""[^"]*)*"/g, "''")
-}
-
-function isMultiStatement(sql: string): boolean {
-  return MULTI_STATEMENT_SQL.test(stripQuotedSql(sql))
-}
-
-/** Grist's own error text, or null when the failure is not the engine rejecting the statement. */
-function engineSqlError(err: unknown): string | null {
+/**
+ * Grist's refusal of a statement as the next step to take, or null when the
+ * failure is not the engine refusing the statement (auth, missing doc, 5xx, network).
+ */
+function sqlRefusal(err: unknown): string | null {
   if (!(err instanceof RestError) || err.status !== 400) return null
+  let engineError: unknown
   try {
-    const parsed = JSON.parse(err.body) as { error?: unknown }
-    return typeof parsed.error === 'string' ? parsed.error : null
+    engineError = (JSON.parse(err.body) as { error?: unknown }).error
   } catch {
     return null
   }
+  if (typeof engineError !== 'string') return null
+  if (engineError === 'only select statements are supported') {
+    return (
+      `Grist refused the SQL: ${engineError}. The sql lane is read-only: change data or schema ` +
+      "with grist_apply_spec, and read a table's columns with grist_get_schema or " +
+      "SELECT * FROM pragma_table_info('Table')."
+    )
+  }
+  if (engineError === 'a slow statement resulted in a database interrupt') {
+    return (
+      `Grist stopped the SQL at its time limit: ${engineError}. The limit is ` +
+      'GRIST_SQL_TIMEOUT_MSEC (one second by default), set by the Grist operator; a call cannot ' +
+      'raise it. Narrow the statement with WHERE, aggregate instead of returning rows, or page ' +
+      'the table through the records lane (tableId with limit and offset).'
+    )
+  }
+  return (
+    'The statement must be ONE SELECT, or WITH ... SELECT. ' +
+    `Grist refused it: ${engineError}. Check table and column ids against grist_get_schema ` +
+    '(they are case-sensitive Grist ids).'
+  )
 }
 
-/** Why the local copy should answer this, or null to surface the engine's error as-is. */
-function localLaneReason(sql: string, engineError: string): string | null {
-  if (engineError.includes('database interrupt')) {
-    // This one parsed as a single statement server-side (it ran until the timeout),
-    // so any semicolon in it is inside a literal.
-    return "it exceeded Grist's server-side SQL timeout (GRIST_SQL_TIMEOUT_MSEC, 1s by default), which a caller cannot raise"
-  }
-  // SQLite prepares only the FIRST statement of a string and drops the rest without
-  // complaint, so a local copy would answer from part of the input. Refuse instead —
-  // the engine catches most of these itself with a `near ";"` syntax error, but not
-  // when the statement leads with PRAGMA/EXPLAIN/VALUES and fails the wrapper first.
-  if (isMultiStatement(sql)) return null
-  if (engineError.includes('only select statements are supported')) {
-    return 'the endpoint only runs statements containing SELECT'
-  }
-  if (WRAPPER_INCOMPATIBLE_SQL.test(sql)) {
-    return 'the endpoint runs statements inside `select * from (…)`, which PRAGMA, EXPLAIN and VALUES cannot be'
-  }
-  return null
-}
-
-/**
- * Answer from a throwaway copy of the document: GET /download → temp file →
- * read-only bun:sqlite → delete. The snapshot is point-in-time, which the
- * caller is told in the response note.
- */
-async function runLocalSql(
-  env: GristEnv,
-  docId: string,
-  sql: string,
-  sqlArgs: unknown[] | undefined
-): Promise<Array<Record<string, unknown>>> {
-  // Binary body, so this is a raw fetch rather than the JSON rest() helper.
-  // Generous timeout: a large document is a legitimately slow download, but a
-  // wedged instance must not hang the tool call forever.
-  let res: Response
-  try {
-    res = await fetch(`${env.baseUrl}/api/docs/${docId}/download`, {
-      headers: { Authorization: `Bearer ${env.apiKey}` },
-      signal: requestSignal(env, 120_000)
-    })
-  } catch (err) {
-    if (isCancelled(env)) throw new Error('the document download was cancelled by the client')
-    throw err
-  }
-  if (!res.ok) {
-    throw new RestError(res.status, await res.text(), 'GET', `/docs/${docId}/download`)
-  }
-  const bytes = new Uint8Array(await res.arrayBuffer())
-
-  // Owner-only: this is the whole document, and tmpdir is shared on a multi-user host.
-  // The default mode would leave it world-readable for the lifetime of the query.
-  const path = join(tmpdir(), `grist-query-${docId}-${randomUUID()}.grist`)
-  await writeFile(path, bytes, { mode: 0o600 })
-  try {
-    const db = new Database(path, { readonly: true })
-    try {
-      return db
-        .query<Record<string, unknown>, SQLQueryBindings[]>(sql)
-        .all(...((sqlArgs ?? []) as SQLQueryBindings[]))
-        .map((row) => {
-          // Grist stores marshalled Python (formula errors, complex values) as BLOBs;
-          // a raw byte array would serialize into unreadable JSON.
-          const out: Record<string, unknown> = {}
-          for (const [col, value] of Object.entries(row)) {
-            out[col] = value instanceof Uint8Array ? `<blob: ${value.byteLength} bytes>` : value
-          }
-          return out
-        })
-    } finally {
-      db.close()
-    }
-  } finally {
-    await rm(path, { force: true })
-  }
-}
+const FINAL_SEMICOLON = /;$/
 
 async function runSqlLane(
   env: GristEnv,
@@ -451,63 +390,31 @@ async function runSqlLane(
   sql: string,
   sqlArgs: unknown[] | undefined
 ): Promise<QueryOutput> {
-  if (MUTATING_SQL.test(sql)) {
-    throw new Error(
-      'The sql lane is read-only and Grist refuses non-SELECT statements. Use grist_apply_spec to ' +
-        'change data or schema (add_records/update_records/update_where/add_column/…).'
-    )
-  }
+  const statement = sql.trim()
+  const response = await rest<{ records: Array<{ fields: Record<string, unknown> }> }>(
+    env,
+    'POST',
+    `/docs/${docId}/sql`,
+    { sql: `${statement.replace(FINAL_SEMICOLON, '')}\n`, ...(sqlArgs ? { args: sqlArgs } : {}) }
+  ).catch((err: unknown) => {
+    const refusal = sqlRefusal(err)
+    throw refusal === null ? err : new Error(refusal)
+  })
 
-  let rows: Array<Record<string, unknown>>
-  let via: 'sql' | 'local' = 'sql'
-  let note: string | undefined
-
-  try {
-    const response = await rest<{ records: Array<{ fields: Record<string, unknown> }> }>(
-      env,
-      'POST',
-      `/docs/${docId}/sql`,
-      { sql, ...(sqlArgs ? { args: sqlArgs } : {}) }
-    )
-    rows = (response.records ?? []).map((record) => record.fields)
-  } catch (err) {
-    const engineError = engineSqlError(err)
-    if (engineError === null) throw err // auth, missing doc, 5xx, network — never a fallback
-
-    const reason = localLaneReason(sql, engineError)
-    if (reason === null) {
-      throw new Error(
-        `Grist rejected the SQL: ${engineError}. ` +
-          (isMultiStatement(sql)
-            ? 'Send ONE statement — the endpoint wraps it as `select * from (…)`, so a semicolon between ' +
-              'statements is a syntax error, and only the first statement would ever run.'
-            : 'Check table and column names against grist_get_schema (they are the Grist ids, ' +
-              'case-sensitive) and that the statement is a valid SELECT.')
-      )
-    }
-
-    rows = await runLocalSql(env, docId, sql, sqlArgs)
-    via = 'local'
-    note =
-      `Grist's /sql endpoint refused this statement ("${engineError}") because ${reason}. ` +
-      'It was answered from a temporary copy of the document, downloaded for this call and deleted ' +
-      'afterwards — a point-in-time snapshot, so a concurrent edit may not be reflected.'
-  }
-
+  const rows = (response.records ?? []).map((record) => record.fields)
   const hasMore = rows.length > MAX_LIMIT
   const records = hasMore ? rows.slice(0, MAX_LIMIT) : rows
 
   return {
     success: true,
-    via,
+    via: 'sql',
     docId,
-    statement: sql,
+    statement,
     records,
     rowCount: records.length,
     hasMore,
-    ...(note ? { note } : {}),
     message:
-      `Returned ${records.length} row(s) from ${via === 'local' ? 'a local copy of' : 'SQL over'} ${docId}` +
+      `Returned ${records.length} row(s) from SQL over ${docId}` +
       (hasMore ? ` (truncated at ${MAX_LIMIT}; add LIMIT/OFFSET to page)` : '')
   }
 }
@@ -573,11 +480,12 @@ export const QUERY_TOOL = {
   title: 'Query Records',
   description:
     'Read a Grist document. Pass `tableId` for a typed read of one table (equality/IN filter, column ' +
-    'subset, sort, pagination) with values decoded to natural form — dates as ISO strings, references ' +
-    'as row ids, formula errors named. Pass `sql` instead for a read-only SELECT over the whole ' +
-    'document: joins, GROUP BY, aggregates, metatables. Statements Grist cannot run server-side ' +
-    '(PRAGMA/EXPLAIN, or anything past its 1s SQL timeout) are answered from a temporary local copy. ' +
-    'The response always reports which lane answered in `via`. Use grist_get_schema for ids and types.',
+    'subset, sort, pagination) with values decoded to natural form: dates as ISO strings, references ' +
+    'as row ids, formula errors named. Pass `sql` instead for one read-only SELECT (or WITH ... ' +
+    'SELECT) over the whole document: joins, GROUP BY, aggregates, metatables. Grist runs the ' +
+    'statement itself, within its SQL time limit (one second by default), and refuses PRAGMA, ' +
+    "EXPLAIN and VALUES; read a table's columns with SELECT * FROM pragma_table_info('Table'). " +
+    'Use grist_get_schema for ids and types.',
   purpose: 'The read primitive: typed table reads, or SQL over the whole document',
   annotations: {
     readOnlyHint: true,

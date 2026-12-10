@@ -79,7 +79,7 @@ interface ApplyReport {
 }
 
 interface QueryReport {
-  via: 'records' | 'sql' | 'local'
+  via: 'records' | 'sql'
   records: Array<Record<string, unknown>>
   rowCount: number
 }

@@ -135,6 +135,13 @@ describe('tools/list', () => {
     expect(wire).not.toContain('"rowId"') // the per-cell shape is gone
   })
 
+  test('grist_query advertises exactly its two lanes in `via`', () => {
+    const schema = tools.find((t) => t.name === 'grist_query')?.outputSchema as
+      | { properties?: { via?: { enum?: string[] } } }
+      | undefined
+    expect(schema?.properties?.via?.enum).toEqual(['records', 'sql'])
+  })
+
   test('read-only tools are exactly the ones that cannot write', () => {
     const readOnly = tools.filter((t) => t.annotations?.readOnlyHint).map((t) => t.name)
     expect(readOnly.sort()).toEqual(['grist_get_schema', 'grist_get_workspaces', 'grist_query'])

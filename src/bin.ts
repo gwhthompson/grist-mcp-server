@@ -11,10 +11,11 @@
 import { serveStdio } from '@modelcontextprotocol/server/stdio'
 import packageJson from '../package.json' with { type: 'json' }
 import { getEnv } from './env.js'
+import { createServer } from './index.js'
 
 if (!('Bun' in globalThis)) {
-  // The runtime story is Bun (native WebSocket headers, bun:sqlite, the compiled
-  // binary). Refuse at the door with the fix rather than fail later in a tool call.
+  // The runtime story is Bun (native WebSocket headers, the compiled binary).
+  // Refuse at the door with the fix rather than fail later in a tool call.
   console.error(
     `${packageJson.name} runs on Bun ≥1.3, not Node. Install it (https://bun.sh) and launch with ` +
       '`bunx grist-mcp-server`, or use the .mcpb bundle, which needs no runtime at all.'
@@ -31,12 +32,6 @@ try {
   )
   process.exit(1)
 }
-
-// Loaded only past the Bun guard: index.js's import graph reaches `bun:sqlite`
-// (tools/query.ts), which Node cannot even resolve, so a static import would
-// die in ESM linking before the guard ran. No test can spawn node against dist;
-// verified by hand with `GRIST_API_KEY=x node dist/bin.js` (message, exit 1).
-const { createServer } = await import('./index.js')
 
 const handle = serveStdio(createServer, {
   onerror: (err) => console.error(`${packageJson.name}: ${err.message}`)

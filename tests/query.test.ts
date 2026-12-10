@@ -1,21 +1,12 @@
-/**
- * Live query-lane tests (step 5) — src/tools/query.ts against Docker Grist
- * 1.7.14. Ports every assertion from the v5 integration anchor
- * (tests/integration/tools/query.test.ts) onto runQuery directly, then locks the
- * two lanes the v5 tool did not have: Grist's /sql endpoint, and the local
- * fallback for statements that endpoint structurally cannot run.
- *
- * The decode assertions are the point of the records lane: they read
- * cellFormat=typed, so a Date, a Ref and a broken formula are each distinguished
- * on the wire without any schema read.
- */
+/** grist_query against Docker Grist: the typed records lane, and the /sql lane with each refusal's next step. */
 
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
-import { readdir } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { type GristEnv, getEnv } from '../src/env.js'
 import { RestError, rest } from '../src/rest.js'
-import { runQuery } from '../src/tools/query.js'
+import { QuerySchema, runQuery } from '../src/tools/query.js'
 import { createTable, createTestDoc, createTestWorkspace, deleteWorkspace } from './helpers.js'
 import { ensureGrist } from './preload.js'
 
@@ -173,6 +164,72 @@ describe('records lane (ported v5 anchors)', () => {
   )
 })
 
+describe('records lane: a wrong id names itself', () => {
+  test(
+    'sort on a column the table does not have names it, not a server failure',
+    async () => {
+      await expect(query({ tableId: 'Invoices', sort: ['-Amout'] })).rejects.toThrow(
+        /"sort" names "Amout", which Invoices does not have.*grist_get_schema/s
+      )
+    },
+    TIMEOUT
+  )
+
+  test.each([
+    ['a numeric key (Grist: invalid column id)', ['99'], '"99"'],
+    ['a quoted key', ['"A"'], '"\\"A\\""'],
+    ['an empty key', ['Amount', ''], '""']
+  ])(
+    'sort with %s names that key as given',
+    async (_, sort, named) => {
+      await expect(query({ tableId: 'Invoices', sort })).rejects.toThrow(
+        `"sort" names ${named}, which Invoices does not have`
+      )
+    },
+    TIMEOUT
+  )
+
+  test(
+    'a misspelt column in `columns` is refused with the table’s columns; `id` is always allowed',
+    async () => {
+      await expect(query({ tableId: 'Invoices', columns: ['Custmer', 'Amount'] })).rejects.toThrow(
+        /"columns" names Custmer, which Invoices does not have\. Its columns are manualSort, Customer, Amount/
+      )
+      const r = await query({ tableId: 'Invoices', columns: ['id', 'Customer'] })
+      expect(Object.keys(r.records[0] ?? {}).sort()).toEqual(['Customer', 'id'])
+      const empty = await query({
+        tableId: 'Invoices',
+        where: { Status: 'Nope' },
+        columns: ['Custmer']
+      })
+      expect(empty.rowCount).toBe(0)
+    },
+    TIMEOUT
+  )
+
+  test(
+    'a hidden column can be named in `columns`; a read without `columns` leaves it out',
+    async () => {
+      const named = await query({ tableId: 'Invoices', columns: ['manualSort', 'Customer'] })
+      expect(Object.keys(named.records[0] ?? {}).sort()).toEqual(['Customer', 'id', 'manualSort'])
+      const all = await query({ tableId: 'Invoices' })
+      expect(all.records[0]).not.toHaveProperty('manualSort')
+    },
+    TIMEOUT
+  )
+
+  test(
+    'paging past the end of a filtered read is not reported as "no rows matched"',
+    async () => {
+      const r = await query({ tableId: 'Invoices', where: { Status: 'Overdue' }, offset: 5 })
+      expect(r.rowCount).toBe(0)
+      expect(r.hasMore).toBe(false)
+      expect(r.note).toBeUndefined()
+    },
+    TIMEOUT
+  )
+})
+
 describe('records lane — typed decode (closed tag set)', () => {
   test(
     'every wire-ambiguous type comes back in natural form',
@@ -306,6 +363,14 @@ describe('lane exclusion', () => {
   test('neither lane is refused with both options spelled out', async () => {
     await expect(query({})).rejects.toThrow(/needs either "tableId".*or "sql"/s)
   })
+
+  test('an empty or whitespace-only statement is refused by the input schema', () => {
+    for (const sql of ['', ' \n ']) {
+      expect(QuerySchema.safeParse({ docId, sql }).error?.issues[0]?.message).toMatch(
+        /Empty statement\. Pass one SELECT, or use tableId/
+      )
+    }
+  })
 })
 
 describe('sql lane', () => {
@@ -365,32 +430,33 @@ describe('sql lane', () => {
     TIMEOUT
   )
 
-  test(
-    'an unknown table surfaces the engine error with a fix',
-    async () => {
-      await expect(query({ sql: 'select * from Nope' })).rejects.toThrow(
-        /Grist rejected the SQL: SQLITE_ERROR: no such table: Nope.*grist_get_schema/s
-      )
+  test.each([
+    ['a semicolon', ';'],
+    ['a semicolon and a newline', ';\n'],
+    ['a -- comment', ' -- why'],
+    ['a -- comment and a newline', ' -- why\n']
+  ])(
+    'a statement ending in %s runs, reported trimmed',
+    async (_, ending) => {
+      const sql = `select Customer from Invoices where Amount = 100${ending}`
+      const r = await query({ sql })
+      expect(r.records).toEqual([{ Customer: 'Alice' }])
+      expect(r.statement).toBe(sql.trim())
     },
     TIMEOUT
   )
 
   test(
-    'multi-statement input is rejected, not silently half-answered',
+    "a table's columns read through pragma_table_info inside a SELECT",
     async () => {
-      await expect(query({ sql: 'select 1; select 2' })).rejects.toThrow(/Send ONE statement/)
+      const r = await query({ sql: "select name from pragma_table_info('Invoices')" })
+      expect(r.records.map((row) => row.name)).toContain('Customer')
     },
     TIMEOUT
   )
 
-  test('a write statement is refused before any request', async () => {
-    await expect(query({ sql: "insert into Invoices (Customer) values ('X')" })).rejects.toThrow(
-      /read-only.*grist_apply_spec/s
-    )
-  })
-
   test(
-    'a missing document propagates instead of falling back to a local copy',
+    'a missing document propagates as the REST error',
     async () => {
       const missing = runQuery(env, {
         docId: 'zzzzzzzzzzzzzzzzzzzzzz',
@@ -402,75 +468,82 @@ describe('sql lane', () => {
   )
 })
 
-describe('local lane (materialize)', () => {
-  async function tmpLeftovers(): Promise<string[]> {
-    const names = await readdir(tmpdir())
-    return names.filter((name) => name.startsWith('grist-query-'))
-  }
+describe('sql lane: Grist is the only interpreter, and each refusal names the next step', () => {
+  const READ_ONLY =
+    /only select statements are supported\. The sql lane is read-only.*grist_apply_spec.*pragma_table_info/s
+  const ONE_SELECT = /must be ONE SELECT, or WITH \.\.\. SELECT\. Grist refused it: SQLITE_ERROR:/
 
   test(
-    'PRAGMA — valid SQLite the endpoint cannot wrap — is answered locally and disclosed',
+    'a comment-led VACUUM INTO is refused and writes no file',
     async () => {
-      const before = await tmpLeftovers()
-      const r = await query({ sql: 'PRAGMA table_info(Invoices)' })
-      expect(r.via).toBe('local')
-      expect(r.note).toMatch(/only runs statements containing SELECT/)
-      expect(r.note).toMatch(/point-in-time snapshot/)
-      expect(r.records.map((row) => row.name)).toContain('Customer')
-      // The downloaded copy is removed in a finally, whatever the statement did.
-      expect(await tmpLeftovers()).toEqual(before)
+      const path = join(tmpdir(), `grist-query-vacuum-${Date.now()}.grist`)
+      await expect(query({ sql: `/* note */ VACUUM INTO '${path}'` })).rejects.toThrow(READ_ONLY)
+      expect(existsSync(path)).toBe(false)
+    },
+    TIMEOUT
+  )
+
+  test.each([
+    ['ATTACH', "ATTACH DATABASE 'attached.grist' AS x"],
+    ['PRAGMA', 'PRAGMA table_info(Invoices)'],
+    ['VALUES', 'VALUES (1), (2)'],
+    ['INSERT', "insert into Invoices (Customer) values ('X')"]
+  ])(
+    '%s gets the read-only message',
+    async (_, sql) => {
+      await expect(query({ sql })).rejects.toThrow(READ_ONLY)
+    },
+    TIMEOUT
+  )
+
+  test.each([
+    ['two statements', 'select 1; select 2', 'near ";"'],
+    ['a comment after a semicolon', 'select 1; -- why', 'near ";"'],
+    ['a writable CTE', 'with x as (select 1) delete from Invoices', 'near "delete"'],
+    [
+      'a table named like the time-limit refusal',
+      'select * from [database interrupt]',
+      'no such table'
+    ],
+    [
+      'a table named like the read-only refusal',
+      'select * from [only select statements are supported]',
+      'no such table'
+    ]
+  ])(
+    '%s gets the one-SELECT message with Grist’s own text',
+    async (_, sql, engineText) => {
+      const refusal = query({ sql })
+      await expect(refusal).rejects.toThrow(ONE_SELECT)
+      await expect(refusal).rejects.toThrow(engineText)
     },
     TIMEOUT
   )
 
   test(
-    'EXPLAIN — broken only by the endpoint wrapper — is answered locally',
+    'an unknown table gets the one-SELECT message, Grist’s text and the schema check',
     async () => {
-      const r = await query({ sql: 'EXPLAIN QUERY PLAN select * from Invoices' })
-      expect(r.via).toBe('local')
-      expect(r.note).toMatch(/select \* from/)
-      expect(r.rowCount).toBeGreaterThan(0)
-    },
-    TIMEOUT
-  )
-
-  test(
-    'a statement past the server SQL timeout completes locally',
-    async () => {
-      const r = await query({
-        sql: 'with recursive c(x) as (select 1 union all select x+1 from c where x < 20000000) select count(*) as n from c'
-      })
-      expect(r.via).toBe('local')
-      expect(r.note).toMatch(/GRIST_SQL_TIMEOUT_MSEC/)
-      expect(r.records).toEqual([{ n: 20000000 }])
-    },
-    TIMEOUT
-  )
-
-  test(
-    'a non-SELECT read shape the endpoint refuses outright is answered locally',
-    async () => {
-      const r = await query({ sql: 'values (1),(2)' })
-      expect(r.via).toBe('local')
-      expect(r.rowCount).toBe(2)
-    },
-    TIMEOUT
-  )
-
-  test(
-    'multi-statement input never reaches the local lane, even leading with PRAGMA',
-    async () => {
-      // SQLite would prepare only the first statement and drop the rest in
-      // silence, so this must be an error rather than a partial answer.
-      await expect(query({ sql: 'PRAGMA table_info(Invoices); select 1' })).rejects.toThrow(
-        /Send ONE statement/
+      await expect(query({ sql: 'select * from Nope' })).rejects.toThrow(
+        /no such table: Nope\. Check table and column ids against grist_get_schema/
       )
+    },
+    TIMEOUT
+  )
+
+  test(
+    'a statement past Grist’s time limit names the limit and how to narrow it',
+    async () => {
+      await expect(
+        query({
+          sql: 'with recursive c(x) as (select 1 union all select x+1 from c where x < 20000000) select count(*) as n from c'
+        })
+      ).rejects.toThrow(/database interrupt\. The limit is GRIST_SQL_TIMEOUT_MSEC.*records lane/s)
     },
     TIMEOUT
   )
 })
 
-describe('review locks — stringified where, literal-safe multi-statement check', () => {
+describe('review locks: stringified where', () => {
   test(
     'where accepts the JSON-encoded string form some clients send',
     async () => {
@@ -487,19 +560,6 @@ describe('review locks — stringified where, literal-safe multi-statement check
       await expect(query({ tableId: 'Invoices', where: 'Status = Overdue' })).rejects.toThrow(
         /JSON filter object/
       )
-    },
-    TIMEOUT
-  )
-
-  test(
-    'a semicolon inside a string literal is ONE statement, answered locally',
-    async () => {
-      // The engine refuses VALUES at the wrapper; the multi-statement check must not
-      // mistake the quoted semicolon for a second statement and block the fallback.
-      const r = await query({ sql: "values ('a; b')" })
-      expect(r.via).toBe('local')
-      expect(r.rowCount).toBe(1)
-      expect(Object.values(r.records[0] ?? {})).toContain('a; b')
     },
     TIMEOUT
   )

@@ -84,7 +84,7 @@ committed applies with no socket to roll them back on).
 
 Cores are MCP-free (take `GristEnv`, return a plain JSON report) — tests call them
 directly; only index.ts speaks MCP. WS is THE doc lane (one socket per tool call via
-`withDoc`); REST is the irreducible residue (home API, /sql, typed reads, download,
+`withDoc`); REST is the irreducible residue (home API, /sql, typed reads,
 fork DELETE). Every engine write in apply-spec goes through the session recorder —
 `lint:apply` enforces this.
 

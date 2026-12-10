@@ -70,7 +70,7 @@ export const SERVER_INSTRUCTIONS = `Grist is a relational spreadsheet: documents
 Typical flow:
 1. grist_get_workspaces — find the docId, or the workspaceId for grist_create_document (a blank document, or a copy of an existing one).
 2. grist_get_schema — read table/column ids and types before writing formulas, SQL or operations; add includePages for page/widget ids.
-3. grist_query — read data: tableId for a typed, filtered read of one table; sql for joins and aggregates across the document.
+3. grist_query — read data: tableId for a typed, filtered read of one table; sql for one read-only SELECT across the document (joins, aggregates), which Grist runs within its SQL time limit.
 4. grist_apply_spec — every change to a document: schema, records and pages in one ordered spec, applied as one undo bundle.
 
 Rules that save a round-trip:

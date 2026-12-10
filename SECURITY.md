@@ -15,11 +15,10 @@ model's sandbox**:
 - The key is held only by the MCP server process. It authenticates every call to
   Grist — the REST home API and the WebSocket engine channel alike. The model
   receives data, never the credential.
-- The server runs model-authored SQL only as read-only SELECT (`grist_query`,
-  against Grist's `/sql` endpoint or a temporary local copy that is downloaded
-  for the call and deleted afterwards), and model-authored Python formulas only
-  inside Grist's own sandboxed data engine, in the document, exactly as a human
-  author's formulas run. Treat a key with write access as equivalent to editor
+- The server never runs model-authored SQL itself: `grist_query` sends it to
+  Grist's `/sql` endpoint, which runs only a read-only SELECT. Model-authored
+  Python formulas run only inside Grist's own sandboxed data engine, in the
+  document, exactly as a human author's formulas run. Treat a key with write access as equivalent to editor
   access in the Grist UI.
 - Every other operation is *declared intent*: structured, schema-validated tool
   inputs, so injected document content cannot turn the server into a "confused

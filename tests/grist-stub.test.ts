@@ -114,11 +114,11 @@ describe('tool-specific error paths', () => {
     expect(t).toContain('The Grist server failed')
   })
 
-  test('sql lane: a 400 whose body is not JSON is surfaced as-is, never sent to the local lane', async () => {
+  test('sql lane: a 400 whose body is not JSON is surfaced as-is, not read as a refusal', async () => {
     answers.set(`/docs/${DOC}/sql`, { status: 400, body: '<html>bad gateway</html>' })
     const t = await text('grist_query', { docId: DOC, sql: 'select 1' })
     expect(t).toContain('→ 400')
-    expect(t).not.toContain('local copy')
+    expect(t).not.toContain('ONE SELECT')
   })
 
   test('records lane: an unknown typed-cell tag passes through verbatim', async () => {
@@ -158,9 +158,9 @@ describe('env + transport edges (pure)', () => {
   })
 
   test('ws: a connection failure is reported as one, not as a hang', async () => {
-    expect(WsConnection.connect({ baseUrl: 'http://127.0.0.1:1', apiKey: 'x' })).rejects.toThrow(
-      /WS connection error/
-    )
+    await expect(
+      WsConnection.connect({ baseUrl: 'http://127.0.0.1:1', apiKey: 'x' })
+    ).rejects.toThrow(/WS connection error/)
   }, 20_000)
 
   test('ws: a clientConnect timeout closes the socket and stops listening to its signal', async () => {

@@ -6,14 +6,18 @@
  * .claude/research/v6-probe-results.md):
  *
  *   openDoc(trunk) → fork() → openDoc(fork) → replay batches → fetchTable scan
- *   → getFormulaError per error cell → closeDoc(fork) → REST DELETE.
+ *   → getFormulaError per error group → closeDoc(fork) → REST DELETE.
  *
  * - A fork is a file copy plus one DB row: no workspace to choose, creator is
  *   auto-owner, formulas recompute normally, the trunk never sees the batches.
  * - The engine rejects forking a fork, so a fork docId is refused upfront.
  * - Error cells are self-describing (`['E', name, …]`), so the scan needs no
  *   schema — but the names are terse, and getFormulaError supplies the message
- *   and traceback. It runs sequentially: WS calls are metered per doc.
+ *   and traceback. There is no bulk form, so one finding is emitted per
+ *   (table, column, exception class) and the engine is asked ONCE per group,
+ *   for its lowest row: the traceback is identical across rows of one formula,
+ *   and a broken column on a 2000-row table must not cost 2000 round-trips or a
+ *   megabyte of report. The rest of the group is a count plus a row sample.
  * - Teardown order is load-bearing: closeDoc BEFORE the REST delete. Deleting a
  *   doc this socket still holds open hangs the socket.
  * - A `[Sandbox] …` throw mid-replay is a validation RESULT, not an outage: the
@@ -32,15 +36,19 @@ import type { GristEnv } from './env.js'
 import { rest } from './rest.js'
 import { type DocHandle, type TableDataAction, type UserAction, WsConnection } from './ws.js'
 
+/** One (table, column, exception class) group of errored cells. */
 export interface ValidationFinding {
   tableId: string
   colId: string
-  rowId: number
-  /** Exception class, straight off the `['E', name]` cell — always present. */
+  /** Exception class, straight off the `['E', name]` cells — always present. */
   name: string
-  /** Full message from getFormulaError; a note if the engine refused to explain. */
+  /** Full message from getFormulaError on the lowest errored row; a note if the engine refused to explain. */
   message: string
   traceback: string
+  /** Errored cells in this group — the whole column when every row is broken. */
+  count: number
+  /** Up to 10 errored row ids, ascending. A sample, not the full set, once count exceeds 10. */
+  rowIds: number[]
 }
 
 export interface ValidationResult {
@@ -83,7 +91,26 @@ async function explain(
   }
 }
 
-/** Explained error cells in one table, or null if the batches left no such table. */
+const SAMPLE_ROWS = 10
+
+/** Exception class → the rows it hit in one column, ascending, from the raw `['E', name]` cells alone. */
+function errorRowsByName(
+  rowIds: readonly number[],
+  values: readonly unknown[]
+): Map<string, number[]> {
+  const groups = new Map<string, number[]>()
+  for (const [i, cell] of values.entries()) {
+    if (!Array.isArray(cell) || cell[0] !== 'E') continue
+    const name = typeof cell[1] === 'string' ? cell[1] : 'Error'
+    const rows = groups.get(name) ?? []
+    rows.push(rowIds[i] as number)
+    groups.set(name, rows)
+  }
+  for (const rows of groups.values()) rows.sort((a, b) => a - b)
+  return groups
+}
+
+/** Explained error groups in one table, or null if the batches left no such table. */
 async function scanTable(doc: DocHandle, tableId: string): Promise<ValidationFinding[] | null> {
   let table: TableDataAction
   try {
@@ -94,15 +121,14 @@ async function scanTable(doc: DocHandle, tableId: string): Promise<ValidationFin
   const [, , rowIds, colValues] = table
   const findings: ValidationFinding[] = []
   for (const [colId, values] of Object.entries(colValues)) {
-    for (const [i, cell] of values.entries()) {
-      if (!Array.isArray(cell) || cell[0] !== 'E') continue
-      const rowId = rowIds[i] as number
+    for (const [name, rows] of errorRowsByName(rowIds as number[], values)) {
       findings.push({
         tableId,
         colId,
-        rowId,
-        name: typeof cell[1] === 'string' ? cell[1] : 'Error',
-        ...(await explain(doc, tableId, colId, rowId))
+        name,
+        ...(await explain(doc, tableId, colId, rows[0] as number)),
+        count: rows.length,
+        rowIds: rows.slice(0, SAMPLE_ROWS)
       })
     }
   }
@@ -111,7 +137,8 @@ async function scanTable(doc: DocHandle, tableId: string): Promise<ValidationFin
 
 /**
  * Dry-run `batches` (each one applyUserActions) on a fork of `docId` and report
- * every formula error they produce. The real document is never touched.
+ * every formula error they produce, grouped per (table, column, exception class).
+ * The real document is never touched.
  */
 export async function validateActions(
   env: GristEnv,

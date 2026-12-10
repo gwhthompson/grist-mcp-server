@@ -2,21 +2,29 @@
 
 This MCP server is tested against various Grist versions. The table below shows the tested compatibility range.
 
-**Note:** Grist has no documented API stability policy. This MCP uses graceful degradation to handle unknown column types and cell value encodings, so it should work with newer Grist versions even before they're formally tested.
+**Note:** Grist has no documented API stability policy. Every wire fact this
+server depends on (UserActions, cell encodings, meta tables, WebSocket Comm
+calls) is probed against a live Grist and locked as a regression test, so a
+breaking Grist change surfaces as a failing test rather than as silent
+misbehaviour.
 
 ## Compatibility Strategy
 
-- **Unknown column types**: Logged as warning, validation skipped (accepts any value)
-- **Unknown CellValue codes**: Logged as warning, raw value passed through
-- **API changes**: Weekly automated tests detect breaking changes
+- **Wire facts are tested, not assumed**: release notes are not a contract (see CONTRIBUTING.md).
+- **Unusable values are refused, not coerced**: a value Grist would silently store as AltText is rejected before the write, naming the column, the rule and the fix.
+- **One baseline, one drift check**: the test gate runs on one exact image (1.7.20, `GRIST_IMAGE` in `scripts/grist-docker.ts`). A weekly run of the full suite on `gristlabs/grist:latest` is the drift check and opens an issue on failure; the baseline moves only when that run fails or a newer Grist feature is needed.
 
 ## Tested Versions
 
 | Grist Version | Test Date | Status |
 |---------------|-----------|--------|
-| 1.7.17 | 2026-08-07 | ✅ Passed (pinned — full gate + wire probes) |
-| 1.7.14 | 2026-06-04 | ✅ Passed (all v6 wire facts originally probed here) |
-| 1.7.13 | 2026-06-04 | ✅ Passed (minimum supported) |
+| 1.7.23 | 2026-12-10 | ✅ Passed (full suite on `gristlabs/grist:latest`) |
+| 1.7.20 | 2026-10-06 | ✅ Passed (the gate baseline: full gate + wire probes; also `gristlabs/grist:latest` on this date) |
+| 1.7.18 | 2026-09-07 | ✅ Passed (full gate; the previous pin) |
+| 1.7.17 | 2026-09-07 | ✅ Passed (full gate + wire probes) |
+| 1.7.16 | 2026-09-07 | ✅ Passed (minimum supported — first release whose `AddEmptyRule` returns the rule column) |
+| 1.7.14 | 2026-06-04 | ✅ Passed on 3.0.0-era code (before conditional formatting) |
+| 1.7.13 | 2026-09-07 | ⚠️ 391/406 — conditional formatting fails (`AddEmptyRule` returns nothing before 1.7.16); everything else passes |
 
 ## Testing
 
@@ -31,14 +39,14 @@ docker run -d --name grist-test -p 8989:8484 \
   -e GRIST_DEFAULT_EMAIL=test@example.com \
   -e GRIST_SINGLE_ORG=example \
   -e GRIST_IN_SERVICE=true \
-  gristlabs/grist:1.7.17
+  gristlabs/grist:1.7.20
 
 # Get API key
 sleep 10
 API_KEY=$(curl -sf http://localhost:8989/api/profile/apiKey -H "x-boot-key: test_boot_key" | tr -d '"')
 
 # Run tests (a preset GRIST_URL is treated as an external instance — no Docker management)
-GRIST_API_KEY=$API_KEY GRIST_URL=http://localhost:8989 bun test tests
+GRIST_API_KEY=$API_KEY GRIST_URL=http://localhost:8989 bun test tests --timeout 30000
 
 # Cleanup
 docker rm -f grist-test

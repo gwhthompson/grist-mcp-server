@@ -8,6 +8,7 @@
  * This script reads the tool metadata and updates:
  * - package.json: description with tool count
  * - manifest.json: tools array, description with tool count
+ * - server.json: description with tool count + runtime note, listing icon
  * - README.md: intro line with tool count, tools table between markers
  *
  * Usage: bun scripts/generate.mjs
@@ -113,17 +114,35 @@ function updateReadme(tools) {
 }
 
 /**
- * Update server.json description with tool count (MCP Registry surface).
- * sync-version.mjs owns server.json's version; this owns its tool count so
- * neither the count nor the version can drift from the tools / package.json.
+ * Update server.json (MCP Registry surface): the description with tool count
+ * and the runtime requirement — a registry client that ignores runtimeHint
+ * and defaults to npx still needs Bun on PATH, so the listing says so — plus
+ * the listing icon. sync-version.mjs owns server.json's version; this owns
+ * the rest so nothing can drift from the tools / package.json.
  */
 function updateServerJson(tools) {
   const serverJsonPath = join(ROOT, 'server.json')
   if (!existsSync(serverJsonPath)) return
   const serverJson = JSON.parse(readFileSync(serverJsonPath, 'utf-8'))
-  serverJson.description = `${tools.length} tools for managing Grist documents with AI`
+  const description = `${tools.length} tools for managing Grist documents with AI. Runs on Bun >= 1.3 (bunx); .mcpb needs no runtime.`
+  // The 2025-12-11 registry schema caps description at 100 characters.
+  if (description.length > 100) {
+    throw new Error(`server.json description is ${description.length} chars; the registry allows 100`)
+  }
+  serverJson.description = description
+  // Registry icons must be absolute https URLs. Pin to this version's tag: the
+  // registry publish job runs only after the tag is pushed, the tagged commit
+  // carries icon.png (512x512 RGBA), and a tag URL never goes stale.
+  const { version } = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf-8'))
+  serverJson.icons = [
+    {
+      src: `https://raw.githubusercontent.com/gwhthompson/grist-mcp-server/v${version}/icon.png`,
+      mimeType: 'image/png',
+      sizes: ['512x512']
+    }
+  ]
   writeFileSync(serverJsonPath, JSON.stringify(serverJson, null, 2) + '\n')
-  console.log(`✓ Updated server.json description`)
+  console.log(`✓ Updated server.json description and icons`)
 }
 
 async function main() {

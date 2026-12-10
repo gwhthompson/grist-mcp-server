@@ -52,9 +52,11 @@ beforeAll(async () => {
 
 afterAll(async () => {
   // Cascade delete: a non-empty workspace delete removes its docs (probed on
-  // 1.7.14), so every doc these tests create goes with it.
+  // 1.7.14), so every doc these tests create goes with it. One round trip, but
+  // it removes ~10 documents, which outruns the 5s default hook timeout on a
+  // loaded CI runner.
   await deleteWorkspace(env, workspaceId)
-})
+}, 60_000)
 
 describe('success cases', () => {
   test('creates blank document with name and workspace', async () => {

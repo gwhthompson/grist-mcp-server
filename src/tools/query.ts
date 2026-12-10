@@ -45,6 +45,7 @@ import { rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { z } from 'zod'
+import { baseType, dateFilterValue, isoToEpochSeconds } from '../compile.js'
 import { type GristEnv, isCancelled, requestSignal } from '../env.js'
 import { RestError, rest } from '../rest.js'
 
@@ -101,7 +102,8 @@ export const QuerySchema = z.strictObject({
     .describe(
       'Records lane. Equality filter: column → value (or a list of acceptable values = IN). ' +
         'Omit for all rows. Compares against the STORED value, so filter a Ref column by row id, not by ' +
-        'its displayed text.'
+        'its displayed text. Date/DateTime columns accept an ISO date ("2026-01-31") or datetime ' +
+        '("2026-01-31T09:30:00Z") string, or the epoch-seconds number.'
     ),
   columns: z
     .array(z.string())
@@ -213,16 +215,57 @@ function isoDate(epochSeconds: number): string {
 }
 
 /**
- * Query string for the typed read. The endpoint has no offset, so we over-fetch
- * offset+limit+1 rows: the one row past the page is what tells us more exist.
+ * The typed read hands Date/DateTime cells back as ISO strings, so a caller will
+ * naturally filter by the string it just saw — and the filter compares against the
+ * STORED epoch seconds, where that string silently matches nothing. When a filter
+ * value reads as a date (the conversion shared with apply-spec's update_where, so
+ * the two lanes cannot disagree), one extra call reads the table's column types and
+ * converts it for Date/DateTime columns ONLY (a Text column keeps its string). A
+ * filter with no such value stays at the lane's single HTTP call.
  */
-function recordsSearchParams(params: RecordsParams, fetchLimit: number): URLSearchParams {
+async function encodeDateFilters(
+  env: GristEnv,
+  docId: string,
+  tableId: string,
+  filter: Record<string, unknown[]>
+): Promise<Record<string, unknown[]>> {
+  const asEpoch = (value: unknown): number | null =>
+    typeof value === 'string' ? isoToEpochSeconds(value) : null
+  if (!Object.values(filter).some((values) => values.some((v) => asEpoch(v) !== null))) {
+    return filter
+  }
+
+  const { columns } = await rest<{ columns: Array<{ id: string; fields: { type: string } }> }>(
+    env,
+    'GET',
+    `/docs/${docId}/tables/${tableId}/columns`
+  )
+  const bases = new Map(columns.map((col) => [col.id, baseType(col.fields.type)]))
+  const encoded: Record<string, unknown[]> = {}
+  for (const [col, values] of Object.entries(filter)) {
+    const base = bases.get(col)
+    encoded[col] =
+      base === 'Date' || base === 'DateTime'
+        ? values.map((v) => dateFilterValue(col, v, base))
+        : values
+  }
+  return encoded
+}
+
+/** Query string for the typed read: cell format, the over-fetch limit, the (date-converted) filter, the sort. */
+async function recordsSearchParams(
+  env: GristEnv,
+  docId: string,
+  tableId: string,
+  params: RecordsParams,
+  fetchLimit: number
+): Promise<URLSearchParams> {
   const search = new URLSearchParams({ cellFormat: 'typed', limit: String(fetchLimit) })
   const { where, sort } = params
   if (where && Object.keys(where).length > 0) {
     const filter: Record<string, unknown[]> = {}
     for (const [col, val] of Object.entries(where)) filter[col] = Array.isArray(val) ? val : [val]
-    search.set('filter', JSON.stringify(filter))
+    search.set('filter', JSON.stringify(await encodeDateFilters(env, docId, tableId, filter)))
   }
   if (sort && sort.length > 0) search.set('sort', sort.join(','))
   return search
@@ -237,7 +280,15 @@ async function runRecordsLane(
   const { where, columns, limit = DEFAULT_LIMIT, offset = 0 } = params
   const cappedLimit = Math.min(Math.max(Math.trunc(limit), 1), MAX_LIMIT)
   const safeOffset = Math.max(Math.trunc(offset), 0)
-  const search = recordsSearchParams(params, safeOffset + cappedLimit + 1)
+  // The endpoint has no offset, so we over-fetch offset+limit+1 rows: the one row
+  // past the page is what tells us more exist.
+  const search = await recordsSearchParams(
+    env,
+    docId,
+    tableId,
+    params,
+    safeOffset + cappedLimit + 1
+  )
 
   const response = await rest<{ records: TypedRecord[] }>(
     env,
@@ -261,8 +312,10 @@ async function runRecordsLane(
   const emptyFilterHint =
     records.length === 0 && where && Object.keys(where).length > 0
       ? 'No rows matched. `where` compares against the STORED value, not the displayed one: filter a ' +
-        'Ref column by row id (not by the text it shows), and a Numeric column by a number (not a ' +
-        'numeric string). Check ids and types with grist_get_schema.'
+        'Ref column by row id (not by the text it shows), a Numeric column by a number (not a ' +
+        'numeric string), and a Date/DateTime column by an ISO date ("2026-01-31") or datetime ' +
+        '("2026-01-31T09:30:00Z") string or the epoch-seconds number. Check ids and types with ' +
+        'grist_get_schema.'
       : undefined
 
   return {
@@ -365,8 +418,10 @@ async function runLocalSql(
   }
   const bytes = new Uint8Array(await res.arrayBuffer())
 
+  // Owner-only: this is the whole document, and tmpdir is shared on a multi-user host.
+  // The default mode would leave it world-readable for the lifetime of the query.
   const path = join(tmpdir(), `grist-query-${docId}-${randomUUID()}.grist`)
-  await writeFile(path, bytes)
+  await writeFile(path, bytes, { mode: 0o600 })
   try {
     const db = new Database(path, { readonly: true })
     try {

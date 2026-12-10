@@ -141,10 +141,11 @@ fork DELETE). Every engine write in apply-spec goes through the session recorder
 
 | Pattern | Example | Why |
 |---------|---------|-----|
-| Branded types | `src/schemas/common.ts:107-138` | Compile-time safety, zero runtime cost |
-| Fluent builders | `src/tools/utils/next-steps.ts:25-114` | Replaces if-spaghetti with chainable methods |
-| Specialized factories | `src/tools/factory/define-tool.ts:100-150` | Not mega-factories; better type inference |
-| Discriminated unions | `src/tools/manage-records.ts:50-126` | Type-safe action handling |
+| Discriminated unions | `Operation` in `src/compile.ts` | One `op` tag per operation; the compiler checks every `switch` is exhaustive |
+| Schema-derived types | `QueryOutput = z.infer<typeof QueryOutputSchema>` in `src/tools/query.ts` | The report type and the advertised `outputSchema` cannot drift apart |
+| Scoped resources | `withDoc` in `src/ws.ts` | One socket per tool call, closed in `finally`, so no caller can leak one |
+| One chokepoint, enforced | the session recorder in `src/tools/apply-spec.ts`, checked by `scripts/check-apply-chokepoint.sh` | Every engine write joins the undo bundle because there is only one place to write from |
+| Pure before the wire | `compileOps` in `src/compile.ts` | Refusals happen in milliseconds, in tests that need no Docker |
 
 ### Pre-Commit Checklist
 

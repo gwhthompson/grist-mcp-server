@@ -3,8 +3,9 @@
  * canned statuses and bodies, with the real server driven in-process over the
  * in-memory transport. Covers the status hints the MCP layer adds, the REST
  * error path, the document tool's non-404 rethrow, the SQL lane's non-JSON
- * refusal, and the typed-cell decoder's unknown-tag passthrough — none of which
- * a healthy Docker Grist can be made to produce. No Docker.
+ * refusal, the typed-cell decoder's unknown-tag passthrough, and the WS lane's
+ * cleanup after a clientConnect timeout — none of which a healthy Docker Grist
+ * can be made to produce. No Docker.
  */
 
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
@@ -15,6 +16,8 @@ import { WsConnection } from '../src/ws.js'
 
 /** Per-path canned answers; a test sets what it needs. */
 const answers = new Map<string, { status: number; body: string }>()
+/** The stub accepts WS upgrades but never sends clientConnect; this fires when a client closes. */
+let onWsClose = (): void => {}
 
 let stub: ReturnType<typeof Bun.serve>
 let client: Client
@@ -23,13 +26,22 @@ const savedEnv = { url: process.env.GRIST_URL, key: process.env.GRIST_API_KEY }
 beforeAll(async () => {
   stub = Bun.serve({
     port: 0,
-    fetch(req) {
+    fetch(req, server) {
+      if (server.upgrade(req, { data: undefined })) return
       const path = new URL(req.url).pathname.replace(/^\/api/, '')
       const hit = answers.get(path) ?? { status: 599, body: `no stub for ${path}` }
       return new Response(hit.body, {
         status: hit.status,
         headers: { 'content-type': 'application/json' }
       })
+    },
+    websocket: {
+      message() {
+        // silent: the handshake never completes
+      },
+      close() {
+        onWsClose()
+      }
     }
   })
   process.env.GRIST_URL = `http://127.0.0.1:${stub.port}`
@@ -150,4 +162,18 @@ describe('env + transport edges (pure)', () => {
       /WS connection error/
     )
   }, 20_000)
+
+  test('ws: a clientConnect timeout closes the socket and stops listening to its signal', async () => {
+    const ac = new AbortController()
+    const closed = new Promise<void>((resolve) => {
+      onWsClose = resolve
+    })
+    const env = { baseUrl: `http://127.0.0.1:${stub.port}`, apiKey: 'x', signal: ac.signal }
+    await expect(WsConnection.connect(env, 200)).rejects.toThrow(/clientConnect timeout/)
+    // The upgrade was accepted and the server stayed silent: the failed connect must
+    // close its own socket (one leaked per tool call would pile up in the stdio server)…
+    await closed
+    // …and drop its abort listener, so a later cancel has nothing left to touch.
+    expect(() => ac.abort()).not.toThrow()
+  }, 2_000)
 })

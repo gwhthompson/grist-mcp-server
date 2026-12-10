@@ -35,6 +35,7 @@
  *   between its new neighbours.
  */
 
+import { baseType, isoToEpochSeconds } from '../compile.js'
 import {
   type ApplyResult,
   type CellValue,
@@ -714,30 +715,26 @@ function fieldActions(
   const actions: UserAction[] = []
   const gone = current.filter((f) => !wanted.includes(Number(f.colRef))).map((f) => f.id)
   if (gone.length > 0) actions.push(['BulkRemoveRecord', '_grist_Views_section_field', gone])
+  // parentPos is a PositionNumber, not an index: the engine bisects the requested value into the
+  // DOC-WIDE sorted positions of every field and stores a value between the neighbours it finds,
+  // so a value only lands where it says when it is above everything stored. Every field is
+  // therefore re-placed above the document's highest position, one action per field in
+  // `columns` order — each appends to the end as the engine sees it at that moment.
+  const base = Math.max(0, ...live.fields.map((f) => Number(f.parentPos))) + 1
   const byCol = new Map(current.map((f) => [Number(f.colRef), f.id]))
-  const keptIds: number[] = []
-  const keptPos: number[] = []
   for (const [pos, colRef] of wanted.entries()) {
     const fieldId = byCol.get(colRef)
-    if (fieldId === undefined) {
-      actions.push([
-        'AddRecord',
-        '_grist_Views_section_field',
-        null,
-        { parentId: section.id, colRef, parentPos: pos }
-      ])
-    } else {
-      keptIds.push(fieldId)
-      keptPos.push(pos)
-    }
+    actions.push(
+      fieldId === undefined
+        ? [
+            'AddRecord',
+            '_grist_Views_section_field',
+            null,
+            { parentId: section.id, colRef, parentPos: base + pos }
+          ]
+        : ['UpdateRecord', '_grist_Views_section_field', fieldId, { parentPos: base + pos }]
+    )
   }
-  if (keptIds.length > 0)
-    actions.push([
-      'BulkUpdateRecord',
-      '_grist_Views_section_field',
-      keptIds,
-      { parentPos: keptPos }
-    ])
   return actions
 }
 
@@ -768,16 +765,6 @@ function sortSpec(
   return JSON.stringify(entries)
 }
 
-/** Filter values compare against STORED cells: ISO dates become the epoch seconds a Date column holds. */
-function filterValue(value: unknown, colType: string): unknown {
-  const base = colType.split(':')[0]
-  if ((base === 'Date' || base === 'DateTime') && typeof value === 'string') {
-    const ms = Date.parse(value)
-    if (!Number.isNaN(ms)) return ms / 1000
-  }
-  return value
-}
-
 /** The `_grist_Filters` rows a widget wants, as {colRef, filter JSON, pinned}. */
 function filterRows(
   opName: string,
@@ -802,11 +789,24 @@ function filterRows(
       throw new Error(
         `${opName}: widget ${index} filter on "${f.colId}" sets both included and excluded — pick one.`
       )
+    const base = baseType(type)
+    const stored = (value: unknown): unknown => {
+      if ((base !== 'Date' && base !== 'DateTime') || typeof value !== 'string') return value
+      const seconds = isoToEpochSeconds(value)
+      if (seconds === null)
+        throw new Error(
+          `${opName}: widget ${index} filter on "${f.colId}" (${base}) received the string ` +
+            `${JSON.stringify(value)}, which is not an ISO date. The filter compares against the ` +
+            'stored epoch seconds, so this value would never match. Use an ISO date like ' +
+            '"2026-01-31" or epoch seconds.'
+        )
+      return seconds
+    }
     const spec: Record<string, unknown> = {}
-    if (f.included !== undefined) spec.included = f.included.map((v) => filterValue(v, type))
-    if (f.excluded !== undefined) spec.excluded = f.excluded.map((v) => filterValue(v, type))
-    if (f.min !== undefined) spec.min = filterValue(f.min, type)
-    if (f.max !== undefined) spec.max = filterValue(f.max, type)
+    if (f.included !== undefined) spec.included = f.included.map(stored)
+    if (f.excluded !== undefined) spec.excluded = f.excluded.map(stored)
+    if (f.min !== undefined) spec.min = stored(f.min)
+    if (f.max !== undefined) spec.max = stored(f.max)
     return { colRef: column.id, filter: JSON.stringify(spec), pinned: f.pinned ?? true }
   })
 }

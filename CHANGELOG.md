@@ -5,9 +5,29 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [3.1.0] - 2026-09-02
+## [3.1.0] - 2026-09-04
+
+The first 3.x release. 3.0.0 was built but never published, so this release carries every breaking
+change since 2.0.34 — read **Breaking (since 2.x)** below before upgrading.
 
 The document-design release: everything a sophisticated Grist document needs beyond tables and records, each capability probed live on Grist 1.7.17 and verified in the rendered UI.
+
+### Breaking (since 2.x)
+
+- **Runtime is Bun ≥ 1.3.** The npm package runs with `bunx grist-mcp-server`; launching it under Node exits with an explanation. Claude Desktop users need no runtime at all: each release ships a self-contained binary and a `.mcpb` per platform (macOS arm64/x64, Linux x64, Windows x64).
+- **Five tools replace the eleven of 2.x:** `grist_get_workspaces`, `grist_create_document`, `grist_get_schema`, `grist_query` and `grist_apply_spec`. Records, schema, pages and SQL are all reached through the last two; `grist_help` is gone because each tool now carries its own documentation and schema.
+- **Webhooks are gone.** `grist_manage_webhooks` (list / create / update / delete / clear_queue), its `isReadyColumn` and `eventTypes` surface and its usage reporting have no 3.x replacement. Manage webhooks in the Grist UI, or stay on 2.0.34.
+- **`grist_get_documents` is gone.** `grist_get_workspaces` lists each workspace's documents as `{docId, name}`; per-document `access`, `url`, `isPinned`, `public` and timestamps are no longer returned, and there is no lookup by docId.
+- **`response_format` (`json` / `markdown` / `concise`) is gone** from every tool. Results are always JSON, published as `structuredContent` and as the same JSON in text.
+- **Table-level `detail_level` (`names` / `columns` / `full_schema`) is gone.** `grist_get_schema` takes the booleans `includeColumns` and `includePages` instead. The workspace-level setting on `grist_get_workspaces` remains, renamed `detailLevel` (next bullet).
+- **`grist_get_workspaces` parameters are camelCase:** `name_contains` is now `nameContains` and `detail_level` is now `detailLevel`, matching every other input key on the surface.
+- **Progressive disclosure is gone.** 2.x advertised trimmed schemas (~5 KB) and pointed at `grist_help`; 3.x advertises complete input *and* output schemas, so `tools/list` is now ~64 KB. Clients on the 2026-07-28 revision receive a one-hour private cache hint for it.
+- `GRIST_URL` is the canonical environment variable (`GRIST_BASE_URL` is still accepted). Every other 2.x setting is removed and now does nothing: all `GRIST_MCP_*` variables (`DEBUG_MODE`, `ENABLE_METRICS`, `METRICS_INTERVAL`, `STRICT_MODE`, `LOG_LEVEL`, `LOG_PRETTY`, `LOG_TOOL_CALLS`, `LOG_TOOL_PARAMS`), `DEBUG_MCP_PARAMS`, and the `NODE_ENV` branches. The server reads exactly two variables.
+- Requires Grist Core 1.7.16 or newer (the test gate runs on 1.7.20 and the full suite also passes on 1.7.23). Conditional formatting depends on the rule column `AddEmptyRule` returns from 1.7.16; everything else also runs on 1.7.13.
+
+### Security
+
+- The npm tarball is now an explicit `files` whitelist (`dist`, `README.md`, `LICENSE`, `NOTICE`, `CHANGELOG.md`). The 2.0.33 tarball shipped a stray `.env` ([#5](https://github.com/gwhthompson/grist-mcp-server/issues/5)); 2.0.33 has been removed from npm and 2.0.34 replaces it on the 2.x line.
 
 ### Added
 
@@ -26,22 +46,37 @@ The document-design release: everything a sophisticated Grist document needs bey
 - A same-table card link was refused with advice to add a self-referencing Ref column; it now just works.
 - `description` on `add_table` / `add_column` was silently dropped by the engine's `AddColumn`; it is now written as a follow-up `ModifyColumn` against the resolved column id.
 - `visibleCol` on `modify_column` no longer requires restating `type`.
+- **Widget `columns` order** was wrong whenever a field had to be added to a widget (mixed `parentPos` scales — every chart with three or more axes). The declared order is now the stored order.
+- **`add_table` / `add_column` on an existing id is refused at compile time**, so a retried spec is safe. Previously the engine renamed the newcomer (`People` → `People2`) and later ops in the same spec wrote into the original table — and `mode:"validate"` passed it.
+- **Writes into formula columns are refused** with an actionable message that names the column.
+- The `undoToken` is no longer lost when the closing step of the undo bundle fails after the spec has committed.
+- A zero-action apply no longer returns an empty `undoToken`.
+- **A refused undo says that nothing was reverted.** Undoing a token twice, or after a row or table it touches has changed, used to read as "nothing further to undo" even when the token's changes were still on the document; the message now says the call reverted nothing and how to check.
+- The stock `Table1` is never dropped when doing so would leave the document with no tables.
+- Conditional-formatting styles (`rulesOptions`) survive a `modify_column` type change.
+- A WebSocket that never completes its handshake is closed instead of leaked.
+- The local document copy used by `grist_query`'s SQL fallback is written with mode 0600.
+- Non-`Error` throws (a thrown string or object) are described in the failure result.
+- The Bun refusal now actually runs under Node: `node dist/bin.js` exits with the explanation instead of dying in module resolution.
+- Failure messages no longer end in a doubled period.
+- **Date filters accept ISO strings only, and only dates that exist.** `"01/31/2026"` used to be read as a date and `"2026-02-29"` rolled over to 1 March, so `update_where` / `delete_where` could touch rows the caller never named. Both are now refused with the accepted forms. A `set_page` / `create_page` filter on a Date column refuses a non-ISO string instead of storing a filter that matches nothing, and a `grist_query` IN list refuses a non-ISO member instead of dropping it.
+- **`rename_table` / `rename_column` onto an existing id is refused at compile time.** Previously the engine stored the rename under a suffixed id (`People` became `People2`), later ops in the same spec wrote into the original, and `mode:"validate"` passed it.
+- The server instructions and README said every apply returns an `undoToken`; only an apply that commits does.
 
 ### Changed
 
 - After each applied segment the orchestrator re-reads the schema from the engine instead of projecting it, so a later op in the same spec merges over exactly what is stored (including the rule styles just written and any collision-suffixed ids).
 - `mode:"validate"` reports how many post-write wirings (rules, trigger settings, reverse columns) the fork replay could not exercise.
+- Date / DateTime `where` values accept ISO date and datetime strings (converted to the stored epoch seconds) in `update_where`, `delete_where` and `grist_query`.
+- `mode:"validate"` groups formula errors per column, each with a `count` and sample `rowIds`, so the report stays bounded on large tables (shape change: the per-error `rowId` is gone).
+- `grist_get_schema includePages` describes each widget in `set_page`'s own vocabulary — `linkTo` as a widget index, a summary widget's source `tableId` plus `groupBy` — so a page reads back ready to re-declare (`linkedTo` and `summarySourceTable` are gone).
+- The server instructions state that there is no delete-document tool.
 
 ## [3.0.0] - 2026-09-01
 
+Built but never published; its breaking changes are restated under 3.1.0.
+
 A clean-slate rebuild on Grist's own engine channel, packaged as a modern MCP server.
-
-### Breaking
-
-- **Runtime is Bun ≥ 1.3.** The npm package runs with `bunx grist-mcp-server`; launching it under Node exits with an explanation. Claude Desktop users need no runtime at all: each release ships a self-contained binary and a `.mcpb` per platform (macOS arm64/x64, Linux x64, Windows x64).
-- **Five tools replace the eleven of 2.x:** `grist_get_workspaces`, `grist_create_document`, `grist_get_schema`, `grist_query` and `grist_apply_spec`. Records, schema, pages and SQL are all reached through the last two; `grist_help` is gone because each tool now carries its own documentation and schema.
-- `GRIST_URL` is the canonical environment variable (`GRIST_BASE_URL` is still accepted). The 2.x `GRIST_MCP_DEBUG_MODE` / `GRIST_MCP_ENABLE_METRICS` settings are removed.
-- Requires Grist Core 1.7.13 or newer (tested and pinned on 1.7.17).
 
 ### Added
 
@@ -54,7 +89,7 @@ A clean-slate rebuild on Grist's own engine channel, packaged as a modern MCP se
 
 ### Changed
 
-- Built on the MCP TypeScript SDK v2 (`@modelcontextprotocol/server` 2.0). The stdio entry serves both the 2025-era protocol (`initialize`) and the 2026-07-28 revision (`server/discover`, per-request envelopes, cache hints for `tools/list`) from the same server.
+- Built on the MCP TypeScript SDK v2 (`@modelcontextprotocol/server` 2.0; 3.1.0 ships on 2.5.0). The stdio entry serves both the 2025-era protocol (`initialize`) and the 2026-07-28 revision (`server/discover`, per-request envelopes, cache hints for `tools/list`) from the same server.
 - All document work rides one WebSocket per tool call (`openDoc` → work → close); REST is used only where the engine channel has no equivalent (home API, `/sql`, typed reads, download, fork deletion).
 - Test suite runs under `bun test` against a Docker Grist pinned to the tag every wire fact was probed on; the MCP layer is covered by an in-memory protocol suite, a real stdio suite, and an end-to-end CRM scenario driven through the stdio server.
 

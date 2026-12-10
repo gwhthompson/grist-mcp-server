@@ -1,12 +1,10 @@
 grist-mcp-server
-Copyright 2025 George Thompson
+Copyright 2025-2026 George Thompson
 
-This product bundles source code from grist-core, developed by Grist Labs Inc.
+This product contains code derived from grist-core, developed by Grist Labs Inc.
 (https://github.com/gristlabs/grist-core), licensed under the Apache License,
 Version 2.0. See LICENSE for the full license text.
 
-The following files under src/vendor/grist-core/ are copied from or derived
-from grist-core and remain under that project's Apache-2.0 license:
-
-  ApiError.ts, DocActions.ts, DocApiTypes.ts, GristData.ts, gristTypes.ts,
-  objtypes.ts, roles.ts, schema.ts, TableOperations.ts, formula_prompt.py
+The column-type mapping in src/tools/get-schema.ts is ported from grist-core's
+`formula_prompt.column_type`; the upsert match semantics in
+src/tools/apply-spec.ts are derived from grist-core's `TableOperationsImpl`.

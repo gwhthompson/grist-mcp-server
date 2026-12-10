@@ -25,9 +25,10 @@
  *   the openDoc meta tables). compileOps PROJECTS schema ops onto a private copy
  *   as it walks, so `add_table T` followed by `add_records T` in one spec
  *   type-checks against the table the spec is about to create. The projection
- *   assumes the engine keeps the requested ids; if the engine collision-suffixes
- *   (People → People2) a later data op in the same spec targets the requested id
- *   and fails at the wire — same failure mode as v5's per-op fresh reads.
+ *   holds only if the engine keeps the requested ids, and the engine does NOT
+ *   fail a collision: it suffixes (People → People2) and reports success, so a
+ *   later data op in the same spec would write into the ORIGINAL People. That is
+ *   why an add_table / add_column whose id already exists is refused at compile.
  *
  * - What deliberately stays OUT: matched-row resolution for update_where /
  *   delete_where (their inputs carry pre-resolved `matchedRowIds`), and the
@@ -125,10 +126,16 @@ export type Operation =
   | { op: 'update_where'; tableId: string; matchedRowIds: number[]; set: RecordFields }
   | { op: 'delete_where'; tableId: string; matchedRowIds: number[] }
 
-/** What the compiler knows about one live column: its type, and its stored widgetOptions JSON. */
+/**
+ * What the compiler knows about one live column: its type, its stored widgetOptions JSON, and —
+ * when the caller supplies them — whether it is a formula column and what its formula is. The
+ * formula-write guard is conditional on the two optional fields being present.
+ */
 export interface ColumnInfo {
   type: string
   widgetOptions?: string
+  isFormula?: boolean
+  formula?: string
 }
 /** colId → ColumnInfo, for one table. */
 export type TableColumns = ReadonlyMap<string, ColumnInfo>
@@ -158,7 +165,7 @@ const INT32_MAX = 2 ** 31
 const DIGIT_RE = /[0-9]/
 
 /** `Ref:People` → `Ref`; `DateTime:UTC` → `DateTime`. */
-function baseType(columnType: string): string {
+export function baseType(columnType: string): string {
   return columnType.split(':')[0] ?? columnType
 }
 
@@ -273,6 +280,47 @@ function coerceGuard(
   else if (base === 'RefList') rejectRefList(colId, value, columnType, context)
 }
 
+const ISO_RE =
+  /^(\d{4}-\d{2}-\d{2})(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?)?$/i
+
+/**
+ * The epoch seconds a Date/DateTime cell STORES for an ISO string, or null when the string is not
+ * one. `YYYY-MM-DD` is UTC midnight (what a Date column holds); a datetime with a zone is its
+ * instant; a ZONE-LESS datetime is read as UTC — the zone the typed read emits — never as the
+ * server's local time, which bare Date.parse would use and which differs per deployment. ISO only,
+ * and the calendar date must exist: Date.parse alone reads "01/31/2026" and rolls "2026-02-29"
+ * over to 1 March. Shared by every filter lane (update_where / delete_where, grist_query's
+ * records lane, set_page filters) so they can never disagree on what a filter value means.
+ */
+export function isoToEpochSeconds(value: string): number | null {
+  const m = ISO_RE.exec(value)
+  if (!m) return null
+  const ms = Date.parse(value.length > 10 && !m[2] ? `${value}Z` : value)
+  const real =
+    !Number.isNaN(ms) && new Date(`${m[1]}T00:00Z`).toISOString().startsWith(m[1] as string)
+  return real ? ms / 1000 : null
+}
+
+/**
+ * Filter context only: the records filter compares against the STORED number, so an ISO string is
+ * converted to it and a string no parser can date is rejected. On the WRITE path the engine's own
+ * parser (parseStrings) handles strings, so this never runs there.
+ */
+export function dateFilterValue(colId: string, value: unknown, base: string): unknown {
+  if (typeof value !== 'string') return value
+  const seconds = isoToEpochSeconds(value)
+  if (seconds === null) {
+    throw new Error(
+      `Column "${colId}" has type ${base} but received the string ${JSON.stringify(value)}, which ` +
+        `is not an ISO date. A ${base} column stores epoch seconds and the filter compares against ` +
+        'them, so this value can never match. Fix: filter by an ISO date like "2026-01-31"' +
+        `${base === 'DateTime' ? ' or "2026-01-31T09:00:00Z"' : ''}, by epoch seconds, or by null ` +
+        'to match empty cells.'
+    )
+  }
+  return seconds
+}
+
 /**
  * Reject a value that is already in Grist's wire form. On a list column only `["L",…]` is a
  * mistake (double-encoding) — every other leading letter is legitimate choice data. On any
@@ -324,32 +372,49 @@ function tableColumns(schema: DocSchema, tableId: string): TableColumns {
   return cols
 }
 
-/** Resolve a column's type, THROWING on an unknown id rather than defaulting to Text (a typo'd
+/** The columns a caller may name: never manualSort, never a gristHelper_ (display/rule) column. */
+const isUserColumn = (colId: string) => colId !== 'manualSort' && !colId.startsWith('gristHelper_')
+
+/** Resolve a column, THROWING on an unknown id rather than defaulting to Text (a typo'd
  *  column otherwise writes to nothing, or — on the filter path — silently 0-matches). */
-function columnTypeOf(cols: TableColumns, colId: string, tableId: string): string {
-  const type = cols.get(colId)?.type
-  if (type === undefined) {
+function columnOf(cols: TableColumns, colId: string, tableId: string): ColumnInfo {
+  const info = cols.get(colId)
+  if (info === undefined) {
     throw new Error(
       `Column "${colId}" does not exist in table "${tableId}". Known columns: ` +
-        `${[...cols.keys()].join(', ') || '(none)'}. Column ids are case-sensitive — check them ` +
-        'with grist_get_schema.'
+        `${[...cols.keys()].filter(isUserColumn).join(', ') || '(none)'}. Column ids are ` +
+        'case-sensitive — check them with grist_get_schema.'
     )
   }
-  return type
+  return info
 }
 
-/** Validate + wire-encode every field of one record against its column's type. */
+/**
+ * Validate + wire-encode every field of one record against its column's type. `role` is what the
+ * values are for: a 'write' into a formula column is refused up front (the engine's own refusal is
+ * the raw `Can't save value to formula column X`), while upsert's 'match' keys only select rows,
+ * which the engine allows on any column (useractions.py `require_add_keys`, v1.7.17). An EMPTY
+ * formula column (isFormula, formula "") accepts data — the engine converts it — so it passes.
+ */
 function encodeFields(
   fields: RecordFields,
   cols: TableColumns,
-  tableId: string
+  tableId: string,
+  role: 'write' | 'match' = 'write'
 ): Record<string, CellValue> {
   const out: Record<string, CellValue> = {}
   for (const [colId, value] of Object.entries(fields)) {
-    const type = columnTypeOf(cols, colId, tableId)
-    const base = baseType(type)
+    const column = columnOf(cols, colId, tableId)
+    if (role === 'write' && column.isFormula === true && column.formula) {
+      throw new Error(
+        `Column "${tableId}.${colId}" is a formula column (= ${column.formula}): its values are ` +
+          `computed, not stored, so Grist refuses the write. Fix: drop "${colId}" from the record, ` +
+          'or first modify_column with isFormula:false to turn it into a data column.'
+      )
+    }
+    const base = baseType(column.type)
     assertNotWireValue(colId, value, base)
-    coerceGuard(colId, value, type, 'write')
+    coerceGuard(colId, value, column.type, 'write')
     out[colId] = encodeCell(value, base)
   }
   return out
@@ -370,11 +435,14 @@ export function encodeFilter(
   const cols = tableColumns(schema, tableId)
   const filter: Record<string, CellValue[]> = {}
   for (const [colId, raw] of Object.entries(where)) {
-    const type = columnTypeOf(cols, colId, tableId)
+    const { type } = columnOf(cols, colId, tableId)
+    const base = baseType(type)
     const values = Array.isArray(raw) ? raw : [raw]
     filter[colId] = values.map((value) => {
       coerceGuard(colId, value, type, 'filter')
-      return encodeCell(value, baseType(type))
+      const stored =
+        base === 'Date' || base === 'DateTime' ? dateFilterValue(colId, value, base) : value
+      return encodeCell(stored, base)
     })
   }
   return filter
@@ -630,7 +698,7 @@ function assertVisibleColType(spec: Partial<ColumnSpec>, colId: string, schema: 
     )
   }
   if (!targetCols.has(spec.visibleCol)) {
-    const available = [...targetCols.keys()].filter((c) => c !== 'manualSort')
+    const available = [...targetCols.keys()].filter(isUserColumn)
     throw new Error(
       `Column "${colId}": visibleCol "${spec.visibleCol}" is not a column of "${target}". ` +
         `Available columns: ${available.join(', ')}.`
@@ -663,9 +731,17 @@ function colInfo(
   if (spec.isFormula !== undefined) info.isFormula = spec.isFormula
   else if (spec.formula) info.isFormula = true
   // A change of base type (Numeric → Text) makes the stored options meaningless, so it starts
-  // clean — exactly what the Grist UI does. Same type (or no type) merges.
+  // clean — exactly what the Grist UI does. Same type (or no type) merges. The one key that
+  // survives the reset is rulesOptions: the conditional-formatting STYLES, index-aligned with the
+  // column's `rules` RefList, which the type change leaves in place. Dropping them leaves rules
+  // that evaluate and paint nothing (live-proven on 1.7.17).
   const keepsType = spec.type === undefined || baseType(spec.type) === baseType(current?.type ?? '')
-  const base = current && keepsType ? parseWidgetOptions(current.widgetOptions) : {}
+  const stored = current ? parseWidgetOptions(current.widgetOptions) : {}
+  const base = keepsType
+    ? stored
+    : stored.rulesOptions !== undefined
+      ? { rulesOptions: stored.rulesOptions }
+      : {}
   const options = widgetOptionsJson(spec.widgetOptions, spec.choices, colId, base)
   if (options !== undefined) info.widgetOptions = options
   return info
@@ -775,7 +851,7 @@ function emitUpsert(op: Extract<Operation, { op: 'upsert_records' }>, cols: Tabl
   }
   const groups = groupUpsert(
     op.records.map((r) => ({
-      require: encodeFields(r.require, cols, op.tableId),
+      require: encodeFields(r.require, cols, op.tableId, 'match'),
       fields: encodeFields(r.fields, cols, op.tableId)
     })),
     `upsert_records ${op.tableId}`
@@ -831,45 +907,157 @@ function emitData(op: DataOperation, schema: DocSchema): UserAction[] {
 // Schema projection + batching
 // ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * The compiler's view of a column this spec creates: the DSL's type default (Text for data, Any
+ * for a formula column) and its formula-ness, so a later write into it in the same spec is judged
+ * exactly as a write into a live column would be.
+ */
+function projectedColumn(c: ColumnSpec): ColumnInfo {
+  return {
+    type: c.type ?? (c.formula && c.isFormula !== false ? 'Any' : 'Text'),
+    isFormula: c.isFormula ?? Boolean(c.formula),
+    formula: c.formula ?? ''
+  }
+}
+
+/** The one line of the collision refusals that is the same whichever id collided. */
+const RETRY_HINT =
+  'Fix: if this spec is a retry, the previous apply already succeeded — continue from the ' +
+  'current state or revert it with its undoToken; otherwise '
+
+/**
+ * The existing id `wanted` would collide with, or undefined. The engine's uniqueness test is
+ * CASE-INSENSITIVE (identifiers.py uppercases the avoid set), so "name" collides with "Name".
+ */
+function collidingId(existing: Iterable<string>, wanted: string): string | undefined {
+  const upper = wanted.toUpperCase()
+  for (const id of existing) if (id.toUpperCase() === upper) return id
+  return undefined
+}
+
+/** How the refusal names the existing id when it differs from the requested one only by case. */
+function caseNote(existing: string, wanted: string): string {
+  return existing === wanted ? '' : ` (as "${existing}" — ids collide case-insensitively)`
+}
+
+/** The part every "id already exists" refusal shares, from the case note to the consequence. */
+function suffixedInstead(opName: string, wanted: string, existing: string): string {
+  return (
+    `${caseNote(existing, wanted)}. ${opName} would store it as "${wanted}2" while later ` +
+    `operations in this spec would still target the existing "${existing}". `
+  )
+}
+
+/**
+ * An id that already exists is REFUSED rather than left to the engine, because the engine does
+ * not fail it: AddTable/AddColumn suffix the id (Companies → Companies2, Foo → Foo2) and report
+ * success, while every later op in the spec — and this projection — would target the requested
+ * id, i.e. the ORIGINAL table or column. A naively re-run spec doubled a table's rows and left
+ * an empty orphan, with success:true (live-proven on 1.7.17).
+ */
+function projectAddTable(schema: WorkingSchema, op: Extract<Operation, { op: 'add_table' }>) {
+  const existing = collidingId(schema.keys(), op.tableId)
+  if (existing !== undefined) {
+    throw new Error(
+      `Table "${op.tableId}" already exists in this document` +
+        `${suffixedInstead('add_table', op.tableId, existing)}${RETRY_HINT}use add_column / ` +
+        'modify_column / add_records on the existing table, rename_table it first, or choose ' +
+        'a different tableId.'
+    )
+  }
+  const cols = new Map<string, ColumnInfo>()
+  for (const c of op.columns) {
+    const twice = collidingId(cols.keys(), c.colId)
+    if (twice !== undefined) {
+      throw new Error(
+        `add_table "${op.tableId}" names column "${c.colId}" twice${caseNote(twice, c.colId)}. ` +
+          `Grist would create the second as "${c.colId}2" while later operations in this ` +
+          `spec would still target "${twice}". Fix: give each column a distinct colId.`
+      )
+    }
+    cols.set(c.colId, projectedColumn(c))
+  }
+  schema.set(op.tableId, cols)
+}
+
+/** Same refusal for a column id; see projectAddTable. */
+function projectAddColumn(schema: WorkingSchema, op: Extract<Operation, { op: 'add_column' }>) {
+  const cols = schema.get(op.tableId)
+  if (!cols) return
+  const { colId } = op.column
+  const existing = collidingId(cols.keys(), colId)
+  if (existing !== undefined) {
+    throw new Error(
+      `Column "${colId}" already exists in table "${op.tableId}"` +
+        `${suffixedInstead('add_column', colId, existing)}${RETRY_HINT}use modify_column to ` +
+        'change the existing column, rename_column it first, or choose a different colId.'
+    )
+  }
+  cols.set(colId, projectedColumn(op.column))
+}
+
+/** Mirror what colInfo emits: an explicit isFormula wins, else a non-empty formula implies one. */
+function projectModifyColumn(
+  schema: WorkingSchema,
+  op: Extract<Operation, { op: 'modify_column' }>
+) {
+  const cols = schema.get(op.tableId)
+  const info = cols?.get(op.colId)
+  if (!cols || !info) return
+  const next: ColumnInfo = { ...info }
+  if (op.changes.type !== undefined) next.type = op.changes.type
+  if (op.changes.formula !== undefined) next.formula = op.changes.formula
+  if (op.changes.isFormula !== undefined) next.isFormula = op.changes.isFormula
+  else if (op.changes.formula) next.isFormula = true
+  cols.set(op.colId, next)
+}
+
 /** Apply a schema op to the working schema so later ops in the same spec see its effect. */
 function project(schema: WorkingSchema, op: SchemaOperation): void {
   switch (op.op) {
     case 'add_table':
-      schema.set(
-        op.tableId,
-        new Map(
-          op.columns.map((c) => [
-            c.colId,
-            { type: c.type ?? (c.formula && c.isFormula !== false ? 'Any' : 'Text') }
-          ])
-        )
-      )
+      projectAddTable(schema, op)
       return
-    case 'rename_table':
+    case 'rename_table': {
+      const taken = collidingId(
+        [...schema.keys()].filter((id) => id !== op.tableId),
+        op.newTableId
+      )
+      if (taken !== undefined) {
+        throw new Error(
+          `Table "${op.newTableId}" already exists in this document` +
+            `${suffixedInstead('rename_table', op.newTableId, taken)}Fix: choose a different ` +
+            'newTableId, or rename_table / remove_table the existing table first.'
+        )
+      }
       schema.set(op.newTableId, schema.get(op.tableId) ?? new Map())
       schema.delete(op.tableId)
       return
+    }
     case 'remove_table':
       schema.delete(op.tableId)
       return
     case 'add_column':
-      schema.get(op.tableId)?.set(op.column.colId, {
-        type:
-          op.column.type ?? (op.column.formula && op.column.isFormula !== false ? 'Any' : 'Text')
-      })
+      projectAddColumn(schema, op)
       return
-    case 'modify_column': {
-      const cols = schema.get(op.tableId)
-      const info = cols?.get(op.colId)
-      if (cols && info && op.changes.type !== undefined) {
-        cols.set(op.colId, { ...info, type: op.changes.type })
-      }
+    case 'modify_column':
+      projectModifyColumn(schema, op)
       return
-    }
     case 'rename_column': {
       const cols = schema.get(op.tableId)
       const info = cols?.get(op.colId)
       if (cols !== undefined && info !== undefined) {
+        const taken = collidingId(
+          [...cols.keys()].filter((id) => id !== op.colId),
+          op.newColId
+        )
+        if (taken !== undefined) {
+          throw new Error(
+            `Column "${op.newColId}" already exists in table "${op.tableId}"` +
+              `${suffixedInstead('rename_column', op.newColId, taken)}Fix: choose a different ` +
+              'newColId, or rename_column / remove_column the existing column first.'
+          )
+        }
         cols.delete(op.colId)
         cols.set(op.newColId, info)
       }

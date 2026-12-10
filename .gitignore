@@ -64,3 +64,9 @@ temp/
 
 # MCP Registry tokens
 .mcpregistry_*
+# Agent isolation worktrees (each carries its own biome.json, which breaks root lint)
+.claude/worktrees/
+# Working trackers that hold third-party contact details and host names: never published
+.claude/research/tasks-v3.2.md
+.claude/research/plan-v2.0.34.md
+.claude/research/plan-v3.1.0-seams.md

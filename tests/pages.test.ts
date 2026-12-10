@@ -19,7 +19,7 @@
  * tests/pages-diff.test.ts owns the pure matching rules; this file owns the wire.
  */
 
-import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
+import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test'
 import { type GristEnv, getEnv } from '../src/env.js'
 import { rest } from '../src/rest.js'
 import { executePagesOp, type PagesOperation, type PagesOpResult } from '../src/tools/pages.js'
@@ -1149,6 +1149,98 @@ describe('per-widget columns, sort and filters', () => {
       ]
     })
     expect(both.message).toMatch(/both included and excluded/)
+    const notIso = await failure({
+      op: 'create_page',
+      name: 'x',
+      widgets: [{ tableId: 'Deals', filters: [{ colId: 'Due', included: ['31/01/2026'] }] }]
+    })
+    expect(notIso.message).toMatch(
+      /widget 0 filter on "Due" \(Date\) received the string "31\/01\/2026", which is not an ISO date/
+    )
+  })
+})
+
+describe('field order — parentPos is an engine-relabeled PositionNumber, not an index', () => {
+  // The engine resolves a requested parentPos by bisecting it into the DOC-WIDE sorted positions
+  // of every field, then stores a value between the neighbours it found. So 0..n-1 hints only
+  // order correctly while stored positions are dense down there; once Table1's stock fields are
+  // gone (apply-spec drops a pristine Table1, so every document it builds from scratch) the hints
+  // straddle nothing and land in scattered midpoints — live: Region,Q1,Q3,Q2 and D,B,A,C. The
+  // block therefore runs in its own Table1-less document, and every test's page is removed
+  // afterwards so the next one starts from the same gap.
+  let mainDoc: DocHandle
+  let fixtureViews: Set<unknown>
+
+  beforeAll(async () => {
+    const sparseId = await createTestDoc(env, wsId, 'DocSparse')
+    await createTable(env, sparseId, 'Sales', [
+      ...textColumns('Region'),
+      ...['Q1', 'Q2', 'Q3', 'Q4'].map((id) => ({ id, fields: { type: 'Numeric', label: id } })),
+      ...textColumns('Notes')
+    ])
+    await createTable(env, sparseId, 'Letters', textColumns('A', 'B', 'C', 'D'))
+    mainDoc = doc
+    doc = await conn.openDoc(sparseId)
+    // Fixture write, not the code under test: Table1 held the only low positions.
+    await doc.applyUserActions([['RemoveTable', 'Table1']])
+    fixtureViews = new Set((await metaRows('_grist_Views')).map((v) => v.id))
+  })
+
+  afterEach(async () => {
+    for (const v of await metaRows('_grist_Views'))
+      if (!fixtureViews.has(v.id)) await run({ op: 'remove_page', viewRef: v.id as number })
+  })
+
+  afterAll(async () => {
+    await doc.closeDoc()
+    doc = mainDoc
+  })
+
+  const fieldOrder = async (sectionRef: number) =>
+    (await metaRows('_grist_Views_section_field'))
+      .filter((f) => f.parentId === sectionRef)
+      .sort((a, b) => Number(a.parentPos) - Number(b.parentPos))
+      .map((f) => f.colRef)
+
+  const colRefs = (tableId: string, ...colIds: string[]) =>
+    Promise.all(colIds.map((c) => colRefOf(tableId, c)))
+
+  test('a chart with 3+ axes stores its columns in declared order (CreateViewSection seeds only two)', async () => {
+    const widget = {
+      tableId: 'Sales',
+      widgetType: 'chart' as const,
+      chart: { type: 'bar' as const },
+      columns: ['Region', 'Q1', 'Q2', 'Q3']
+    }
+    const { viewRef, refs } = await createPage({ name: 'Quarterly', widgets: [widget] })
+    expect(await fieldOrder(refs[0] as number)).toEqual(
+      await colRefs('Sales', 'Region', 'Q1', 'Q2', 'Q3')
+    )
+    // Converged on the FIRST call: the same declaration has nothing left to write.
+    const same = await run({
+      op: 'set_page',
+      viewRef,
+      widgets: [{ sectionRef: refs[0], ...widget }]
+    })
+    expect(same.applies).toHaveLength(0)
+  })
+
+  test('set_page re-adding a hidden column ahead of reordered ones lands it first, first time', async () => {
+    const { viewRef, refs } = await createPage({
+      name: 'Letters',
+      widgets: [{ tableId: 'Letters', columns: ['D', 'B', 'A'] }]
+    })
+    expect(await fieldOrder(refs[0] as number)).toEqual(await colRefs('Letters', 'D', 'B', 'A'))
+
+    const widgets = [{ sectionRef: refs[0], tableId: 'Letters', columns: ['C', 'D', 'B', 'A'] }]
+    await run({ op: 'set_page', viewRef, widgets })
+    expect(await fieldOrder(refs[0] as number)).toEqual(
+      await colRefs('Letters', 'C', 'D', 'B', 'A')
+    )
+
+    const again = await run({ op: 'set_page', viewRef, widgets })
+    expect(again.applies).toHaveLength(0)
+    expect(again.result.changed).toEqual({ created: 0, updated: 0, removed: 0 })
   })
 })
 

@@ -13,19 +13,19 @@
 import { describe, expect, test } from 'bun:test'
 import {
   assertRectangular,
+  type ColumnInfo,
   compileOps,
   type DocSchema,
   encodeFilter,
+  isoToEpochSeconds,
   type Operation,
   projectSchema,
   type RecordFields
 } from '../src/compile.js'
 import type { UserAction } from '../src/ws.js'
 
-/** Fixture schema: `{T: {Col: 'Type'}}`, or `{T: {Col: {type, widgetOptions}}}` for a column with stored options. */
-function docSchema(
-  tables: Record<string, Record<string, string | { type: string; widgetOptions?: string }>>
-): DocSchema {
+/** Fixture schema: `{T: {Col: 'Type'}}`, or `{T: {Col: {type, widgetOptions, isFormula, formula}}}` for a fuller column. */
+function docSchema(tables: Record<string, Record<string, string | ColumnInfo>>): DocSchema {
   return new Map(
     Object.entries(tables).map(([id, cols]) => [
       id,
@@ -840,7 +840,11 @@ describe('modify_column widgetOptions MERGE over the stored options (clobber fix
         type: 'Choice',
         widgetOptions: '{"choices":["New","Paid"],"choiceOptions":{"Paid":{"fillColor":"#B1FFE2"}}}'
       },
-      Owner: { type: 'Ref:People' }
+      Owner: { type: 'Ref:People' },
+      Score: {
+        type: 'Numeric',
+        widgetOptions: '{"numMode":"percent","rulesOptions":[{"fillColor":"#FFE7B1"}]}'
+      }
     },
     People: { Name: 'Text', Email: 'Text' }
   })
@@ -882,6 +886,24 @@ describe('modify_column widgetOptions MERGE over the stored options (clobber fix
       numMode: 'currency',
       currency: 'GBP',
       decimals: 0
+    })
+  })
+
+  test('a type change keeps rulesOptions — the conditional STYLES that stay aligned with the surviving rules', () => {
+    // The column's `rules` RefList survives a type change, so dropping the index-aligned styles
+    // leaves rules that evaluate and paint nothing (live-proven). Only that key crosses the reset.
+    expect(
+      modify('Score', { type: 'Text', widgetOptions: { alignment: 'right' } }).options
+    ).toEqual({ rulesOptions: [{ fillColor: '#FFE7B1' }], alignment: 'right' })
+    expect(modify('Score', { type: 'Text', choices: ['a'] }).options).toEqual({
+      rulesOptions: [{ fillColor: '#FFE7B1' }],
+      choices: ['a']
+    })
+    // Same type: everything merges, styles included.
+    expect(modify('Score', { widgetOptions: { decimals: 1 } }).options).toEqual({
+      numMode: 'percent',
+      rulesOptions: [{ fillColor: '#FFE7B1' }],
+      decimals: 1
     })
   })
 
@@ -929,7 +951,7 @@ describe('modify_column widgetOptions MERGE over the stored options (clobber fix
   test('description rides in the column info', () => {
     expect(modify('Amount', { description: 'Gross value' }).info.description).toBe('Gross value')
     const added = only([
-      { op: 'add_column', tableId: 'T', column: { colId: 'Note', description: 'Free text' } }
+      { op: 'add_column', tableId: 'T', column: { colId: 'Memo', description: 'Free text' } }
     ])
     expect((added[3] as { description: string }).description).toBe('Free text')
   })
@@ -940,5 +962,305 @@ describe('modify_column widgetOptions MERGE over the stored options (clobber fix
     expect(() => modify('Amount', { visibleCol: 'Email' })).toThrow(
       /visibleCol applies only to Ref/
     )
+  })
+})
+
+describe('collision refusal — the engine suffixes a taken id and reports success (live-proven)', () => {
+  const table = (tableId: string): Operation => ({
+    op: 'add_table',
+    tableId,
+    columns: [{ colId: 'Name', type: 'Text' }]
+  })
+
+  test('add_table of an existing table is refused, with the retry hint', () => {
+    expect(() => compileOps([table('People')], SCHEMA)).toThrow(
+      /Table "People" already exists.*would store it as "People2".*still target the existing "People".*undoToken.*rename_table/
+    )
+  })
+
+  test('the collision is case-insensitive, as the engine’s is, and names the existing id', () => {
+    expect(() => compileOps([table('PEOPLE')], SCHEMA)).toThrow(
+      /already exists in this document \(as "People" — ids collide case-insensitively\)/
+    )
+  })
+
+  test('a table created earlier in the SAME spec is taken too, and the error names the op', () => {
+    expect(() => compileOps([table('Tasks'), table('Tasks')], docSchema({}))).toThrow(
+      /^operation 1 \(add_table\): Table "Tasks" already exists/
+    )
+  })
+
+  test('add_table naming one colId twice is refused (the engine would suffix the second)', () => {
+    const ops: Operation[] = [
+      {
+        op: 'add_table',
+        tableId: 'Tasks',
+        columns: [
+          { colId: 'Name', type: 'Text' },
+          { colId: 'name', type: 'Numeric' }
+        ]
+      }
+    ]
+    expect(() => compileOps(ops, docSchema({}))).toThrow(
+      /names column "name" twice \(as "Name" — ids collide case-insensitively\)/
+    )
+  })
+
+  test('add_column of an existing column is refused, with the retry hint', () => {
+    const add = (colId: string) => () =>
+      compileOps([{ op: 'add_column', tableId: 'T', column: { colId, type: 'Text' } }], SCHEMA)
+    expect(add('Age')).toThrow(
+      /Column "Age" already exists in table "T".*would store it as "Age2".*undoToken.*modify_column/
+    )
+    expect(add('AGE')).toThrow(/\(as "Age" — ids collide case-insensitively\)/)
+  })
+
+  test('rename_table onto an existing table is refused (the engine would store it as People2)', () => {
+    const rename = (newTableId: string) => () =>
+      compileOps([{ op: 'rename_table', tableId: 'T', newTableId }], SCHEMA)
+    expect(rename('People')).toThrow(
+      /^operation 0 \(rename_table\): Table "People" already exists in this document\. rename_table would store it as "People2".*still target the existing "People".*different newTableId/
+    )
+    expect(rename('PEOPLE')).toThrow(/\(as "People" — ids collide case-insensitively\)/)
+    // A table may be renamed to another casing of its own id: only OTHER ids are taken.
+    expect(rename('t')).not.toThrow()
+  })
+
+  test('rename_column onto an existing column is refused the same way', () => {
+    const rename = (newColId: string) => () =>
+      compileOps([{ op: 'rename_column', tableId: 'T', colId: 'Name', newColId }], SCHEMA)
+    expect(rename('Age')).toThrow(
+      /Column "Age" already exists in table "T"\. rename_column would store it as "Age2".*different newColId/
+    )
+    expect(rename('AGE')).toThrow(/\(as "Age" — ids collide case-insensitively\)/)
+    expect(rename('NAME')).not.toThrow()
+  })
+
+  test('an id freed earlier in the spec (remove / rename) can be re-created', () => {
+    const recreated: Operation[] = [
+      { op: 'remove_table', tableId: 'People' },
+      table('People'),
+      { op: 'remove_column', tableId: 'T', colId: 'Age' },
+      { op: 'add_column', tableId: 'T', column: { colId: 'Age', type: 'Int' } },
+      { op: 'rename_column', tableId: 'T', colId: 'Name', newColId: 'Title' },
+      { op: 'add_column', tableId: 'T', column: { colId: 'Name', type: 'Text' } },
+      { op: 'rename_table', tableId: 'T', newTableId: 'Old' },
+      table('T')
+    ]
+    expect(() => compileOps(recreated, SCHEMA)).not.toThrow()
+  })
+
+  test('the projection carries a projectSchema segment boundary too', () => {
+    const carried = projectSchema(docSchema({}), [table('Tasks')])
+    expect(() => compileOps([table('Tasks')], carried)).toThrow(/already exists/)
+  })
+})
+
+describe('encodeFilter — Date/DateTime compare against the STORED epoch seconds', () => {
+  test('an ISO date becomes UTC-midnight epoch seconds (1769817600 matched Due=2026-01-31 live)', () => {
+    expect(encodeFilter('T', { Due: '2026-01-31' }, SCHEMA)).toEqual({ Due: [1769817600] })
+    expect(encodeFilter('T', { Due: ['2026-01-31', '2026-02-01'] }, SCHEMA)).toEqual({
+      Due: [1769817600, 1769904000]
+    })
+  })
+
+  test('an ISO datetime becomes the epoch seconds of its instant, whatever the column’s zone', () => {
+    const schema = docSchema({ T: { At: 'DateTime:Europe/London' } })
+    expect(encodeFilter('T', { At: '2026-01-31T09:00:00Z' }, schema)).toEqual({ At: [1769850000] })
+    expect(encodeFilter('T', { At: '2026-01-31T10:00:00+01:00' }, schema)).toEqual({
+      At: [1769850000]
+    })
+  })
+
+  test('epoch numbers and null (empty cells) pass through', () => {
+    expect(encodeFilter('T', { Due: 1769817600 }, SCHEMA)).toEqual({ Due: [1769817600] })
+    expect(encodeFilter('T', { Due: null }, SCHEMA)).toEqual({ Due: [null] })
+  })
+
+  test('isoToEpochSeconds — the one conversion every filter lane shares', () => {
+    expect(isoToEpochSeconds('2026-01-31')).toBe(1769817600)
+    expect(isoToEpochSeconds('2026-01-31T09:00:00Z')).toBe(1769850000)
+    expect(isoToEpochSeconds('2026-01-31T10:00:00+01:00')).toBe(1769850000)
+    // A zone-less datetime is UTC (what the typed read emits), NEVER the server's local time —
+    // bare Date.parse would make the same filter mean different rows on different hosts.
+    // `bun test` forces UTC, so the host zone is moved for these or they could not fail.
+    process.env.TZ = 'America/New_York'
+    try {
+      expect(isoToEpochSeconds('2026-01-31T09:00:00')).toBe(1769850000)
+      expect(isoToEpochSeconds('2026-01-31T09:00')).toBe(1769850000)
+      expect(isoToEpochSeconds('2026-01-31 09:00:00')).toBe(1769850000)
+    } finally {
+      process.env.TZ = 'UTC'
+    }
+    // Fractional seconds convert exactly: a stored fractional value is matched, not a floored one.
+    expect(isoToEpochSeconds('2026-01-31T09:00:00.500Z')).toBe(1769850000.5)
+    expect(isoToEpochSeconds('2026-01-31T09:00:00.5')).toBe(1769850000.5)
+    for (const junk of ['banana', '', ' ', '1769817600', 'next week']) {
+      expect(isoToEpochSeconds(junk)).toBeNull()
+    }
+  })
+
+  test('only ISO converts, and only a date the calendar has', () => {
+    // Date.parse alone reads the first two and rolls 29 Feb 2026 over to 1 March.
+    for (const notIso of ['01/31/2026', 'Jan 31 2026', '2026-1-31', '2026', '2026-01']) {
+      expect(isoToEpochSeconds(notIso)).toBeNull()
+    }
+    for (const noSuchDay of ['2026-02-29', '2026-02-30T09:00:00Z', '2026-13-01', '2026-01-32']) {
+      expect(isoToEpochSeconds(noSuchDay)).toBeNull()
+    }
+    expect(isoToEpochSeconds('2024-02-29')).toBe(1709164800)
+  })
+
+  test('a string no parser can date is rejected with the 0-match framing', () => {
+    expect(() => encodeFilter('T', { Due: 'next week' }, SCHEMA)).toThrow(
+      /Column "Due" has type Date but received the string "next week", which is not an ISO date.*never match.*"2026-01-31"/
+    )
+    expect(() => encodeFilter('T', { Due: '' }, SCHEMA)).toThrow(/null to match empty cells/)
+    expect(() => encodeFilter('T', { Due: '01/31/2026' }, SCHEMA)).toThrow(/not an ISO date/)
+    expect(() => encodeFilter('T', { Due: ['2026-01-31', '2026-02-29'] }, SCHEMA)).toThrow(
+      /received the string "2026-02-29", which is not an ISO date/
+    )
+  })
+
+  test('the WRITE path is untouched — the engine’s own parser saves date strings', () => {
+    expect(encodeWrite({ Due: '2026-01-31' })).toEqual({ Due: ['2026-01-31'] })
+  })
+})
+
+describe('formula-column write guard (engine: _ensure_column_accepts_data, v1.7.17)', () => {
+  const deals = docSchema({
+    Deals: {
+      Amount: 'Numeric',
+      Total: { type: 'Numeric', isFormula: true, formula: '$Amount * 2' },
+      // An EMPTY formula column accepts data — the engine converts it on first write.
+      Empty: { type: 'Any', isFormula: true, formula: '' },
+      // A data column with a trigger formula is a data column.
+      Stamp: { type: 'DateTime', isFormula: false, formula: 'NOW()' }
+    }
+  })
+  const REFUSED =
+    /Column "Deals.Total" is a formula column \(= \$Amount \* 2\): its values are computed, not stored.*drop "Total" from the record.*isFormula:false/
+
+  test('every record-write op refuses a value into a formula column', () => {
+    const ops: Operation[] = [
+      { op: 'add_records', tableId: 'Deals', records: [{ Amount: 1, Total: 2 }] },
+      { op: 'update_records', tableId: 'Deals', updates: [{ id: 1, fields: { Total: 2 } }] },
+      { op: 'update_where', tableId: 'Deals', matchedRowIds: [], set: { Total: 2 } },
+      {
+        op: 'upsert_records',
+        tableId: 'Deals',
+        records: [{ require: { Amount: 1 }, fields: { Total: 2 } }]
+      }
+    ]
+    for (const op of ops) expect(() => compileOps([op], deals)).toThrow(REFUSED)
+  })
+
+  test('upsert may MATCH on a formula column — require keys only select rows', () => {
+    expect(
+      compileOps(
+        [
+          {
+            op: 'upsert_records',
+            tableId: 'Deals',
+            records: [{ require: { Total: 4 }, fields: { Amount: 2 } }]
+          }
+        ],
+        deals
+      )[0]?.actions[0]
+    ).toEqual([
+      'BulkAddOrUpdateRecord',
+      'Deals',
+      { Total: [4] },
+      { Amount: [2] },
+      { add: true, update: true, on_many: 'none' }
+    ])
+  })
+
+  test('an empty formula column and a trigger-formula data column accept writes', () => {
+    expect(
+      compileOps(
+        [{ op: 'add_records', tableId: 'Deals', records: [{ Empty: 'x', Stamp: 1 }] }],
+        deals
+      )[0]?.actions[0]
+    ).toEqual(['BulkAddRecord', 'Deals', [null], { Empty: ['x'], Stamp: [1] }])
+  })
+
+  test('a schema without the fields is judged as before (nothing changes)', () => {
+    expect(encodeWrite({ Note: 'anything' })).toEqual({ Note: ['anything'] })
+  })
+
+  test('a formula column the spec itself creates is guarded the same way', () => {
+    const create: Operation = {
+      op: 'add_table',
+      tableId: 'Calc',
+      columns: [
+        { colId: 'Amount', type: 'Numeric' },
+        { colId: 'Double', formula: '$Amount * 2' }
+      ]
+    }
+    const write: Operation = { op: 'add_records', tableId: 'Calc', records: [{ Double: 1 }] }
+    expect(() => compileOps([create, write], docSchema({}))).toThrow(
+      /operation 1 \(add_records\): Column "Calc.Double" is a formula column \(= \$Amount \* 2\)/
+    )
+    const added: Operation = {
+      op: 'add_column',
+      tableId: 'T',
+      column: { colId: 'Upper', formula: '$Name.upper()' }
+    }
+    expect(() =>
+      compileOps([added, { op: 'add_records', tableId: 'T', records: [{ Upper: 'X' }] }], SCHEMA)
+    ).toThrow(/"T.Upper" is a formula column/)
+  })
+
+  test('modify_column tracks formula-ness for later ops in the spec', () => {
+    const toData: Operation = {
+      op: 'modify_column',
+      tableId: 'Deals',
+      colId: 'Total',
+      changes: { isFormula: false }
+    }
+    const write: Operation = { op: 'add_records', tableId: 'Deals', records: [{ Total: 2 }] }
+    expect(() => compileOps([toData, write], deals)).not.toThrow()
+
+    const toFormula: Operation = {
+      op: 'modify_column',
+      tableId: 'Deals',
+      colId: 'Amount',
+      changes: { formula: '$Total / 2' }
+    }
+    expect(() =>
+      compileOps(
+        [toFormula, { op: 'add_records', tableId: 'Deals', records: [{ Amount: 1 }] }],
+        deals
+      )
+    ).toThrow(/"Deals.Amount" is a formula column \(= \$Total \/ 2\)/)
+  })
+})
+
+describe('the "Known columns" hint lists only columns a caller may name', () => {
+  const schema = docSchema({
+    T: { manualSort: 'ManualSortPos', Name: 'Text', gristHelper_Display: 'Any' },
+    People: { manualSort: 'ManualSortPos', Email: 'Text', gristHelper_Display2: 'Any' }
+  })
+
+  test('manualSort and gristHelper_ columns are left out of the missing-column error', () => {
+    expect(() =>
+      compileOps([{ op: 'add_records', tableId: 'T', records: [{ Naem: 'x' }] }], schema)
+    ).toThrow(/Known columns: Name\. Column ids/)
+  })
+
+  test('…and out of the visibleCol suggestion', () => {
+    expect(() =>
+      compileOps(
+        [
+          {
+            op: 'add_column',
+            tableId: 'T',
+            column: { colId: 'P', type: 'Ref:People', visibleCol: 'Nope' }
+          }
+        ],
+        schema
+      )
+    ).toThrow(/Available columns: Email\./)
   })
 })

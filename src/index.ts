@@ -76,7 +76,8 @@ Typical flow:
 Rules that save a round-trip:
 - Ids are case-sensitive Grist ids, not labels. A Ref column stores the target's numeric row id; write and filter by that id, never by displayed text.
 - For a risky or large spec, run grist_apply_spec with mode:"validate" first: it replays the spec on a throwaway fork and returns real formula errors with tracebacks without touching the document.
-- Every apply returns an undoToken; pass it back with mode:"undo" to revert the whole spec in one call. A mid-spec failure is rolled back automatically and reported.
+- No tool deletes a document (that is done in the Grist UI or via the REST API), so do not create scratch documents to experiment in; mode:"validate" is the throwaway lane.
+- Every apply that commits returns an undoToken; pass it back with mode:"undo" to revert the whole spec in one call. A mid-spec failure is rolled back automatically and reported.
 - update_where / delete_where accept dryRun:true to count matches before writing; they refuse to touch more rows than maxRows.
 - Formatting lives in a column's widgetOptions (currency, dates, choice colours, widgets); modify_column MERGES over what is stored (null deletes a key). Conditional formatting is a column's "rules" (cell styles) or set_row_rules (whole rows). grist_get_schema with includeColumns shows what is stored before you change it.
 - Pages: widgets link by index (linkTo) and the link shape is inferred from the two tables (same table → detail card; a Ref either way; a groupBy widget selects its group). groupBy makes a summary widget; columns/sort/filters/chart configure a widget; set_page declares a page's complete widget set.
@@ -134,7 +135,7 @@ function toolConfig<I extends StandardSchemaWithJSON, O extends z.ZodObject>(
  * whichever tool hit it.
  */
 function describeError(err: unknown): string {
-  if (!(err instanceof RestError)) return (err as Error).message
+  if (!(err instanceof RestError)) return err instanceof Error ? err.message : String(err)
   switch (err.status) {
     case 401:
     case 403:

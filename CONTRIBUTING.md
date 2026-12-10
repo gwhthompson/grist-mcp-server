@@ -27,8 +27,8 @@ No `any` types.
 Anything that touches the Grist wire format (UserActions, cell encodings, meta
 tables, WebSocket Comm calls, response shapes) **must** be verified against a
 live Grist instance — release notes are not a contract. `bun test tests` spins
-up Docker Grist automatically (pinned to the tag every wire fact was probed
-on); add a live test for the behaviour you changed, and record new wire facts in
+up Docker Grist automatically (one pinned image, the gate's reproducible
+baseline; a weekly run on `gristlabs/grist:latest` catches drift); add a live test for the behaviour you changed, and record new wire facts in
 `.claude/research/`.
 
 ## The MCP surface is tested twice

@@ -20,7 +20,8 @@
  *   this socket holds open hangs subsequent calls.
  *
  * No per-call timeout: the engine makes no latency promise and a timer would
- * kill slow large-doc fetches. Connect has one; socket close rejects pending.
+ * kill slow large-doc fetches. Connect has one and closes its socket when it
+ * fires; socket close rejects pending.
  * A client cancel (env.signal — read-only tools only, see env.ts) closes the
  * socket and rejects everything in flight with a message that says so.
  */
@@ -105,7 +106,10 @@ export class WsConnection {
     private readonly signal: AbortSignal | undefined
   ) {}
 
-  static async connect(env: GristEnv): Promise<WsConnection> {
+  static async connect(
+    env: GristEnv,
+    connectTimeoutMs = CONNECT_TIMEOUT_MS
+  ): Promise<WsConnection> {
     if (isCancelled(env)) throw new Error(CANCELLED)
     const ws: CommSocket = new WebSocket(`${env.baseUrl.replace(HTTP_PREFIX, 'ws')}/`, {
       headers: { Authorization: `Bearer ${env.apiKey}` }
@@ -113,34 +117,41 @@ export class WsConnection {
     const conn = new WsConnection(ws, env.signal)
     env.signal?.addEventListener('abort', conn.cancel)
 
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(
-        () => reject(new Error('WS clientConnect timeout')),
-        CONNECT_TIMEOUT_MS
-      )
-      ws.addEventListener('message', (event) => {
-        const frame = JSON.parse(event.data) as CommFrame
-        if (frame.type === 'clientConnect') {
-          if (!frame.dup) {
-            clearTimeout(timer)
-            resolve()
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(
+          () => reject(new Error(`WS clientConnect timeout after ${connectTimeoutMs}ms`)),
+          connectTimeoutMs
+        )
+        ws.addEventListener('message', (event) => {
+          const frame = JSON.parse(event.data) as CommFrame
+          if (frame.type === 'clientConnect') {
+            if (!frame.dup) {
+              clearTimeout(timer)
+              resolve()
+            }
+          } else if (frame.reqId !== undefined) {
+            conn.dispatch(frame)
           }
-        } else if (frame.reqId !== undefined) {
-          conn.dispatch(frame)
-        }
+        })
+        ws.addEventListener('error', (event) => {
+          clearTimeout(timer)
+          reject(new Error(`WS connection error${event.message ? `: ${event.message}` : ''}`))
+        })
+        ws.addEventListener('close', () => {
+          clearTimeout(timer)
+          const closed = new Error(conn.cancelled ? CANCELLED : 'WebSocket closed before response')
+          for (const slot of conn.pending.values()) slot.reject(closed)
+          conn.pending.clear()
+          reject(closed)
+        })
       })
-      ws.addEventListener('error', (event) => {
-        clearTimeout(timer)
-        reject(new Error(`WS connection error${event.message ? `: ${event.message}` : ''}`))
-      })
-      ws.addEventListener('close', () => {
-        clearTimeout(timer)
-        const closed = new Error(conn.cancelled ? CANCELLED : 'WebSocket closed before response')
-        for (const slot of conn.pending.values()) slot.reject(closed)
-        conn.pending.clear()
-        reject(closed)
-      })
-    })
+    } catch (err) {
+      // A timed-out handshake leaves the socket open (the upgrade succeeded) and the
+      // abort listener attached; nobody else holds `conn`, so release both here.
+      conn.close()
+      throw err
+    }
     return conn
   }
 

@@ -128,6 +128,13 @@ describe('tools/list', () => {
     }
   })
 
+  test('grist_apply_spec advertises formula errors grouped per column: a count and a row sample', () => {
+    const wire = JSON.stringify(tools.find((t) => t.name === 'grist_apply_spec')?.outputSchema)
+    expect(wire).toContain('"count"')
+    expect(wire).toContain('"rowIds"')
+    expect(wire).not.toContain('"rowId"') // the per-cell shape is gone
+  })
+
   test('read-only tools are exactly the ones that cannot write', () => {
     const readOnly = tools.filter((t) => t.annotations?.readOnlyHint).map((t) => t.name)
     expect(readOnly.sort()).toEqual(['grist_get_schema', 'grist_get_workspaces', 'grist_query'])

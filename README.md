@@ -8,9 +8,9 @@
 
 MCP server for Grist — 5 tools for documents, schema, and records.
 
-Five tools that let a model discover documents, read a typed schema, query tables or SQL, and change schema, records and pages through one declarative, validated, reversible write. Every write rides Grist's own engine channel as a single undo bundle: dry-run it on a throwaway fork first, revert it in one call afterwards.
+Five tools that let a model discover documents, read a typed schema, query tables or SQL, and change schema, records and pages through one declarative, validated, reversible write. Every write to a document rides Grist's own engine channel as a single undo bundle: dry-run it on a throwaway fork first, revert it in one call afterwards.
 
-**Requires Grist Core 1.7.13 or newer** (tested and pinned on 1.7.17; Grist Cloud is always current). The npm package runs on **Bun ≥ 1.3**; the `.mcpb` bundle and the release binaries need no runtime at all.
+**Requires Grist Core 1.7.16 or newer** (the test gate runs on 1.7.20 and the full suite also passes on 1.7.23; Grist Cloud is always current). Everything except conditional formatting also runs on 1.7.13. The npm package runs on **Bun ≥ 1.3**; the `.mcpb` bundle and the release binaries need no runtime at all.
 
 ## Quick start
 
@@ -46,7 +46,7 @@ claude mcp add grist \
 }
 ```
 
-Without Bun, point `command` at the release binary for your platform instead (`grist-mcp-server-<version>-<os>-<arch>`), with no `args`.
+Without Bun, point `command` at the release binary for your platform instead (`grist-mcp-server-<version>-<os>-<arch>`, with `.exe` on Windows), with no `args`.
 
 ### From source
 
@@ -85,9 +85,9 @@ Each tool ships its own description, strict input schema and output schema over 
 1. **`grist_get_workspaces`** finds the `docId` (or a `workspaceId` for `grist_create_document`).
 2. **`grist_get_schema`** returns the Python the data engine compiles for the document plus `.pyi` stubs with `Literal[...]` choices and `Ref` targets. Add `includePages` for page and widget ids (with each widget's columns, sort, filters, chart and link), and `includeColumns` for every column's formatting, conditional rules and other editable settings.
 3. **`grist_query`** reads: pass `tableId` for a typed, filtered read of one table (dates as ISO strings, references as row ids, formula errors named), or `sql` for joins and aggregates across the document.
-4. **`grist_apply_spec`** writes: an ordered list of operations — tables, columns (types, formatting, conditional cell rules, descriptions, trigger formulas, two-way reverse refs), records, keyed upserts, conditional `update_where` / `delete_where`, table row rules, and pages with grid / card / form / chart / custom / summary widgets, cursor links, per-widget columns, sort, filters, layout and position — applied in one undo bundle.
+4. **`grist_apply_spec`** writes: an ordered list of operations — tables, columns (types, formatting, conditional cell rules, descriptions, trigger formulas, two-way reverse refs), records, keyed upserts, conditional `update_where` / `delete_where`, table row rules, and pages with grid / card / card_list / form / chart / custom widgets, summary widgets via groupBy, cursor links, per-widget columns, sort, filters, layout and position — applied in one undo bundle.
    - `mode:"validate"` replays the same spec on a throwaway fork and returns real formula errors with Python tracebacks. Nothing touches the document.
-   - Every apply returns an `undoToken`; `mode:"undo"` reverts the whole spec in one call. A mid-spec failure is rolled back automatically and reported.
+   - Every apply that commits returns an `undoToken`; `mode:"undo"` reverts the whole spec in one call. A mid-spec failure is rolled back automatically and reported.
    - `update_where` / `delete_where` take `dryRun:true` to count matches first and refuse to touch more rows than `maxRows`.
    - Values a Grist column would silently store as unusable text (a display name into a `Ref`, a digit-less string into `Numeric`) are rejected before the write, with the fix in the message.
 
@@ -142,7 +142,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) and [COMPATIBILITY.md](COMPATIBILITY.md) 
 
 ## Troubleshooting
 
-**Server won't start:** `GRIST_API_KEY` is missing, or the process is not running under Bun (`bunx grist-mcp-server`, or use the release binary).
+**Server won't start:** `GRIST_API_KEY` is missing, or the process is not running under Bun. Under Node the server exits at startup with a message naming the fix: launch with `bunx grist-mcp-server`, or use the release binary.
 
 **Authentication fails:** check the key in Grist under Profile Settings → API.
 

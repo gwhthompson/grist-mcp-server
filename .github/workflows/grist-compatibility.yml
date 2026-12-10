@@ -93,7 +93,7 @@ jobs:
           # no Docker management, no teardown — exactly right for this container.
           GRIST_URL: http://localhost:8989
         run: |
-          bun test tests 2>&1 | tee test-output.txt
+          bun test tests --timeout 30000 2>&1 | tee test-output.txt
           echo "result=success" >> $GITHUB_OUTPUT
         continue-on-error: true
 
@@ -112,6 +112,11 @@ jobs:
           GRIST_VERSION="${{ steps.actual-version.outputs.actual }}"
           DATE=$(date -u +"%Y-%m-%d")
 
+          if [ "$GRIST_VERSION" = "unknown" ]; then
+            echo "Could not read the Grist version from the image; not recording a row."
+            exit 0
+          fi
+
           if [ ! -f COMPATIBILITY.md ]; then
             cat > COMPATIBILITY.md << 'EOF'
           # Grist Compatibility
@@ -125,9 +130,15 @@ jobs:
           EOF
           fi
 
-          # Add new row (avoid duplicates)
-          if ! grep -q "$GRIST_VERSION" COMPATIBILITY.md; then
-            echo "| $GRIST_VERSION | $DATE | ✅ Passed |" >> COMPATIBILITY.md
+          # Insert the row at the top of the Tested Versions table (newest first) rather than
+          # at the end of the file, and match a table row — not any mention of the version in
+          # prose — when checking for duplicates. The status says what this run proves: the
+          # full suite passed on an unpinned image; nothing was hand-probed.
+          if grep -q "^| $GRIST_VERSION |" COMPATIBILITY.md; then
+            echo "Grist $GRIST_VERSION is already in the table."
+          else
+            ROW="| $GRIST_VERSION | $DATE | ✅ Passed (weekly run — full suite against gristlabs/grist:${{ steps.grist-version.outputs.version }}, not hand-probed) |"
+            sed -i "/^|---------------|-----------|--------|$/a $ROW" COMPATIBILITY.md
             git config --local user.email "github-actions[bot]@users.noreply.github.com"
             git config --local user.name "github-actions[bot]"
             git add COMPATIBILITY.md

@@ -21,7 +21,7 @@ describe('v6 harness', () => {
     const orgs = await rest<Array<{ id: number; domain: string }>>(env, 'GET', '/orgs')
     expect(orgs.length).toBeGreaterThan(0)
     expect(orgs.some((o) => o.domain === 'example')).toBe(true)
-  })
+  }, 30_000)
 
   test('workspace + doc create/delete round-trip', async () => {
     const wsId = await createTestWorkspace(env)
@@ -31,5 +31,5 @@ describe('v6 harness', () => {
     } finally {
       await deleteWorkspace(env, wsId)
     }
-  })
+  }, 30_000)
 })

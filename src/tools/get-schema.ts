@@ -17,9 +17,10 @@
  *      So the stubs are where `Literal['Active', 'Inactive', 'Pending']` comes from.
  *
  * `includePages` adds the page tree (real `_grist_Views` rowIds + sectionRefs),
- * which is what grist_apply_spec's set_page / remove_page take — and it reports
- * exactly the fields set_page declares (type, title, link, columns, sort, filters,
- * chart, custom, groupBy), so read → edit → set_page round-trips.
+ * which is what grist_apply_spec's set_page / remove_page take. Each widget is
+ * set_page's own PageWidget vocabulary plus its sectionRef — a summary widget is
+ * its SOURCE tableId + groupBy, a link is `linkTo` = the source widget's index on
+ * the page — so a page's `widgets` array passes back into set_page unchanged.
  *
  * `includeColumns` adds every column's EDITABLE settings in modify_column's own
  * vocabulary — widgetOptions, conditional rules, description, visibleCol, trigger
@@ -315,9 +316,9 @@ const WIDGET_TYPE_LABEL: Readonly<Record<string, string>> = {
  * `parentId` is that view — the raw-data and record-card sections carry
  * `parentId: 0` and are correctly excluded.
  *
- * `summarySourceTable` is read from `_grist_Tables`, NOT from the section (the
- * section has no such column — the v5 SQL join read it there and reported every
- * summary table as a plain one; commit 6e0e979).
+ * A summary widget's source is read from `_grist_Tables.summarySourceTable`, NOT
+ * from the section (the section has no such column — the v5 SQL join read it there
+ * and reported every summary table as a plain one; commit 6e0e979).
  */
 /** The meta a page reader needs, indexed once. */
 interface PageMeta {
@@ -345,13 +346,11 @@ function readPages(meta: Record<string, TableDataAction>): PageInfo[] {
     .sort((a, b) => Number(a.pagePos) - Number(b.pagePos))
     .map((page) => {
       const viewRef = Number(page.viewRef)
+      const onPage = sections.filter((s) => s.parentId === viewRef).sort((a, b) => a.id - b.id)
       return {
         viewRef,
         name: String(views.get(viewRef)?.name ?? ''),
-        widgets: sections
-          .filter((s) => s.parentId === viewRef)
-          .sort((a, b) => a.id - b.id)
-          .map((s) => pageWidget(s, pm))
+        widgets: onPage.map((s) => pageWidget(s, onPage, pm))
       }
     })
 }
@@ -422,20 +421,31 @@ function typeConfig(section: MetaRow, parentKey: string): Pick<PageWidgetInfo, '
   return {}
 }
 
-/** The cursor link a section follows, in set_page's vocabulary. */
-function linkDetail(section: MetaRow, pm: PageMeta): Pick<PageWidgetInfo, 'linkedTo' | 'linkVia'> {
-  // linkSrcSectionRef 0 means "not linked". The engine leaves the column refs behind when it
-  // clears a dangling link, so a colId is only meaningful — and only reported — alongside a
-  // live source section. The link travels through whichever of the two column refs is set.
-  const linkedTo = Number(section.linkSrcSectionRef ?? 0)
-  if (linkedTo === 0) return {}
+/**
+ * The cursor link a section follows, in set_page's vocabulary: `linkTo` is the SOURCE
+ * widget's index among this page's widgets (what set_page's linkTo means), never a sectionRef.
+ */
+function linkDetail(
+  section: MetaRow,
+  onPage: readonly MetaRow[],
+  pm: PageMeta
+): Pick<PageWidgetInfo, 'linkTo' | 'linkVia'> {
+  // linkSrcSectionRef 0 means "not linked" and is never on the page. The engine leaves the
+  // column refs behind when it clears a dangling link, so a colId is only meaningful — and
+  // only reported — alongside a live source. The link travels through whichever ref is set.
+  const linkTo = onPage.findIndex((s) => s.id === Number(section.linkSrcSectionRef ?? 0))
+  if (linkTo === -1) return {}
   const viaRef = Number(section.linkTargetColRef ?? 0) || Number(section.linkSrcColRef ?? 0)
   const linkVia = pm.columns.get(viaRef)?.colId
-  return { linkedTo, ...(linkVia ? { linkVia: String(linkVia) } : {}) }
+  return { linkTo, ...(linkVia ? { linkVia: String(linkVia) } : {}) }
 }
 
-/** One `_grist_Views_section` row as the caller sees it — the exact field set set_page declares. */
-function pageWidget(section: MetaRow, pm: PageMeta): PageWidgetInfo {
+/**
+ * One `_grist_Views_section` row as set_page declares it. A summary section points at the
+ * engine's summary table; the caller sees its SOURCE table + groupBy, which is how set_page
+ * names (and matches) a summary widget.
+ */
+function pageWidget(section: MetaRow, onPage: readonly MetaRow[], pm: PageMeta): PageWidgetInfo {
   const table = pm.tables.get(Number(section.tableRef))
   const source = pm.tables.get(Number(table?.summarySourceTable ?? 0))
   const parentKey = String(section.parentKey)
@@ -453,11 +463,11 @@ function pageWidget(section: MetaRow, pm: PageMeta): PageWidgetInfo {
   const filters = decodeFilters(section.id, pm)
   return {
     sectionRef: section.id,
-    tableId: String(table?.tableId ?? ''),
+    tableId: String((source ?? table)?.tableId ?? ''),
+    ...(source ? { groupBy } : {}),
     widgetType: WIDGET_TYPE_LABEL[parentKey] ?? parentKey,
     title: String(section.title ?? ''),
-    ...(source ? { summarySourceTable: String(source.tableId), groupBy } : {}),
-    ...linkDetail(section, pm),
+    ...linkDetail(section, onPage, pm),
     columns,
     ...(sort.length > 0 ? { sort } : {}),
     ...(filters.length > 0 ? { filters } : {}),
@@ -483,28 +493,37 @@ const WidgetFilterInfoSchema = z.object({
   pinned: z.boolean()
 })
 
+/** set_page’s PageWidget, field for field, plus sectionRef — so a page’s widgets pass back verbatim. */
 const PageWidgetInfoSchema = z.object({
-  sectionRef: z.number().describe('The widget id set_page reconciles against.'),
-  tableId: z.string().describe('The table shown — a summary widget’s own summary table id.'),
-  widgetType: z.string().describe('grid | card | card_list | form | chart | custom.'),
-  title: z.string().describe('"" means Grist shows the table name.'),
-  summarySourceTable: z
+  sectionRef: z.number().describe('The live widget id set_page reconciles against.'),
+  tableId: z
     .string()
-    .optional()
-    .describe('Present only when tableId is a summary table: the table it summarizes.'),
+    .describe(
+      'The data table shown — for a summary widget its SOURCE table, as set_page declares it.'
+    ),
   groupBy: z
     .array(z.string())
     .optional()
-    .describe('Summary widgets: the source columns it groups by (set_page’s groupBy).'),
-  linkedTo: z
+    .describe(
+      'Present only on a summary widget: the source columns it groups by (set_page’s groupBy). ' +
+        'The summary table itself is "<tableId>_summary_<groupBy ids, sorted>", listed with the ' +
+        'document’s tables; columns/sort/filters below name ITS columns.'
+    ),
+  widgetType: z.string().describe('grid | card | card_list | form | chart | custom.'),
+  title: z.string().describe('"" means Grist shows the table name.'),
+  linkTo: z
     .number()
     .optional()
-    .describe('Present when this widget follows another widget’s cursor: that sectionRef.'),
+    .describe(
+      'Present when this widget follows another widget’s cursor: the 0-based index of that ' +
+        'widget in this page’s `widgets` (set_page’s linkTo — an index, not a sectionRef).'
+    ),
   linkVia: z
     .string()
     .optional()
     .describe(
-      'The colId of the reference column the link travels through (reported with linkedTo).'
+      'The colId of the Ref/RefList column the link travels through (with linkTo; absent for ' +
+        'a same-table or summary-group link).'
     ),
   columns: z
     .array(z.string())
@@ -564,7 +583,12 @@ const TableDetailSchema = z.object({
 const PageInfoSchema = z.object({
   viewRef: z.number().describe('The page id set_page / remove_page take.'),
   name: z.string(),
-  widgets: z.array(PageWidgetInfoSchema).describe('In creation order.')
+  widgets: z
+    .array(PageWidgetInfoSchema)
+    .describe(
+      'In creation order, in set_page’s own vocabulary: pass this array back to set_page ' +
+        'unchanged (or edited) to re-declare the page.'
+    )
 })
 
 export interface GetSchemaParams {
@@ -652,11 +676,12 @@ export const GetSchemaSchema = z.strictObject({
   includePages: z
     .boolean()
     .describe(
-      'Also return the document’s pages and their widgets (viewRef, name, sectionRef, tableId, ' +
-        'widgetType, title, linkedTo/linkVia, columns, sort, filters, chart, custom, groupBy). ' +
-        'Needed to drive grist_apply_spec’s set_page / remove_page, which reference these ids — ' +
-        'the widget fields are the same ones set_page declares, so a page can be read, edited and ' +
-        'written back. Default false.'
+      'Also return the document’s pages and their widgets (viewRef, name; per widget sectionRef, ' +
+        'tableId, groupBy, widgetType, title, linkTo, linkVia, columns, sort, filters, chart, ' +
+        'custom). Needed to drive grist_apply_spec’s set_page / remove_page, which reference ' +
+        'these ids. Each widget is set_page’s own PageWidget plus its sectionRef — a summary ' +
+        'widget is its source tableId + groupBy, linkTo is the source widget’s index on the page — ' +
+        'so a page’s widgets array can be passed back to set_page unchanged. Default false.'
     )
     .optional(),
   includeColumns: z
@@ -676,8 +701,9 @@ export const GET_SCHEMA_TOOL = {
   description:
     'Typed schema view for a document, read in one WebSocket session: the raw Python the data engine ' +
     'compiles plus synthesized .pyi stubs with Choice/Ref types and lookupRecords signatures. ' +
-    'includePages adds the page/widget ids, links, columns, sort, filters and chart config that ' +
-    'grist_apply_spec’s set_page takes; includeColumns adds every column’s formatting, conditional ' +
+    'includePages adds each page’s widgets in exactly the form grist_apply_spec’s set_page takes ' +
+    '(ids, links, groupBy, columns, sort, filters, chart, custom — pass them back unchanged); ' +
+    'includeColumns adds every column’s formatting, conditional ' +
     'rules and other editable settings for modify_column. Use this before generating formulas, SQL, ' +
     'or schema-changing operations.',
   purpose: 'Typed Python schema view (engine Python + synthesized stubs)',

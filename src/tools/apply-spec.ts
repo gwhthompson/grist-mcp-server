@@ -718,13 +718,21 @@ const AppliedStepSchema = z.object({
   resolvedWidgetTables: z.array(z.string()).optional()
 })
 
+/** One (table, column, exception class) group of errored cells — validate.ts's ValidationFinding. */
 const FormulaErrorSchema = z.object({
   tableId: z.string(),
   colId: z.string(),
-  rowId: z.number(),
-  name: z.string(),
-  message: z.string(),
-  traceback: z.string()
+  name: z.string().describe('Python exception class, e.g. ZeroDivisionError.'),
+  message: z.string().describe('The engine’s message for the lowest errored row of this group.'),
+  traceback: z
+    .string()
+    .describe('Full Python traceback (identical across the rows of one formula).'),
+  count: z.number().describe('How many cells of this column raised this exception.'),
+  rowIds: z
+    .array(z.number())
+    .describe(
+      'Up to 10 errored row ids, ascending — a sample, not the full set, once count exceeds 10.'
+    )
 })
 
 /** The report shape — declared as the tool's outputSchema, so it is also the type the core returns. */
@@ -743,7 +751,8 @@ export const ApplySpecOutputSchema = z.object({
     .optional()
     .describe(
       'apply mode: pass back verbatim with mode:"undo" to revert every operation in one call. ' +
-        'Also returned after a failed rollback, so the committed part can still be reverted.'
+        'Absent when nothing was committed (dry runs and no-ops only). Also returned after a ' +
+        'failed rollback, so the committed part can still be reverted.'
     ),
   partial: z
     .boolean()
@@ -768,8 +777,9 @@ export const ApplySpecOutputSchema = z.object({
     })
     .optional()
     .describe(
-      'validate mode: the fork replay verdict — a structural rejection, and every formula error ' +
-        'cell with its Python traceback. The real document was not touched.'
+      'validate mode: the fork replay verdict — a structural rejection, and one entry per (table, ' +
+        'column, exception) group of errored cells with its count, a row-id sample and the Python ' +
+        'traceback. The real document was not touched.'
     ),
   undoResult: z
     .object({ reverted: z.boolean(), undoSemantics: z.string(), warning: z.string() })
@@ -782,7 +792,7 @@ export const ApplySpecOutputSchema = z.object({
 /** The report shape is the schema above — derived, so the two can never drift apart. */
 export type AppliedStep = z.infer<typeof AppliedStepSchema>
 export type ApplySpecOutput = z.infer<typeof ApplySpecOutputSchema>
-/** One errored formula cell found on the validation fork (validate.ts's ValidationFinding). */
+/** One group of errored formula cells found on the validation fork (validate.ts's ValidationFinding). */
 export type FormulaError = z.infer<typeof FormulaErrorSchema>
 
 const DEFAULT_MAX_ROWS = 1000
@@ -836,6 +846,17 @@ function metaColumn(table: TableDataAction, colId: string): unknown[] {
   return table[3][colId] ?? []
 }
 
+/** tableRef → tableId, off a `_grist_Tables` snapshot (what `_grist_Tables_column.parentId` points at). */
+function tableIdsByRef(tables: TableDataAction): Map<number, string> {
+  const byRef = new Map<number, string>()
+  const tableIds = metaColumn(tables, 'tableId')
+  for (const [i, ref] of tables[2].entries()) {
+    const tableId = tableIds[i]
+    if (typeof tableId === 'string') byRef.set(ref, tableId)
+  }
+  return byRef
+}
+
 /**
  * tableId → colId → type, built from the `_grist_Tables` / `_grist_Tables_column` snapshot openDoc
  * hands back for free. This is compile.ts's whole view of the document.
@@ -849,13 +870,7 @@ function buildDocSchema(meta: Record<string, TableDataAction>): DocSchema {
         'type-check the spec. The document may still be loading — retry the call.'
     )
   }
-  const tableIdByRef = new Map<number, string>()
-  const tableIds = metaColumn(tables, 'tableId')
-  for (const [i, ref] of tables[2].entries()) {
-    const tableId = tableIds[i]
-    if (typeof tableId === 'string') tableIdByRef.set(ref, tableId)
-  }
-
+  const tableIdByRef = tableIdsByRef(tables)
   const schema = new Map<string, Map<string, ColumnInfo>>()
   for (const tableId of tableIdByRef.values()) schema.set(tableId, new Map())
 
@@ -863,13 +878,19 @@ function buildDocSchema(meta: Record<string, TableDataAction>): DocSchema {
   const colIds = metaColumn(columns, 'colId')
   const types = metaColumn(columns, 'type')
   const widgetOptions = metaColumn(columns, 'widgetOptions')
+  const isFormulas = metaColumn(columns, 'isFormula')
+  const formulas = metaColumn(columns, 'formula')
   for (let i = 0; i < colIds.length; i++) {
     const tableId = tableIdByRef.get(parentIds[i] as number)
     const colId = colIds[i]
     if (tableId === undefined || typeof colId !== 'string') continue
     const stored = widgetOptions[i]
+    const formula = formulas[i]
     schema.get(tableId)?.set(colId, {
       type: typeof types[i] === 'string' ? (types[i] as string) : 'Any',
+      // What the write guard in compile.ts reads: a formula column refuses data writes.
+      isFormula: isFormulas[i] === true,
+      formula: typeof formula === 'string' ? formula : '',
       ...(typeof stored === 'string' && stored ? { widgetOptions: stored } : {})
     })
   }
@@ -1009,12 +1030,7 @@ async function readColRefs(doc: DocHandle): Promise<Map<string, number>> {
   const { _grist_Tables: tables, _grist_Tables_column: columns } = await liveMeta(doc)
   if (!tables || !columns)
     throw new Error('the engine returned no _grist_Tables / _grist_Tables_column')
-  const tableIdByRef = new Map<number, string>()
-  const tableIds = metaColumn(tables, 'tableId')
-  for (const [i, ref] of tables[2].entries()) {
-    const tableId = tableIds[i]
-    if (typeof tableId === 'string') tableIdByRef.set(ref, tableId)
-  }
+  const tableIdByRef = tableIdsByRef(tables)
   const refs = new Map<string, number>()
   const parentIds = metaColumn(columns, 'parentId')
   const colIds = metaColumn(columns, 'colId')
@@ -1747,10 +1763,19 @@ async function compensatingRollback(
   }
 }
 
+/** The undoToken for what the recorder saw, oldest-first. */
+function undoTokenOf(recorded: RecordedApply[]): NonNullable<ApplySpecOutput['undoToken']> {
+  return {
+    actionNums: recorded.map((r) => r.actionNum),
+    actionHashes: recorded.map((r) => r.actionHash)
+  }
+}
+
 /**
  * Assemble the success result. Separates committed changes, dryRun previews (explicitly tagged),
- * genuine 0-match no-ops, and skipped upsert records into an honest message, and only advertises the
- * undo path when something actually committed.
+ * genuine 0-match no-ops, and skipped upsert records into an honest message. A spec that committed
+ * nothing (all dry runs, 0-row no-ops, a faithful set_page re-declaration) gets NO undoToken and no
+ * bundle note: an empty token is a promise of an undo that does not exist.
  */
 function applySuccess(
   docId: string,
@@ -1769,18 +1794,57 @@ function applySuccess(
     (noOps > 0 ? `; ${noOps} op(s) changed nothing (0 rows matched, or already current)` : '') +
     (skipped > 0 ? `; ${skipped} upsert record(s) skipped (no write)` : '')
   const undoHint =
-    recorded.length > 0 ? ' Pass the undoToken back with mode:"undo" to revert the whole spec.' : ''
+    recorded.length > 0
+      ? ' Pass the undoToken back with mode:"undo" to revert the whole spec.'
+      : ' Nothing was committed, so there is nothing to undo and no undoToken.'
   return {
     success: true,
     mode: 'apply',
     docId,
     applied,
-    undoToken: {
-      actionNums: recorded.map((r) => r.actionNum),
-      actionHashes: recorded.map((r) => r.actionHash)
-    },
-    atomicityNote: BUNDLE_NOTE,
+    ...(recorded.length > 0
+      ? { undoToken: undoTokenOf(recorded), atomicityNote: BUNDLE_NOTE }
+      : {}),
     message: `Applied ${committed.length} committed change(s) to ${docId}${caveats}.${note}${undoHint}`
+  }
+}
+
+/**
+ * Assemble the failure result, after the compensating rollback has run. `walked` says every
+ * operation had committed before the throw (the Table1 drop or the bundle close failed), which
+ * the message spells out. Rollback failed with committed applies on the doc: hand back the
+ * undoToken so the caller can retry the revert with mode:"undo" — discarding it would strand the
+ * partial changes with no path back through the tool, and a re-run would apply them twice.
+ */
+function applyFailure(
+  docId: string,
+  applied: AppliedStep[],
+  recorded: RecordedApply[],
+  failure: OpFailure,
+  reverted: NonNullable<ApplySpecOutput['reverted']>,
+  walked: boolean
+): ApplySpecOutput {
+  const where =
+    failure.opIndex >= 0
+      ? `Operation ${failure.opIndex} (${failure.opName})`
+      : `The spec${walked ? ' (every operation had committed)' : ''}`
+  const stranded = recorded.length > 0 && !reverted.reverted
+  const detail = failure.detail.endsWith('.') ? failure.detail : `${failure.detail}.`
+  return {
+    success: false,
+    mode: 'apply',
+    docId,
+    applied,
+    partial: recorded.length > 0,
+    ...(failure.opIndex >= 0 ? { failedOpIndex: failure.opIndex } : {}),
+    ...(stranded ? { undoToken: undoTokenOf(recorded) } : {}),
+    reverted,
+    atomicityNote: BUNDLE_NOTE,
+    message:
+      `${where} failed: ${detail} ${reverted.note}.` +
+      (stranded
+        ? ' The committed applies are still on the doc — do NOT re-run the spec (it would apply twice); pass the undoToken back with mode:"undo" to revert them, or continue from the current state.'
+        : '')
   }
 }
 
@@ -1809,61 +1873,45 @@ async function runApply(
       }
     }
 
-    // Decide BEFORE the walk (against the untouched doc), drop AFTER it — the
-    // engine requires ≥1 table, so a doc whose only table is the stock Table1
-    // must gain its first real table before Table1 can go.
+    // Decide BEFORE the walk (against the untouched doc), drop AFTER it, so the
+    // spec's own ops land first and the drop can be re-checked against the live
+    // table list: the engine will happily leave a doc with ZERO tables (live-
+    // proven: add_table Foo, add_records Foo, remove_table Foo), so Table1 stays
+    // whenever it would be the last table standing.
     const dropTable1 = wantsTable1Drop(operations) && (await pristineTable1(doc))
 
     await doc.startBundle()
     const applied: AppliedStep[] = []
+    let note = ''
+    let walked = false
+    // Everything that can throw after the first commit lives inside this try — the
+    // Table1 drop and stopBundle included. A throw that escaped it (a socket drop
+    // at stopBundle is the reachable one) would reach the caller as a bare error,
+    // losing the `applied` steps and the undoToken of a spec that has FULLY
+    // committed; a retry would then double-apply it.
     try {
       await walkSpec(session, operations, applied)
+      walked = true
+      // Through the recorder + inside the bundle, so the undoToken reverts it
+      // with everything else. Its own apply, never injected into a compiled
+      // batch — CompiledBatch.opIndexes is parallel to actions, and an extra
+      // RemoveTable would shift every retValue attribution.
+      if (dropTable1) {
+        const tableIds = metaColumn(await doc.fetchTable('_grist_Tables'), 'tableId')
+        if (tableIds.some((id) => id !== 'Table1')) {
+          await session.apply([['RemoveTable', 'Table1']])
+          note =
+            " The stock empty Table1 was removed (undone by the same undoToken if that's unwanted)."
+        }
+      }
+      await doc.stopBundle()
     } catch (err) {
       await stopBundleQuietly(doc)
       const failure =
         err instanceof OpFailure ? err : new OpFailure(-1, 'spec', (err as Error).message)
       const reverted = await compensatingRollback(doc, recorded)
-      const where =
-        failure.opIndex >= 0 ? `Operation ${failure.opIndex} (${failure.opName})` : 'The spec'
-      // Rollback failed with committed applies on the doc: hand back the undoToken
-      // so the caller can retry the revert with mode:"undo" — discarding it would
-      // strand the partial changes with no path back through the tool.
-      const stranded = recorded.length > 0 && !reverted.reverted
-      return {
-        success: false,
-        mode: 'apply',
-        docId,
-        applied,
-        partial: recorded.length > 0,
-        ...(failure.opIndex >= 0 ? { failedOpIndex: failure.opIndex } : {}),
-        ...(stranded
-          ? {
-              undoToken: {
-                actionNums: recorded.map((r) => r.actionNum),
-                actionHashes: recorded.map((r) => r.actionHash)
-              }
-            }
-          : {}),
-        reverted,
-        atomicityNote: BUNDLE_NOTE,
-        message:
-          `${where} failed: ${failure.detail}. ${reverted.note}.` +
-          (stranded
-            ? ' The committed applies are still on the doc — pass the undoToken back with mode:"undo" to retry the revert.'
-            : '')
-      }
+      return applyFailure(docId, applied, recorded, failure, reverted, walked)
     }
-    // Through the recorder + inside the bundle, so the undoToken reverts it
-    // with everything else. Its own apply, never injected into a compiled
-    // batch — CompiledBatch.opIndexes is parallel to actions, and an extra
-    // RemoveTable would shift every retValue attribution.
-    let note = ''
-    if (dropTable1) {
-      await session.apply([['RemoveTable', 'Table1']])
-      note =
-        " The stock empty Table1 was removed (undone by the same undoToken if that's unwanted)."
-    }
-    await doc.stopBundle()
     return applySuccess(docId, applied, recorded, note)
   } finally {
     conn.close()
@@ -2029,6 +2077,7 @@ async function runValidate(
   }
 
   const ok = structuralError === null && formulaErrors.length === 0
+  const erroredCells = formulaErrors.reduce((n, e) => n + e.count, 0)
   return {
     success: true,
     mode: 'validate',
@@ -2037,7 +2086,7 @@ async function runValidate(
     message:
       (ok
         ? `Validation passed: ${operations.length} operation(s) applied cleanly on a fork; no structural or formula errors.`
-        : `Validation found issues: ${structuralError ? '1 structural error; ' : ''}${formulaErrors.length} formula error(s). Nothing was written to the real doc.`) +
+        : `Validation found issues: ${structuralError ? '1 structural error; ' : ''}${formulaErrors.length} formula error(s) across ${erroredCells} cell(s). Nothing was written to the real doc.`) +
       validationCaveats(plan)
   }
 }
@@ -2061,6 +2110,9 @@ function validationCaveats(plan: ValidationPlan): string {
 // undo mode
 // ─────────────────────────────────────────────────────────────────────────────
 
+/** The engine asserts an inverse action trips when its target is already gone (or already back). */
+const ALREADY_REVERTED_RE = /non-existent record|already exists|doesn't exist|not in table|KeyError/
+
 async function runUndo(
   env: GristEnv,
   docId: string,
@@ -2072,9 +2124,24 @@ async function runUndo(
     )
   }
   if (token.actionNums.length === 0) throw new Error('undoToken is empty — nothing to undo.')
-  await withDoc(env, docId, (doc) =>
-    doc.applyUserActionsById(token.actionNums, token.actionHashes, true)
-  )
+  try {
+    await withDoc(env, docId, (doc) =>
+      doc.applyUserActionsById(token.actionNums, token.actionHashes, true)
+    )
+  } catch (err) {
+    // A token undone twice, or undone after its rows/tables were removed by hand, hits the
+    // engine's own consistency asserts (live shapes: "docactions.[Bulk]UpdateRecord for
+    // non-existent record #5", "Table Table1 already exists", "KeyError 'U'"). Everything
+    // else — the hash-mismatch refusal above all — propagates as the engine said it.
+    const message = (err as Error).message
+    if (!ALREADY_REVERTED_RE.test(message)) throw err
+    throw new Error(
+      `Undo was refused, so this call reverted nothing: ${message}. Either the token was already ` +
+        'undone, or a row or table it touches changed since the apply, in which case its changes ' +
+        'are still on the document; check with grist_query / grist_get_schema and revert them ' +
+        'with explicit operations.'
+    )
+  }
   return {
     success: true,
     mode: 'undo',

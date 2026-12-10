@@ -14,6 +14,7 @@ import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { type GristEnv, getEnv } from '../src/env.js'
 import { rest } from '../src/rest.js'
 import { type ApplySpecParams, runApplySpec } from '../src/tools/apply-spec.js'
+import { getSchema } from '../src/tools/get-schema.js'
 import { createTestDoc, createTestWorkspace, deleteWorkspace } from './helpers.js'
 import { ensureGrist } from './preload.js'
 
@@ -322,6 +323,45 @@ describe('formatting merge at the tool level (the clobber fix)', () => {
       }
     ])
     expect(options(await column('Orders', 'Customer'))).toEqual({ choices: ['A', 'B'] })
+  }, 60_000)
+
+  test('a type change keeps the conditional STYLES aligned with the rules that survive it', async () => {
+    // The engine leaves a column's `rules` RefList in place across a type change; the styles live
+    // in widgetOptions.rulesOptions, which the clean-start reset used to drop — rules that kept
+    // evaluating and painted nothing, reported as success. Only rulesOptions crosses the reset.
+    const added = await apply([
+      {
+        op: 'add_column',
+        tableId: 'Orders',
+        column: {
+          colId: 'Score',
+          type: 'Numeric',
+          rules: [{ formula: '$Score > 5', style: { fillColor: '#FFE7B1' } }]
+        }
+      }
+    ])
+    expect(added.success).toBe(true)
+    const r = await apply([
+      {
+        op: 'modify_column',
+        tableId: 'Orders',
+        colId: 'Score',
+        changes: { type: 'Text', widgetOptions: { alignment: 'right' } }
+      }
+    ])
+    expect(r.success).toBe(true)
+    const score = await column('Orders', 'Score')
+    expect(score.fields.type).toBe('Text')
+    expect(refList(score.fields.rules)).toHaveLength(1)
+    expect(options(score)).toEqual({ rulesOptions: [{ fillColor: '#FFE7B1' }], alignment: 'right' })
+    // What a caller sees: the rule still carries its style, the new options are there.
+    const schema = await getSchema(env, { docId, includeColumns: true, tables: ['Orders'] })
+    const detail = schema.tables?.[0]?.columns.find((c) => c.colId === 'Score')
+    expect(detail).toMatchObject({
+      type: 'Text',
+      widgetOptions: { alignment: 'right' },
+      rules: [{ formula: '$Score > 5', style: { fillColor: '#FFE7B1' } }]
+    })
   }, 60_000)
 })
 

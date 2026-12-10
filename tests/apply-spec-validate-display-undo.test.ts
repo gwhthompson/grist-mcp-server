@@ -18,10 +18,11 @@
  *      v5 assertions: partial:true, reverted:true, and op 0's table actually gone.
  */
 
-import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
+import { afterAll, beforeAll, describe, expect, spyOn, test } from 'bun:test'
 import { type GristEnv, getEnv } from '../src/env.js'
 import { rest } from '../src/rest.js'
 import { runApplySpec } from '../src/tools/apply-spec.js'
+import { DocHandle } from '../src/ws.js'
 import {
   addRecords,
   createTable,
@@ -67,6 +68,7 @@ afterAll(async () => {
 
 describe('mode:"validate" — real-engine formula validation on a throwaway fork', () => {
   let docId: string
+  let dealIds: number[]
 
   beforeAll(async () => {
     docId = await createTestDoc(env, wsId, 'DocValidate')
@@ -75,7 +77,11 @@ describe('mode:"validate" — real-engine formula validation on a throwaway fork
       { id: 'Revenue', fields: { type: 'Numeric', label: 'Revenue' } },
       { id: 'Cost', fields: { type: 'Numeric', label: 'Cost' } }
     ])
-    await addRecords(env, docId, 'Deals', [{ Revenue: 100, Cost: 0 }]) // Cost 0 → ZeroDivisionError
+    // Cost 0 on both rows → ZeroDivisionError twice, so the grouping has something to count.
+    dealIds = await addRecords(env, docId, 'Deals', [
+      { Revenue: 100, Cost: 0 },
+      { Revenue: 50, Cost: 0 }
+    ])
   }, 60_000)
 
   test('a broken formula returns the real Python traceback and writes NOTHING to the doc', async () => {
@@ -104,7 +110,13 @@ describe('mode:"validate" — real-engine formula validation on a throwaway fork
     expect(marginErr?.tableId).toBe('Deals')
     // The moat: a REAL Python traceback recovered over the WebSocket, not a generic string.
     expect(marginErr?.traceback).toContain('ZeroDivisionError')
+    // One finding per (table, column, exception) group — not one per cell — counted and sampled.
+    expect(errs).toHaveLength(1)
+    expect(marginErr?.name).toBe('ZeroDivisionError')
+    expect(marginErr?.count).toBe(2)
+    expect(marginErr?.rowIds).toEqual(dealIds)
     expect(result.message).toMatch(/Validation found issues/)
+    expect(result.message).toMatch(/1 formula error\(s\) across 2 cell\(s\)/)
 
     // The real doc is untouched — Margin only ever existed on the discarded fork.
     expect(await colIdsOf(docId, 'Deals')).not.toContain('Margin')
@@ -301,9 +313,94 @@ describe('mid-spec failure reverts committed operations in one compensating undo
     expect(result.partial).toBe(false)
     expect(result.reverted?.attempted).toBe(false)
     expect(result.reverted?.note).toBe('nothing to undo')
+    expect(result.message).not.toMatch(/\.\./)
     // The whole segment compiles before anything is applied, so op 0 never reached the engine.
     expect(await tableIds(docId)).not.toContain('NeverBorn')
   }, 60_000)
+})
+
+describe('a throw after the last commit keeps the report and the undoToken', () => {
+  test('a socket drop at stopBundle: success:false with the token covering every committed apply', async () => {
+    const docId = await createTestDoc(env, wsId, 'DocLateThrow')
+    // The drop lands after the walk: the bundle close fails and, the socket being gone, so does
+    // the compensating rollback. The fully committed spec must come back as a stranded token —
+    // not as a bare error that loses it, which a model would answer by retrying (double-apply).
+    const stopSpy = spyOn(DocHandle.prototype, 'stopBundle').mockRejectedValue(
+      new Error('WebSocket closed before response')
+    )
+    const undoSpy = spyOn(DocHandle.prototype, 'applyUserActionsById').mockRejectedValue(
+      new Error('WS applyUserActionsById: connection to Grist is closed — retry the tool call')
+    )
+    let result: Awaited<ReturnType<typeof runApplySpec>>
+    try {
+      result = await runApplySpec(env, {
+        docId,
+        operations: [
+          { op: 'add_table', tableId: 'Stranded', columns: [{ colId: 'Name', type: 'Text' }] },
+          { op: 'add_records', tableId: 'Stranded', records: [{ Name: 'a' }, { Name: 'b' }] }
+        ]
+      })
+    } finally {
+      stopSpy.mockRestore()
+      undoSpy.mockRestore()
+    }
+    expect(result.success).toBe(false)
+    expect(result.partial).toBe(true)
+    expect(result.failedOpIndex).toBeUndefined()
+    expect(result.applied?.map((s) => s.op)).toEqual(['add_table', 'add_records'])
+    expect(result.reverted).toEqual({
+      attempted: true,
+      reverted: false,
+      note: expect.stringMatching(/compensating undo failed/)
+    })
+    // schema batch + data batch + the pristine-Table1 drop: all committed before the failure.
+    expect(result.undoToken?.actionNums).toHaveLength(3)
+    expect(result.message).toMatch(
+      /^The spec \(every operation had committed\) failed: WebSocket closed before response\. compensating undo failed/
+    )
+    expect(result.message).toMatch(/still on the doc — do NOT re-run the spec/)
+    expect(result.message).not.toMatch(/\.\./)
+
+    // Nothing was reverted — and the token is real: it takes the whole spec back.
+    expect(await tableIds(docId)).toEqual(['Stranded'])
+    const undone = await runApplySpec(env, { docId, mode: 'undo', undoToken: result.undoToken })
+    expect(undone.success).toBe(true)
+    expect(await tableIds(docId)).toEqual(['Table1'])
+  }, 90_000)
+
+  test('a refused Table1 drop takes the rollback path instead of escaping', async () => {
+    const docId = await createTestDoc(env, wsId, 'DocDropThrow')
+    const real = DocHandle.prototype.applyUserActions
+    const spy = spyOn(DocHandle.prototype, 'applyUserActions').mockImplementation(function (
+      this: DocHandle,
+      actions,
+      options
+    ) {
+      if (actions[0]?.[0] === 'RemoveTable' && actions[0]?.[1] === 'Table1') {
+        return Promise.reject(new Error('simulated refusal of RemoveTable Table1'))
+      }
+      return real.call(this, actions, options)
+    })
+    let result: Awaited<ReturnType<typeof runApplySpec>>
+    try {
+      result = await runApplySpec(env, {
+        docId,
+        operations: [
+          { op: 'add_table', tableId: 'Dropped', columns: [{ colId: 'N', type: 'Int' }] }
+        ]
+      })
+    } finally {
+      spy.mockRestore()
+    }
+    expect(result.success).toBe(false)
+    expect(result.partial).toBe(true)
+    expect(result.reverted?.reverted).toBe(true)
+    expect(result.undoToken).toBeUndefined()
+    expect(result.message).toMatch(
+      /^The spec \(every operation had committed\) failed: simulated refusal of RemoveTable Table1\. reverted 1 committed/
+    )
+    expect(await tableIds(docId)).toEqual(['Table1'])
+  }, 90_000)
 })
 
 describe('mode:"undo"', () => {
@@ -334,6 +431,12 @@ describe('mode:"undo"', () => {
     // The one-call undo reverts the drop with everything else: Table1 is back.
     expect(await tableIds(docId)).toEqual(['Table1'])
 
+    // The same token AGAIN trips the engine's own assert (the inverse of the Table1 drop:
+    // "Table Table1 already exists"); the tool names the situation instead of leaking it.
+    await expect(runApplySpec(env, { docId, mode: 'undo', undoToken: token })).rejects.toThrow(
+      /Undo was refused, so this call reverted nothing: .*Table Table1 already exists.*already undone/
+    )
+
     // The engine verifies every hash: a doctored token is refused, not partially applied.
     expect(
       runApplySpec(env, {
@@ -357,6 +460,29 @@ describe('mode:"undo"', () => {
     expect(
       runApplySpec(env, { docId, mode: 'undo', undoToken: { actionNums: [], actionHashes: [] } })
     ).rejects.toThrow(/empty/)
+  }, 90_000)
+
+  test('a token whose rows are already gone is refused with the reason, not a raw engine assert', async () => {
+    await createTable(env, docId, 'Twice', [{ id: 'N', fields: { type: 'Int', label: 'N' } }])
+    const applied = await runApplySpec(env, {
+      docId,
+      operations: [
+        { op: 'add_records', tableId: 'Twice', records: [{ N: 1 }, { N: 1 }] },
+        { op: 'update_where', tableId: 'Twice', where: { N: 1 }, set: { N: 2 } }
+      ]
+    })
+    expect(applied.success).toBe(true)
+    const token = applied.undoToken as { actionNums: number[]; actionHashes: string[] }
+    expect(token.actionNums).toHaveLength(2)
+
+    const undone = await runApplySpec(env, { docId, mode: 'undo', undoToken: token })
+    expect(undone.undoResult?.reverted).toBe(true)
+    expect(await sql(docId, 'SELECT id FROM Twice')).toEqual([])
+
+    // The inverse of the update targets rows the first undo already removed.
+    await expect(runApplySpec(env, { docId, mode: 'undo', undoToken: token })).rejects.toThrow(
+      /Undo was refused, so this call reverted nothing: .*non-existent record.*already undone/
+    )
   }, 90_000)
 })
 

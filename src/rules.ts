@@ -102,7 +102,8 @@ async function reconcile(
     if (typeof colId !== 'string')
       throw new Error(
         `AddEmptyRule for rule ${i} returned ${JSON.stringify(rv)}; expected {colRef, colId}. ` +
-          'The rule helpers may be half-minted — undo the spec.'
+          'Grist Core before 1.7.16 returns nothing here, so conditional formatting needs Grist ≥ 1.7.16 ' +
+          '(every other operation works on older engines). The rule helpers may be half-minted — undo the spec.'
       )
     return colId
   })

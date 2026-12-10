@@ -9,7 +9,7 @@
  * against known content: the docs inlined per workspace, the org name threaded
  * down from /orgs, and which next-step hint fires.
  *
- * Anything asserting over the whole home is scoped with `name_contains` — the
+ * Anything asserting over the whole home is scoped with `nameContains` — the
  * container is shared, so global ordering and counts are not stable.
  *
  * Response-format assertions are deliberately not ported: they tested the v5
@@ -53,15 +53,14 @@ beforeAll(async () => {
   ]
 
   // createTestWorkspace mints the run-scoped name itself; read both back once.
-  const planted = await getWorkspaces(env, { name_contains: PREFIX })
+  const planted = await getWorkspaces(env, { nameContains: PREFIX })
   stockedWsName = find(planted.items, stockedWsId)?.name ?? ''
   emptyWsName = find(planted.items, emptyWsId)?.name ?? ''
 }, 120_000)
 
 afterAll(async () => {
-  await deleteWorkspace(env, stockedWsId)
-  await deleteWorkspace(env, emptyWsId)
-})
+  await Promise.all([deleteWorkspace(env, stockedWsId), deleteWorkspace(env, emptyWsId)])
+}, 60_000)
 
 describe('success cases', () => {
   test('returns workspaces with default parameters', async () => {
@@ -75,7 +74,7 @@ describe('success cases', () => {
   }, 30_000)
 
   test('returns workspace items with expected structure', async () => {
-    const result = await getWorkspaces(env, { name_contains: PREFIX })
+    const result = await getWorkspaces(env, { nameContains: PREFIX })
     const ws = find(result.items, stockedWsId)
 
     expect(ws).toBeDefined()
@@ -87,7 +86,7 @@ describe('success cases', () => {
   }, 30_000)
 
   test('inlines each workspace document, so a docId is one call away', async () => {
-    const result = await getWorkspaces(env, { name_contains: PREFIX })
+    const result = await getWorkspaces(env, { nameContains: PREFIX })
     const ws = find(result.items, stockedWsId)
 
     expect(ws?.docCount).toBe(2)
@@ -99,7 +98,7 @@ describe('success cases', () => {
   }, 30_000)
 
   test('supports summary detail level', async () => {
-    const result = await getWorkspaces(env, { detail_level: 'summary', name_contains: PREFIX })
+    const result = await getWorkspaces(env, { detailLevel: 'summary', nameContains: PREFIX })
     const ws = find(result.items, stockedWsId)
 
     expect(ws).toHaveProperty('id')
@@ -110,7 +109,7 @@ describe('success cases', () => {
   }, 30_000)
 
   test('supports detailed level', async () => {
-    const result = await getWorkspaces(env, { detail_level: 'detailed', name_contains: PREFIX })
+    const result = await getWorkspaces(env, { detailLevel: 'detailed', nameContains: PREFIX })
     const ws = find(result.items, stockedWsId)
 
     expect(Array.isArray(result.items)).toBe(true)
@@ -121,8 +120,8 @@ describe('success cases', () => {
 })
 
 describe('search', () => {
-  test('name_contains narrows to the matching workspaces', async () => {
-    const result = await getWorkspaces(env, { name_contains: stockedWsName })
+  test('nameContains narrows to the matching workspaces', async () => {
+    const result = await getWorkspaces(env, { nameContains: stockedWsName })
 
     expect(result.items).toHaveLength(1)
     expect(result.items[0]?.id).toBe(stockedWsId)
@@ -130,7 +129,7 @@ describe('search', () => {
   }, 30_000)
 
   test('a name that matches nothing is an empty page, not an error', async () => {
-    const result = await getWorkspaces(env, { name_contains: 'no-such-workspace-anywhere' })
+    const result = await getWorkspaces(env, { nameContains: 'no-such-workspace-anywhere' })
 
     expect(result.items).toEqual([])
     expect(result.total).toBe(0)
@@ -163,17 +162,17 @@ describe('pagination', () => {
   }, 30_000)
 
   test('walks a filtered set page by page via nextOffset', async () => {
-    const whole = await getWorkspaces(env, { name_contains: PREFIX })
+    const whole = await getWorkspaces(env, { nameContains: PREFIX })
     expect(whole.total).toBe(2)
     expect(whole.hasMore).toBe(false)
 
-    const first = await getWorkspaces(env, { name_contains: PREFIX, limit: 1 })
+    const first = await getWorkspaces(env, { nameContains: PREFIX, limit: 1 })
     expect(first.total).toBe(2)
     expect(first.hasMore).toBe(true)
     expect(first.nextOffset).toBe(1)
 
     const second = await getWorkspaces(env, {
-      name_contains: PREFIX,
+      nameContains: PREFIX,
       limit: 1,
       offset: first.nextOffset ?? 0
     })
@@ -187,7 +186,7 @@ describe('pagination', () => {
 
 describe('nextSteps hints', () => {
   test('names the first document reachable on this page', async () => {
-    const result = await getWorkspaces(env, { name_contains: stockedWsName })
+    const result = await getWorkspaces(env, { nameContains: stockedWsName })
     const firstDoc = result.items[0]?.docs[0]
 
     expect(result.nextSteps).toContain(
@@ -196,22 +195,22 @@ describe('nextSteps hints', () => {
   }, 30_000)
 
   test('points at grist_create_document when the page holds no docs', async () => {
-    const result = await getWorkspaces(env, { name_contains: emptyWsName })
+    const result = await getWorkspaces(env, { nameContains: emptyWsName })
 
     expect(result.items).toHaveLength(1)
     expect(result.nextSteps).toEqual(['No documents yet — use grist_create_document to create one'])
   }, 30_000)
 
   test('adds the pagination hint only while more remain', async () => {
-    const paged = await getWorkspaces(env, { name_contains: PREFIX, limit: 1 })
+    const paged = await getWorkspaces(env, { nameContains: PREFIX, limit: 1 })
     expect(paged.nextSteps).toContain('Use offset=1 to get more workspaces')
 
-    const whole = await getWorkspaces(env, { name_contains: PREFIX })
+    const whole = await getWorkspaces(env, { nameContains: PREFIX })
     expect(whole.nextSteps?.some((s) => s.startsWith('Use offset='))).toBe(false)
   }, 30_000)
 
   test('omits nextSteps entirely when there is nothing to suggest', async () => {
-    const result = await getWorkspaces(env, { name_contains: 'no-such-workspace-anywhere' })
+    const result = await getWorkspaces(env, { nameContains: 'no-such-workspace-anywhere' })
 
     expect(result.nextSteps).toBeUndefined()
   }, 30_000)
@@ -224,8 +223,8 @@ describe('schema validation', () => {
     expect(GetWorkspacesSchema.safeParse({ response_format: 'json' }).success).toBe(false)
   })
 
-  test('rejects invalid detail_level', () => {
-    expect(GetWorkspacesSchema.safeParse({ detail_level: 'invalid' }).success).toBe(false)
+  test('rejects invalid detailLevel', () => {
+    expect(GetWorkspacesSchema.safeParse({ detailLevel: 'invalid' }).success).toBe(false)
   })
 
   test('rejects negative limit', () => {
@@ -240,8 +239,8 @@ describe('schema validation', () => {
     expect(GetWorkspacesSchema.safeParse({ limit: 10000 }).success).toBe(false)
   })
 
-  test('rejects an empty name_contains', () => {
-    expect(GetWorkspacesSchema.safeParse({ name_contains: '' }).success).toBe(false)
+  test('rejects an empty nameContains', () => {
+    expect(GetWorkspacesSchema.safeParse({ nameContains: '' }).success).toBe(false)
   })
 
   test('accepts an empty object and fills the documented defaults', () => {
@@ -249,15 +248,15 @@ describe('schema validation', () => {
 
     expect(parsed.success).toBe(true)
     expect(parsed.data).toEqual({
-      detail_level: 'summary',
+      detailLevel: 'summary',
       offset: 0,
       limit: 100
     })
   })
 
   test('accepts both detail levels', () => {
-    expect(GetWorkspacesSchema.safeParse({ detail_level: 'summary' }).success).toBe(true)
-    expect(GetWorkspacesSchema.safeParse({ detail_level: 'detailed' }).success).toBe(true)
+    expect(GetWorkspacesSchema.safeParse({ detailLevel: 'summary' }).success).toBe(true)
+    expect(GetWorkspacesSchema.safeParse({ detailLevel: 'detailed' }).success).toBe(true)
   })
 
   test('accepts pagination params', () => {

@@ -64,7 +64,14 @@ interface ApplyReport {
   validation?: {
     ok: boolean
     structuralError: string | null
-    formulaErrors: Array<{ tableId?: string; colId?: string; message?: string; traceback?: string }>
+    formulaErrors: Array<{
+      tableId?: string
+      colId?: string
+      message?: string
+      traceback?: string
+      count?: number
+      rowIds?: number[]
+    }>
     scannedTables: string[]
   }
   undoResult?: { reverted: boolean }
@@ -323,6 +330,10 @@ describe('CRM end to end over stdio', () => {
       const fe = r.validation?.formulaErrors[0]
       expect(`${fe?.message}${fe?.traceback}`).toContain('undefined_symbol')
       expect(fe?.traceback).toContain('NameError')
+      // Grouped per (table, column, exception) over the stdio round-trip: one row, counted.
+      expect(r.validation?.formulaErrors).toHaveLength(1)
+      expect(fe?.count).toBe(1)
+      expect(fe?.rowIds).toHaveLength(1)
 
       const schema = await call<{ python: string }>('grist_get_schema', { docId })
       expect(schema.python).not.toContain('Forecast')

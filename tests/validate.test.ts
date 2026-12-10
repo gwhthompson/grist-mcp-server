@@ -79,7 +79,7 @@ describe('validateActions', () => {
     expect(await openForkOutcome(result.forkDocId)).toMatch(/fork not found/)
   }, 60_000)
 
-  test('bad formula: finding carries table/col/rowId + traceback naming the symbol', async () => {
+  test('bad formula: finding carries table/col/rowIds + traceback naming the symbol', async () => {
     const batches: UserAction[][] = [
       [
         [
@@ -101,11 +101,110 @@ describe('validateActions', () => {
     const finding = result.findings.find((f) => f.colId === 'Bad')
     expect(finding).toBeDefined()
     expect(finding?.tableId).toBe('Broken')
-    expect(finding?.rowId).toBeGreaterThan(0)
+    expect(finding?.count).toBe(1)
+    expect(finding?.rowIds).toEqual([1])
     expect(finding?.name).toBe('NameError')
     expect(`${finding?.message}\n${finding?.traceback}`).toContain('unknown_variable')
     expect(await trunkHasTable('Broken')).toBe(false)
     expect(await openForkOutcome(result.forkDocId)).toMatch(/fork not found/)
+  }, 60_000)
+
+  test('200 errored rows collapse to one finding: count 200, a 10-row ascending sample', async () => {
+    const n = 200
+    const batches: UserAction[][] = [
+      [
+        [
+          'AddTable',
+          'Many',
+          [
+            { id: 'A', type: 'Numeric', isFormula: false, formula: '' },
+            { id: 'Bad', type: 'Any', isFormula: true, formula: 'unknown_variable + $A' }
+          ]
+        ]
+      ],
+      [
+        [
+          'BulkAddRecord',
+          'Many',
+          new Array(n).fill(null),
+          { A: Array.from({ length: n }, (_, i) => i) }
+        ]
+      ]
+    ]
+
+    const result = await validateActions(env, docId, batches)
+
+    expect(result.ok).toBe(false)
+    expect(result.findings).toHaveLength(1)
+    const [finding] = result.findings
+    expect(finding?.tableId).toBe('Many')
+    expect(finding?.colId).toBe('Bad')
+    expect(finding?.name).toBe('NameError')
+    expect(finding?.count).toBe(n)
+    expect(finding?.rowIds).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
+    expect(finding?.traceback).toContain('unknown_variable')
+    // The whole report stays small no matter how many rows share the defect.
+    expect(JSON.stringify(result).length).toBeLessThan(10_000)
+    expect(await openForkOutcome(result.forkDocId)).toMatch(/fork not found/)
+  }, 60_000)
+
+  test('two broken columns: one finding per column', async () => {
+    const batches: UserAction[][] = [
+      [
+        [
+          'AddTable',
+          'TwoBad',
+          [
+            { id: 'A', type: 'Numeric', isFormula: false, formula: '' },
+            { id: 'Bad1', type: 'Any', isFormula: true, formula: 'unknown_variable' },
+            { id: 'Bad2', type: 'Any', isFormula: true, formula: '1 / 0' }
+          ]
+        ]
+      ],
+      [['BulkAddRecord', 'TwoBad', [null, null, null], { A: [1, 2, 3] }]]
+    ]
+
+    const result = await validateActions(env, docId, batches)
+
+    const summary = result.findings
+      .map((f) => [f.colId, f.name, f.count, f.rowIds])
+      .sort((a, b) => String(a[0]).localeCompare(String(b[0])))
+    expect(summary).toEqual([
+      ['Bad1', 'NameError', 3, [1, 2, 3]],
+      ['Bad2', 'ZeroDivisionError', 3, [1, 2, 3]]
+    ])
+  }, 60_000)
+
+  test('one column raising two exception classes: one finding per class with its own rows', async () => {
+    const batches: UserAction[][] = [
+      [
+        [
+          'AddTable',
+          'Split',
+          [
+            { id: 'A', type: 'Numeric', isFormula: false, formula: '' },
+            {
+              id: 'Bad',
+              type: 'Any',
+              isFormula: true,
+              formula: '1 / $A if $A < 100 else $A + "x"'
+            }
+          ]
+        ]
+      ],
+      [['BulkAddRecord', 'Split', [null, null, null, null, null], { A: [0, 100, 0, 100, 0] }]]
+    ]
+
+    const result = await validateActions(env, docId, batches)
+
+    const summary = result.findings
+      .map((f) => [f.colId, f.name, f.count, f.rowIds])
+      .sort((a, b) => String(a[1]).localeCompare(String(b[1])))
+    expect(summary).toEqual([
+      ['Bad', 'TypeError', 2, [2, 4]],
+      ['Bad', 'ZeroDivisionError', 3, [1, 3, 5]]
+    ])
+    for (const f of result.findings) expect(f.traceback).toContain(f.name)
   }, 60_000)
 
   test('a fork docId is refused upfront with the trunk id spelled out', async () => {

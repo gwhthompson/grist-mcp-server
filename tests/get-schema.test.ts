@@ -5,14 +5,16 @@
  * of the dead MCP harness.
  *
  * Beyond the anchors: the pages half. `includePages` output has to be usable
- * as-is by grist_apply_spec's layout ops — the DSL text promises exactly that —
- * so the last tests feed getSchema's own viewRef/sectionRefs straight into
- * executePagesOp and check the doc moved.
+ * as-is by grist_apply_spec's set_page — the tool text promises exactly that —
+ * so the page tests feed getSchema's own viewRef and widgets straight back in
+ * (through the strict input schema, as a client's arguments would arrive) and
+ * check the doc moved, or stayed byte-identical when nothing was edited.
  */
 
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { type GristEnv, getEnv } from '../src/env.js'
 import { rest } from '../src/rest.js'
+import { ApplySpecSchema, runApplySpec } from '../src/tools/apply-spec.js'
 import { getSchema } from '../src/tools/get-schema.js'
 import { executePagesOp, type PagesOpResult } from '../src/tools/pages.js'
 import { type DocHandle, WsConnection } from '../src/ws.js'
@@ -301,15 +303,17 @@ describe('includePages', () => {
     expect(dash?.widgets.map((w) => w.title)).toEqual(['', '', ''])
   }, 30_000)
 
-  test('summary widgets name their source table (from _grist_Tables, not the section)', async () => {
+  test('summary widgets are their SOURCE table + groupBy (from _grist_Tables, not the section)', async () => {
     const result = await getSchema(env, { docId, includePages: true })
     const sales = result.pages?.find((p) => p.name === 'Sales')
     const summary = sales?.widgets[2]
 
-    expect(summary?.tableId).toBe('Contacts_summary_Status')
-    expect(summary?.summarySourceTable).toBe('Contacts')
-    // Non-summary widgets carry no such key at all.
-    expect(sales?.widgets[0]).not.toHaveProperty('summarySourceTable')
+    // set_page's declaration of the widget — not the engine's physical summary table id.
+    expect(summary?.tableId).toBe('Contacts')
+    expect(summary?.groupBy).toEqual(['Status'])
+    expect(summary).not.toHaveProperty('summarySourceTable')
+    // Non-summary widgets carry no groupBy key at all.
+    expect(sales?.widgets[0]).not.toHaveProperty('groupBy')
   }, 30_000)
 
   test('the summary table is in the stubs, though the engine Python nests it', async () => {
@@ -325,16 +329,16 @@ describe('includePages', () => {
     expect(linked?.widgets).toHaveLength(2)
 
     // The source widget is unlinked, so it carries neither key at all.
-    expect(linked?.widgets[0]).not.toHaveProperty('linkedTo')
+    expect(linked?.widgets[0]).not.toHaveProperty('linkTo')
     expect(linked?.widgets[0]).not.toHaveProperty('linkVia')
-    // The child names the section it follows and the Ref column the link travels through —
-    // exactly what set_page's linkTo/linkVia take back.
-    expect(linked?.widgets[1]?.linkedTo).toBe(linked?.widgets[0]?.sectionRef as number)
+    // The child names the widget it follows by its INDEX on the page (set_page's linkTo, never
+    // a sectionRef) and the Ref column the link travels through.
+    expect(linked?.widgets[1]?.linkTo).toBe(0)
     expect(linked?.widgets[1]?.linkVia).toBe('Contact')
 
     // Unlinked widgets everywhere else stay clean — no residue leaks into the report.
     const sales = result.pages?.find((p) => p.name === 'Sales')
-    expect(sales?.widgets.every((w) => w.linkedTo === undefined)).toBe(true)
+    expect(sales?.widgets.every((w) => w.linkTo === undefined)).toBe(true)
   }, 30_000)
 
   test('its ids and widget fields feed straight back into set_page', async () => {
@@ -343,38 +347,35 @@ describe('includePages', () => {
     const widgets = sales?.widgets ?? []
     expect(widgets).toHaveLength(3)
 
-    const conn = await WsConnection.connect(env)
-    try {
-      const doc = await conn.openDoc(docId)
-      const apply = (actions: Parameters<DocHandle['applyUserActions']>[0]) =>
-        doc.applyUserActions(actions)
-
-      // The reported widgets are declared back verbatim; only the layout and the page name
-      // change. Leaves are indexes into that declared array — two side by side over one.
-      await executePagesOp(
-        {
-          op: 'set_page',
-          viewRef: sales?.viewRef as number,
-          name: 'Sales Review',
-          widgets: widgets.map((w) => ({ sectionRef: w.sectionRef, tableId: w.tableId })),
-          layout: [{ columns: [0, 1] }, { widget: 2 }]
-        },
-        doc,
-        apply
-      )
-
-      const layoutSpec = metaRows(await conn.openDoc(docId), '_grist_Views').find(
-        (v) => v.id === sales?.viewRef
-      )?.layoutSpec as string
-      expect(JSON.parse(layoutSpec)).toEqual({
-        children: [
-          { children: [{ leaf: widgets[0]?.sectionRef }, { leaf: widgets[1]?.sectionRef }] },
-          { leaf: widgets[2]?.sectionRef }
+    // The reported widgets are declared back verbatim; only the layout and the page name
+    // change. Leaves are indexes into that declared array — two side by side over one.
+    const r = await runApplySpec(
+      env,
+      ApplySpecSchema.parse({
+        docId,
+        operations: [
+          {
+            op: 'set_page',
+            viewRef: sales?.viewRef,
+            name: 'Sales Review',
+            widgets,
+            layout: [{ columns: [0, 1] }, { widget: 2 }]
+          }
         ]
       })
-    } finally {
-      conn.close()
-    }
+    )
+    expect(r.success).toBe(true)
+    expect(r.applied?.[0]?.summary).toContain('0 widget(s) added, 0 changed, 0 removed')
+
+    const view = (
+      await rest<{ records: Row[] }>(env, 'GET', `/docs/${docId}/tables/_grist_Views/records`)
+    ).records.find((v) => v.id === sales?.viewRef)
+    expect(JSON.parse(view?.fields.layoutSpec as string)).toEqual({
+      children: [
+        { children: [{ leaf: widgets[0]?.sectionRef }, { leaf: widgets[1]?.sectionRef }] },
+        { leaf: widgets[2]?.sectionRef }
+      ]
+    })
 
     const after = await getSchema(env, { docId, includePages: true })
     expect(after.pages?.map((p) => p.name)).toContain('Sales Review')
@@ -566,14 +567,131 @@ describe('includeColumns + widget config (the read half of formatting/rules roun
       widgetType: 'custom',
       custom: { url: 'https://example.com/w', access: 'none' }
     })
-    expect(summary).toMatchObject({
-      tableId: 'Orders_summary_Contact',
-      summarySourceTable: 'Orders',
-      groupBy: ['Contact']
-    })
+    expect(summary).toMatchObject({ tableId: 'Orders', groupBy: ['Contact'] })
+    expect(summary).not.toHaveProperty('summarySourceTable')
+    // Its columns are the summary table's own — what set_page's columns name for a groupBy widget.
     expect(summary?.columns).toEqual(expect.arrayContaining(['Contact', 'count']))
-    // A same-record link has no column: linkedTo without linkVia.
-    expect(card).toMatchObject({ widgetType: 'card', linkedTo: sectionRefs[0] })
+    // A same-record link has no column: linkTo (the grid's index on the page) without linkVia.
+    expect(card).toMatchObject({ widgetType: 'card', linkTo: 0 })
     expect(card?.linkVia).toBeUndefined()
   }, 30_000)
+})
+
+describe('includePages widgets are set_page’s own vocabulary — a page round-trips verbatim', () => {
+  let viewRef = 0
+  let sectionRefs: number[] = []
+
+  beforeAll(async () => {
+    // A parent, a child with a Ref to it, and a page with every link shape set_page can
+    // declare: a Ref link (with linkVia), a summary widget, a widget filtered by that
+    // summary's selected group, and a same-table detail card.
+    const r = await runApplySpec(env, {
+      docId,
+      operations: [
+        { op: 'add_table', tableId: 'Accounts', columns: [{ colId: 'Name', type: 'Text' }] },
+        {
+          op: 'add_table',
+          tableId: 'Deals',
+          columns: [
+            { colId: 'Title', type: 'Text' },
+            { colId: 'Account', type: 'Ref:Accounts' },
+            { colId: 'Stage', type: 'Choice', widgetOptions: { choices: ['Open', 'Won'] } },
+            { colId: 'Amount', type: 'Numeric' }
+          ]
+        },
+        {
+          op: 'create_page',
+          name: 'Pipeline',
+          widgets: [
+            { tableId: 'Accounts', widgetType: 'grid', title: 'Accounts' },
+            {
+              tableId: 'Deals',
+              widgetType: 'grid',
+              title: 'Deals for account',
+              linkTo: 0,
+              linkVia: 'Account',
+              columns: ['Title', 'Stage', 'Amount'],
+              sort: ['-Amount'],
+              filters: [{ colId: 'Stage', included: ['Won'] }]
+            },
+            {
+              tableId: 'Deals',
+              groupBy: ['Stage'],
+              title: 'By stage',
+              columns: ['Stage', 'count', 'Amount']
+            },
+            { tableId: 'Deals', widgetType: 'grid', title: 'Deals in stage', linkTo: 2 },
+            { tableId: 'Accounts', widgetType: 'card', title: 'Account detail', linkTo: 0 }
+          ]
+        }
+      ]
+    })
+    if (!r.success) throw new Error(`the Pipeline fixture failed to build: ${r.message}`)
+    const page = r.applied?.find((s) => s.op === 'create_page')
+    viewRef = page?.resolvedViewRef as number
+    sectionRefs = page?.resolvedSectionRefs as number[]
+  }, 60_000)
+
+  test('reports exactly what set_page takes: linkTo as a page index, a summary as tableId + groupBy', async () => {
+    const result = await getSchema(env, { docId, includePages: true })
+    const page = result.pages?.find((p) => p.viewRef === viewRef)
+    const [accounts, deals, byStage, inStage, card] = page?.widgets ?? []
+    expect(page?.widgets.map((w) => w.sectionRef)).toEqual(sectionRefs)
+
+    expect(accounts).toEqual({
+      sectionRef: sectionRefs[0] as number,
+      tableId: 'Accounts',
+      widgetType: 'grid',
+      title: 'Accounts',
+      columns: ['Name']
+    })
+    // A Ref link: the SOURCE widget's index on this page, and the column it travels through.
+    expect(deals).toEqual({
+      sectionRef: sectionRefs[1] as number,
+      tableId: 'Deals',
+      widgetType: 'grid',
+      title: 'Deals for account',
+      linkTo: 0,
+      linkVia: 'Account',
+      columns: ['Title', 'Stage', 'Amount'],
+      sort: ['-Amount'],
+      filters: [{ colId: 'Stage', included: ['Won'], pinned: true }]
+    })
+    // A summary widget names its SOURCE table plus groupBy — set_page's declaration, not the
+    // engine's physical table (which the stubs still list, for add_column / grist_query).
+    expect(byStage).toEqual({
+      sectionRef: sectionRefs[2] as number,
+      tableId: 'Deals',
+      groupBy: ['Stage'],
+      widgetType: 'grid',
+      title: 'By stage',
+      columns: ['Stage', 'count', 'Amount']
+    })
+    expect(result.stubs).toContain('class Deals_summary_Stage:')
+    // Filtered by a summary's selected group, and a same-table card: links with no column.
+    expect(inStage).toMatchObject({ tableId: 'Deals', linkTo: 2 })
+    expect(inStage).not.toHaveProperty('linkVia')
+    expect(card).toMatchObject({ tableId: 'Accounts', widgetType: 'card', linkTo: 0 })
+    expect(card).not.toHaveProperty('linkVia')
+  }, 30_000)
+
+  test('the page’s widgets pass back into set_page unchanged: nothing written, nothing different', async () => {
+    const first = await getSchema(env, { docId, includePages: true })
+    const page = first.pages?.find((p) => p.viewRef === viewRef)
+    expect(page?.widgets).toHaveLength(5)
+
+    // The strict input schema is the gate the finding tripped on ("Unrecognized key"), so the
+    // read-back goes through it verbatim, exactly as an MCP client's arguments would.
+    const params = ApplySpecSchema.parse({
+      docId,
+      operations: [{ op: 'set_page', viewRef, widgets: page?.widgets }]
+    })
+    const r = await runApplySpec(env, params)
+    expect(r.success).toBe(true)
+    expect(r.applied?.[0]?.summary).toContain('0 widget(s) added, 0 changed, 0 removed')
+    expect(r.applied?.[0]?.resolvedSectionRefs).toEqual(sectionRefs)
+
+    const second = await getSchema(env, { docId, includePages: true })
+    expect(second.pages?.find((p) => p.viewRef === viewRef)).toEqual(page)
+  }, 60_000)
 })

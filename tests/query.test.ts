@@ -71,6 +71,20 @@ beforeAll(async () => {
       { fields: { Customer: 'Dave', Amount: 400, Status: 'Pending', Due: 1711526400 } }
     ]
   })
+
+  // Date-filter fixtures: a Date, a DateTime, and a Text column holding a date-shaped
+  // string (which must NOT be converted).
+  await createTable(env, docId, 'Deadlines', [
+    { id: 'Title', fields: { type: 'Text', label: 'Title' } },
+    { id: 'Due', fields: { type: 'Date', label: 'Due' } },
+    { id: 'At', fields: { type: 'DateTime:UTC', label: 'At' } }
+  ])
+  await rest(env, 'POST', `/docs/${docId}/tables/Deadlines/records`, {
+    records: [
+      { fields: { Title: 'Launch', Due: 1769817600, At: 1769851800 } }, // 2026-01-31, 09:30Z
+      { fields: { Title: '2026-02-14', Due: 1771027200, At: 1771091100 } } // 2026-02-14, 17:45Z
+    ]
+  })
 }, 120_000)
 
 afterAll(async () => {
@@ -193,6 +207,78 @@ describe('records lane — typed decode (closed tag set)', () => {
       const r = await query({ tableId: 'Invoices', where: { Owner: 'Alice' } })
       expect(r.rowCount).toBe(0)
       expect(r.note).toMatch(/STORED value/)
+      expect(r.note).toMatch(/Date\/DateTime column by an ISO date/)
+    },
+    TIMEOUT
+  )
+})
+
+describe('records lane — Date/DateTime filters round-trip the decoded form', () => {
+  test(
+    'a Date column filtered by the ISO date string it reads back as',
+    async () => {
+      const r = await query({ tableId: 'Deadlines', where: { Due: '2026-01-31' } })
+      expect(r.records.map((x) => x.Title)).toEqual(['Launch'])
+      expect(r.records[0]?.Due).toBe('2026-01-31')
+      expect(r.note).toBeUndefined()
+    },
+    TIMEOUT
+  )
+
+  test(
+    'a DateTime column filtered by an ISO datetime string, zoned or not (zone-less is UTC)',
+    async () => {
+      const zoned = await query({ tableId: 'Deadlines', where: { At: '2026-01-31T09:30:00Z' } })
+      expect(zoned.records.map((x) => x.Title)).toEqual(['Launch'])
+      const bare = await query({ tableId: 'Deadlines', where: { At: '2026-02-14T17:45:00' } })
+      expect(bare.records.map((x) => x.Title)).toEqual(['2026-02-14'])
+    },
+    TIMEOUT
+  )
+
+  test(
+    'the epoch-seconds number still matches, and mixes with strings in an IN list',
+    async () => {
+      const epoch = await query({ tableId: 'Deadlines', where: { Due: 1769817600 } })
+      expect(epoch.records.map((x) => x.Title)).toEqual(['Launch'])
+      const mixed = await query({
+        tableId: 'Deadlines',
+        where: { Due: [1769817600, '2026-02-14'] },
+        sort: ['Due']
+      })
+      expect(mixed.records.map((x) => x.Title)).toEqual(['Launch', '2026-02-14'])
+    },
+    TIMEOUT
+  )
+
+  test(
+    'a date-shaped string against a Text column is matched as text, not converted',
+    async () => {
+      const r = await query({ tableId: 'Deadlines', where: { Title: '2026-02-14' } })
+      expect(r.rowCount).toBe(1)
+      expect(r.records[0]?.Due).toBe('2026-02-14')
+    },
+    TIMEOUT
+  )
+
+  test(
+    'a non-ISO string on a Date column still 0-matches with the hint naming the accepted forms',
+    async () => {
+      const r = await query({ tableId: 'Deadlines', where: { Due: '31/01/2026' } })
+      expect(r.rowCount).toBe(0)
+      expect(r.note).toMatch(/epoch-seconds number/)
+    },
+    TIMEOUT
+  )
+
+  test(
+    'an IN list on a Date column refuses a non-ISO member rather than dropping it',
+    async () => {
+      await expect(
+        query({ tableId: 'Deadlines', where: { Due: ['2026-01-31', '02/14/2026'] } })
+      ).rejects.toThrow(
+        /Column "Due" has type Date but received the string "02\/14\/2026", which is not an ISO date/
+      )
     },
     TIMEOUT
   )

@@ -13,10 +13,9 @@ const execFileAsync = promisify(execFile)
 // Single boot key for all environments (dev + test)
 const BOOT_KEY = 'grist_mcp_boot_key'
 
-// Docker image — pinned to the grist-core tag every wire fact in src/ was probed against.
-// Was ':latest'; pinned so dev + CI test against the exact version the wire-format
-// behaviour is verified against, rather than a moving tag.
-const GRIST_IMAGE = 'gristlabs/grist:1.7.17'
+// The gate's reproducible baseline. Drift is caught by the weekly full-suite run on :latest
+// (grist-compatibility.yml); bump only when that run fails or a newer Grist feature is needed.
+const GRIST_IMAGE = 'gristlabs/grist:1.7.20'
 
 // Container port inside Docker
 const CONTAINER_PORT = 8484

@@ -36,6 +36,8 @@ describe('bin.ts over stdio', () => {
     try {
       expect(client.getServerVersion()?.name).toBe('grist-mcp-server')
       expect(client.getInstructions()).toContain('grist_apply_spec')
+      // No tool deletes a document; the model must be told before it makes scratch ones.
+      expect(client.getInstructions()).toContain('No tool deletes a document')
       const { tools } = await client.listTools()
       expect(tools).toHaveLength(5)
 

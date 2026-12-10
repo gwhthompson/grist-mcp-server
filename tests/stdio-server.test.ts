@@ -5,9 +5,10 @@
  * its own suite calling the core directly.
  */
 
-import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
-import { Client } from '@modelcontextprotocol/client'
+import { afterAll, beforeAll, describe, expect, spyOn, test } from 'bun:test'
+import { Client, InMemoryTransport } from '@modelcontextprotocol/client'
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio'
+import { createServer } from '../src/index.js'
 import { ensureGrist } from './preload.js'
 
 let client: Client
@@ -30,7 +31,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await client?.close()
-})
+}, 30_000)
 
 describe('stdio server', () => {
   test('initialize carries the server identity and the instructions', () => {
@@ -73,5 +74,25 @@ describe('stdio server', () => {
     expect(result.isError).toBe(true)
     const text = (result.content as Array<{ text: string }>)[0]?.text ?? ''
     expect(text).toContain('grist_get_schema failed')
+  }, 30_000)
+
+  test('a non-Error throw is reported by its text, not as "undefined"', async () => {
+    // rest.ts rethrows whatever fetch threw; a mocked fetch cannot reach the
+    // spawned process, so this one case drives createServer() in-process.
+    const [clientSide, serverSide] = InMemoryTransport.createLinkedPair()
+    await createServer().connect(serverSide)
+    const local = new Client({ name: 'v6-stdio-test', version: '0.0.0' })
+    await local.connect(clientSide)
+    const fetchSpy = spyOn(globalThis, 'fetch').mockRejectedValue('socket hung up')
+    try {
+      const result = await local.callTool({ name: 'grist_get_workspaces', arguments: {} })
+      expect(result.isError).toBe(true)
+      expect((result.content as Array<{ text: string }>)[0]?.text).toBe(
+        'grist_get_workspaces failed: socket hung up'
+      )
+    } finally {
+      fetchSpy.mockRestore()
+      await local.close()
+    }
   }, 30_000)
 })

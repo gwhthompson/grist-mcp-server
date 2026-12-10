@@ -192,6 +192,26 @@ describe('conditional where-ops (subsumes bulk_update_where)', () => {
     for (const r of rows) expect(r.fields.Flagged).toBe(false) // nothing written
   }, 60_000)
 
+  test('a spec that commits nothing (dry runs only) carries no undoToken, and says so', async () => {
+    const result = await apply([
+      {
+        op: 'update_where',
+        tableId: 'Invoices',
+        where: { Status: 'Overdue' },
+        set: { Flagged: true },
+        dryRun: true
+      },
+      { op: 'delete_where', tableId: 'Invoices', where: { Customer: 'Nobody' }, dryRun: true }
+    ])
+    expect(result.success).toBe(true)
+    expect(result.applied).toHaveLength(2)
+    // An empty token would promise an undo that does not exist.
+    expect(result.undoToken).toBeUndefined()
+    expect(result.atomicityNote).toBeUndefined()
+    expect(result.message).toMatch(/nothing to undo and no undoToken/)
+    expect(result.message).not.toMatch(/Pass the undoToken/)
+  }, 60_000)
+
   test('update_where: applies a single-value filter', async () => {
     const result = await apply([
       {
@@ -311,6 +331,7 @@ describe('encode validation, where-encoder, resolved ids (#28)', () => {
     expect(result.failedOpIndex).toBe(0)
     expect(result.partial).toBe(false) // rejected at compile — nothing reached the engine
     expect(result.message).toMatch(/hidden AltText/i)
+    expect(result.message).not.toMatch(/\.\./) // the detail's own full stop is not doubled
 
     expect((await records(env, docId, 'Bananas')).length).toBe(0)
   }, 60_000)
@@ -339,6 +360,7 @@ describe('encode validation, where-encoder, resolved ids (#28)', () => {
     ])
     expect(result.success).toBe(false)
     expect(result.message).toMatch(/does not exist in table "People"/)
+    expect(result.message).not.toMatch(/\.\./)
   }, 60_000)
 
   test('must-not-over-reject: currency/grouping strings the engine coerces still SUCCEED', async () => {
@@ -375,14 +397,101 @@ describe('encode validation, where-encoder, resolved ids (#28)', () => {
     expect((await records(env, docId, 'Assignments'))[0]?.fields.Done).toBe(false)
   }, 60_000)
 
-  test('a name-colliding add_table reports the engine-resolved id (People → People2)', async () => {
-    // People already exists; ask for it again.
+  test('add_table on an existing tableId is REFUSED at compile — never suffixed to Orders2', async () => {
+    const spec: ApplySpecParams['operations'] = [
+      { op: 'add_table', tableId: 'Orders', columns: [{ colId: 'Item', type: 'Text' }] },
+      { op: 'add_records', tableId: 'Orders', records: [{ Item: 'a' }, { Item: 'b' }] }
+    ]
+    const first = await apply(spec)
+    expect(first.success).toBe(true)
+    expect((await records(env, docId, 'Orders')).length).toBe(2)
+
+    // The engine does not fail a collision: it minted Orders2 and reported success while the
+    // add_records wrote its rows into the ORIGINAL Orders — a naive retry doubled the table.
+    const second = await apply(spec)
+    expect(second.success).toBe(false)
+    expect(second.failedOpIndex).toBe(0)
+    expect(second.partial).toBe(false)
+    expect(second.message).toMatch(/Table "Orders" already exists/)
+    expect(second.message).toMatch(/retry/)
+    expect((await records(env, docId, 'Orders')).length).toBe(2)
+    const { tables } = await rest<{ tables: Array<{ id: string }> }>(
+      env,
+      'GET',
+      `/docs/${docId}/tables`
+    )
+    expect(tables.some((t) => t.id === 'Orders2')).toBe(false)
+
+    // validate mode reports the same refusal as a structural error — never "Validation passed".
+    const validated = await runApplySpec(env, { docId, mode: 'validate', operations: spec })
+    expect(validated.success).toBe(true)
+    expect(validated.validation?.ok).toBe(false)
+    expect(validated.validation?.structuralError).toMatch(/operation 0 \(add_table\)/)
+    expect(validated.validation?.structuralError).toMatch(/Table "Orders" already exists/)
+    expect(validated.message).toMatch(/Validation found issues/)
+  }, 90_000)
+
+  test('rename_table onto an existing tableId is REFUSED — later ops never land in the original', async () => {
+    const spec: ApplySpecParams['operations'] = [
+      { op: 'add_table', tableId: 'Staging', columns: [{ colId: 'Name', type: 'Text' }] },
+      { op: 'rename_table', tableId: 'Staging', newTableId: 'People' },
+      { op: 'add_records', tableId: 'People', records: [{ Name: 'stray' }] }
+    ]
+    const before = (await records(env, docId, 'People')).length
+
+    // The engine stored the rename as People2 and reported success while the add_records wrote
+    // its row into the ORIGINAL People.
+    const result = await apply(spec)
+    expect(result.success).toBe(false)
+    expect(result.failedOpIndex).toBe(1)
+    expect(result.message).toMatch(
+      /Table "People" already exists.*rename_table would store it as "People2"/
+    )
+    expect((await records(env, docId, 'People')).length).toBe(before)
+    const { tables } = await rest<{ tables: Array<{ id: string }> }>(
+      env,
+      'GET',
+      `/docs/${docId}/tables`
+    )
+    expect(tables.map((t) => t.id).filter((id) => /^(Staging|People2)$/.test(id))).toEqual([])
+
+    const validated = await runApplySpec(env, { docId, mode: 'validate', operations: spec })
+    expect(validated.validation?.ok).toBe(false)
+    expect(validated.validation?.structuralError).toMatch(/operation 1 \(rename_table\)/)
+  }, 90_000)
+
+  test('add_column on an existing colId is refused the same way, and nothing is written', async () => {
     const result = await apply([
-      { op: 'add_table', tableId: 'People', columns: [{ colId: 'Name', type: 'Text' }] }
+      { op: 'add_column', tableId: 'People', column: { colId: 'Name', type: 'Text' } }
     ])
-    expect(result.success).toBe(true)
-    expect(result.applied?.[0]?.resolvedTableId).toBe('People2')
-    expect(result.applied?.[0]?.summary).toMatch(/auto-renamed to avoid a name collision/)
+    expect(result.success).toBe(false)
+    expect(result.failedOpIndex).toBe(0)
+    expect(result.message).toMatch(/Column "Name" already exists in table "People"/)
+    const { columns } = await rest<{ columns: Array<{ id: string }> }>(
+      env,
+      'GET',
+      `/docs/${docId}/tables/People/columns`
+    )
+    expect(columns.map((c) => c.id).filter((id) => id.startsWith('Name'))).toEqual(['Name'])
+  }, 60_000)
+
+  test('a write into an EXISTING formula column is refused before the wire', async () => {
+    // isFormula/formula come off the openDoc meta (buildDocSchema), not the spec's own projection.
+    await createTable(env, docId, 'Priced', [
+      { id: 'Amount', fields: { type: 'Numeric', label: 'Amount' } },
+      {
+        id: 'Double',
+        fields: { type: 'Numeric', label: 'Double', isFormula: true, formula: '$Amount * 2' }
+      }
+    ])
+    const result = await apply([
+      { op: 'add_records', tableId: 'Priced', records: [{ Amount: 1, Double: 5 }] }
+    ])
+    expect(result.success).toBe(false)
+    expect(result.failedOpIndex).toBe(0)
+    expect(result.partial).toBe(false)
+    expect(result.message).toMatch(/"Priced\.Double" is a formula column/)
+    expect((await records(env, docId, 'Priced')).length).toBe(0)
   }, 60_000)
 })
 
@@ -625,6 +734,22 @@ describe('pristine-Table1 auto-drop', () => {
       operations: [{ op: 'add_records', tableId: 'Table1', records: [{ A: 1 }] }]
     })
     expect(r.success).toBe(true)
+    expect(await tableIds(fresh)).toEqual(['Table1'])
+  }, 60_000)
+
+  test('a spec that creates and removes its only real table keeps Table1 — never zero tables', async () => {
+    // The engine is happy to leave a doc with no table at all (live-proven); the tool is not.
+    const fresh = await createTestDoc(env, wsId, 'T1Last')
+    const r = await runApplySpec(env, {
+      docId: fresh,
+      operations: [
+        { op: 'add_table', tableId: 'Foo', columns: [{ colId: 'N', type: 'Int' }] },
+        { op: 'add_records', tableId: 'Foo', records: [{ N: 1 }] },
+        { op: 'remove_table', tableId: 'Foo' }
+      ]
+    })
+    expect(r.success).toBe(true)
+    expect(r.message).not.toContain('Table1')
     expect(await tableIds(fresh)).toEqual(['Table1'])
   }, 60_000)
 })

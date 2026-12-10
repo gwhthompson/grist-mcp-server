@@ -101,7 +101,8 @@ interface SchemaReport {
       tableId: string
       widgetType: string
       title: string
-      linkedTo?: number
+      groupBy?: string[]
+      linkTo?: number
       linkVia?: string
     }>
   }>
@@ -792,13 +793,16 @@ describe('Architect end to end over stdio', () => {
         'Portfolio page'
       )
       expect(pf.viewRef).toBe(portfolio.viewRef)
+      // linkTo is the source widget's INDEX on the page — set_page's own vocabulary, so the
+      // array can go straight back in — never a sectionRef.
+      expect(pf.widgets.map((w) => w.sectionRef)).toEqual(portfolio.sections)
       expect(
-        pf.widgets.map((w) => [w.tableId, w.widgetType, w.linkedTo ?? 0, w.linkVia ?? ''])
+        pf.widgets.map((w) => [w.tableId, w.widgetType, w.linkTo ?? null, w.linkVia ?? ''])
       ).toEqual([
-        ['Clients', 'grid', 0, ''],
-        ['Projects', 'grid', must(portfolio.sections[0], 'Clients section'), 'Client'],
-        ['Tasks', 'grid', must(portfolio.sections[1], 'Projects section'), 'Project'],
-        ['People', 'card_list', 0, '']
+        ['Clients', 'grid', null, ''],
+        ['Projects', 'grid', 0, 'Client'],
+        ['Tasks', 'grid', 1, 'Project'],
+        ['People', 'card_list', null, '']
       ])
       const tm = must(
         r.pages?.find((p) => p.name === 'Team'),
@@ -1162,16 +1166,21 @@ describe('Architect end to end over stdio', () => {
         'Dashboard page'
       )
       const widgets = dashboard.widgets as Array<Record<string, unknown>>
+      // A summary widget reads back as set_page declared it: SOURCE table + groupBy (the
+      // physical Projects_summary_Status stays in the table list, not in the widget).
       expect(widgets[0]).toMatchObject({
-        tableId: 'Projects_summary_Status',
+        tableId: 'Projects',
         groupBy: ['Status'],
         columns: ['Status', 'count', 'Budget', 'Spent']
       })
+      expect(widgets[0]).not.toHaveProperty('summarySourceTable')
       expect(widgets[1]).toMatchObject({
+        linkTo: 0,
         sort: ['-Budget'],
         filters: [{ colId: 'Budget', min: 10000, pinned: true }],
         columns: ['Name', 'Client', 'Budget', 'Spent', 'Health']
       })
+      expect(widgets[2]).toMatchObject({ widgetType: 'card', linkTo: 1 })
       expect(widgets[3]).toMatchObject({
         widgetType: 'chart',
         chart: { type: 'bar', options: { stacked: true } },

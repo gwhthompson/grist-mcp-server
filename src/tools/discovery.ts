@@ -42,8 +42,8 @@ interface WorkspaceRow {
 // ─────────────────────────────────────────────────────────────────────────────
 
 export interface GetWorkspacesParams {
-  name_contains?: string
-  detail_level?: 'summary' | 'detailed'
+  nameContains?: string
+  detailLevel?: 'summary' | 'detailed'
   offset?: number
   limit?: number
 }
@@ -60,15 +60,15 @@ const WorkspaceSummarySchema = z.object({
     })
   ),
   access: z.string().describe('Your role on the workspace: owners, editors or viewers.'),
-  orgDomain: z.string().optional().describe('detail_level "detailed" only.'),
-  createdAt: z.string().optional().describe('detail_level "detailed" only.'),
-  updatedAt: z.string().optional().describe('detail_level "detailed" only.')
+  orgDomain: z.string().optional().describe('detailLevel "detailed" only.'),
+  createdAt: z.string().optional().describe('detailLevel "detailed" only.'),
+  updatedAt: z.string().optional().describe('detailLevel "detailed" only.')
 })
 
 /** The report shape — declared as the tool's outputSchema, so it is also the type the core returns. */
 export const GetWorkspacesOutputSchema = z.object({
   items: z.array(WorkspaceSummarySchema),
-  total: z.number().describe('Workspaces matching name_contains across every org, before paging.'),
+  total: z.number().describe('Workspaces matching nameContains across every org, before paging.'),
   offset: z.number(),
   limit: z.number(),
   hasMore: z.boolean(),
@@ -85,7 +85,7 @@ export async function getWorkspaces(
   env: GristEnv,
   params: GetWorkspacesParams = {}
 ): Promise<GetWorkspacesOutput> {
-  const detailed = params.detail_level === 'detailed'
+  const detailed = params.detailLevel === 'detailed'
   const orgs = await rest<OrgRow[]>(env, 'GET', '/orgs')
 
   const perOrg = await Promise.all(
@@ -108,7 +108,7 @@ export async function getWorkspaces(
     })
   )
 
-  const search = params.name_contains?.toLowerCase()
+  const search = params.nameContains?.toLowerCase()
   const matched = search
     ? perOrg.flat().filter((ws) => ws.name.toLowerCase().includes(search))
     : perOrg.flat()
@@ -148,14 +148,14 @@ export async function getWorkspaces(
 // ─────────────────────────────────────────────────────────────────────────────
 
 export const GetWorkspacesSchema = z.strictObject({
-  name_contains: z
+  nameContains: z
     .string()
     .optional()
     .describe('Substring match (1-100 chars)')
     .refine((v) => v === undefined || (v.length > 0 && v.length <= 100), {
-      error: 'name_contains must be 1-100 characters'
+      error: 'nameContains must be 1-100 characters'
     }),
-  detail_level: z
+  detailLevel: z
     .enum(['summary', 'detailed'])
     .default('summary')
     .describe('summary: basic. detailed: +permissions, timestamps'),
@@ -179,7 +179,7 @@ export const GET_WORKSPACES_TOOL = {
   description:
     'List every Grist workspace you can access, across all orgs, with the documents each one holds — ' +
     'this is how you find a docId for the other tools and a workspaceId for grist_create_document. ' +
-    'Filter by workspace name with name_contains and page with offset/limit; detail_level "detailed" ' +
+    'Filter by workspace name with nameContains and page with offset/limit; detailLevel "detailed" ' +
     'adds the org domain and timestamps. Each document comes back as {docId, name}; the docId is the ' +
     '22-character id every document-scoped tool takes. Read-only and safe to repeat.',
   purpose: 'List workspaces with their documents',

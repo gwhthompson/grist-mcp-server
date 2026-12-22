@@ -11,12 +11,13 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { Client, InMemoryTransport, type Tool } from '@modelcontextprotocol/client'
 import { z } from 'zod'
+import { listMemberSql, wholeListSql } from '../src/compile.js'
 import { createServer, SERVER_INSTRUCTIONS, SERVER_NAME } from '../src/index.js'
 import { APPLY_SPEC_TOOL, ApplySpecOutputSchema } from '../src/tools/apply-spec.js'
 import { GET_WORKSPACES_TOOL, GetWorkspacesOutputSchema } from '../src/tools/discovery.js'
 import { CREATE_DOCUMENT_TOOL, CreateDocumentOutputSchema } from '../src/tools/documents.js'
 import { GET_SCHEMA_TOOL, GetSchemaOutputSchema } from '../src/tools/get-schema.js'
-import { QUERY_TOOL, QueryOutputSchema } from '../src/tools/query.js'
+import { QUERY_TOOL, QueryOutputSchema, WhereFilter } from '../src/tools/query.js'
 
 const META = [
   GET_WORKSPACES_TOOL,
@@ -277,6 +278,54 @@ describe('tools/call rejections (never reach Grist)', () => {
       })
     )
     expect(stringified).toContain('operations.0.op')
+  })
+
+  test('a list inside a filter list, or an object, is refused by every tool, with the SQL', async () => {
+    const docId = 'aaaaaaaaaaaaaaaaaaaaaa'
+    for (const value of [[['VIP', 'new']], [['VIP'], null], { gt: 5 }]) {
+      const where = { Tags: value }
+      const operation = (op: string) => ({ op, tableId: 'T', where, set: {} })
+      const [read, update, remove] = await Promise.all(
+        [
+          { name: 'grist_query', arguments: { docId, tableId: 'T', where } },
+          {
+            name: 'grist_apply_spec',
+            arguments: { docId, operations: [operation('update_where')] }
+          },
+          {
+            name: 'grist_apply_spec',
+            arguments: { docId, operations: JSON.stringify([operation('delete_where')]) }
+          }
+        ].map(async (request) => errorText(await client.callTool(request)))
+      )
+      for (const text of [read, update, remove]) {
+        expect(text).toContain(
+          '"where" takes one value for each column (null, a text, a number, true or false), or a flat list'
+        )
+        expect(text).toContain(
+          `${wholeListSql('Contacts', 'Tags')} the lists of exactly those values`
+        )
+        expect(text).toContain(listMemberSql('Contacts', 'Tags'))
+        expect(text).toContain('If the SQL fails with "malformed JSON"')
+        expect(text).toContain('For a range, or to look inside a list cell, use grist_query sql')
+      }
+      expect(update).toContain('operations.0.where.Tags')
+      expect(remove).toContain('operations.0.where.Tags')
+    }
+  })
+
+  test('both tools advertise one filter: a scalar, or a flat list of scalars', () => {
+    const wire = (name: string) =>
+      JSON.stringify(tools.find((tool) => tool.name === name)?.inputSchema)
+    const scalars = z.toJSONSchema(WhereFilter, { io: 'input', target: 'draft-7' })
+      .additionalProperties as { anyOf: Array<{ anyOf?: unknown[]; items?: unknown }> }
+    expect(scalars.anyOf[1]?.items).toEqual(scalars.anyOf[0])
+    expect(JSON.stringify(scalars.anyOf[0])).not.toContain('"array"')
+    expect(wire('grist_query').split(JSON.stringify(scalars))).toHaveLength(2)
+    expect(wire('grist_apply_spec').split(JSON.stringify(scalars))).toHaveLength(3)
+    const exceptions = 'A value a read shows may still not find its cell'
+    expect(wire('grist_query').split(exceptions)).toHaveLength(2)
+    expect(wire('grist_apply_spec').split(exceptions)).toHaveLength(2)
   })
 
   test('the advertised grist_apply_spec schema never uses oneOf (strict-mode safe)', () => {

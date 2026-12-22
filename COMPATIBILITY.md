@@ -24,7 +24,7 @@ misbehaviour.
 | 1.7.17 | 2026-09-07 | ✅ Passed (full gate + wire probes) |
 | 1.7.16 | 2026-09-07 | ✅ Passed (minimum supported — first release whose `AddEmptyRule` returns the rule column) |
 | 1.7.14 | 2026-06-04 | ✅ Passed on 3.0.0-era code (before conditional formatting) |
-| 1.7.13 | 2026-09-07 | ⚠️ 391/406 — conditional formatting fails (`AddEmptyRule` returns nothing before 1.7.16); everything else passes |
+| 1.7.13 | 2026-09-07 | ⚠️ 391/406 on the code of that date: conditional formatting failed (`AddEmptyRule` returns nothing before 1.7.16). Table reads, `update_where` and `delete_where` now need 1.7.14, the first release with `POST /docs/{docId}/tables/{tableId}/records/list` |
 
 ## Testing
 

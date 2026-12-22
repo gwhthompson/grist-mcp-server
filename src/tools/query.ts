@@ -1,15 +1,22 @@
 /**
  * grist_query — the read tool. Two lanes; `via` says which one answered.
  *
- *  - records (`tableId`): `?cellFormat=typed` tags each cell with its own type (a Date is ["d",ts],
+ *  - records (`tableId`): `cellFormat: "typed"` tags each cell with its own type (a Date is ["d",ts],
  *    a Ref ["R",table,rowId], a formula error ["E",name,msg]) where the default format gives bare
- *    numbers, so one GET reads a table and no column types are needed.
+ *    numbers, so one request reads a table and no column types are needed. It is a POST because a
+ *    filter of a few hundred values does not fit in a URL.
  *  - sql (`sql`): the statement goes to Grist's POST /docs/:id/sql and nowhere else. Grist refuses
  *    text without "select" and interrupts the rest at GRIST_SQL_TIMEOUT_MSEC.
  */
 
 import { z } from 'zod'
-import { isoToEpochSeconds } from '../compile.js'
+import {
+  EMPTY_LIST,
+  isoToEpochSeconds,
+  LIST_SQL_FAILURE,
+  listMemberSql,
+  wholeListSql
+} from '../compile.js'
 import type { GristEnv } from '../env.js'
 import { RestError, rest } from '../rest.js'
 
@@ -21,18 +28,46 @@ import { RestError, rest } from '../rest.js'
 const DOC_ID_RE = /^[1-9A-HJ-NP-Za-km-z]{22}$/
 const TABLE_ID_RE = /^[A-Z_][A-Za-z0-9_]*$/
 
-const Cell = z.union([
-  z.null().describe('Empty cell'),
-  z.string().describe('Text, or ISO date/datetime for Date/DateTime columns'),
-  z.number().describe('Number, timestamp, or row ID for Ref columns'),
-  z.boolean().describe('True or false'),
-  z.array(z.union([z.string(), z.number()])).describe('Array for ChoiceList/RefList/Attachments')
-])
-
 const DEFAULT_LIMIT = 100
 const MAX_LIMIT = 1000
 
-const WhereRecord = z.record(z.string(), z.union([Cell, z.array(Cell)]))
+const LIST_MEMBER_SQL = listMemberSql('Contacts', 'Tags')
+
+const WHERE_SHAPE =
+  '"where" takes one value for each column (null, a text, a number, true or false), or a flat list ' +
+  'of those meaning any of them, e.g. {"Status": ["Active", "Lead"]}. An object, or a list inside ' +
+  'the list, is refused. For a range, or to look inside a list cell, use grist_query sql, which ' +
+  'needs full read access to the document, then filter by {"id": [1, 2]}. In a column of type ' +
+  `ChoiceList, RefList or Attachments, ${LIST_MEMBER_SQL} finds the lists holding one value, and ` +
+  `${wholeListSql('Contacts', 'Tags')} the lists of exactly those values in that order. ` +
+  LIST_SQL_FAILURE
+
+const WHERE_EXCEPTIONS =
+  'A value a read shows may still not find its cell, which can store something else: a Date with a ' +
+  'time, NaN (shown as null), an empty list from before its column changed type, a time finer than a ' +
+  'millisecond (NOW() gives one; ISO text is cut), an error, or a record, date or list a formula ' +
+  'returns in a column of type Any. In an on-demand table null finds nothing. So update_where and ' +
+  'delete_where refuse any filter but `id` on a column of type Any, plain text and numbers ' +
+  'included, and in an on-demand table.'
+
+const FilterValue = z.union([
+  z.null().describe('Empty cell'),
+  z.string().describe('Text, or ISO date/datetime for Date/DateTime columns'),
+  z.number().describe('Number, epoch seconds, or row id for Ref columns'),
+  z.boolean().describe('True or false')
+])
+
+/** The one filter shape: the records lane here, and update_where / delete_where in apply-spec.ts. */
+export const WhereFilter = z
+  .record(z.string(), z.union([FilterValue, z.array(FilterValue)], { error: WHERE_SHAPE }))
+  .describe(
+    'Each column with a value, or with a list of values meaning any of them; several columns must ' +
+      'all match. Compares with the value the cell stores, not the text it shows, and never looks ' +
+      'inside a list cell. Give a Ref its row id (0 when empty); a Date an ISO date ("2026-01-31"); a ' +
+      'DateTime an ISO date and time ("2026-01-31T09:30:00Z"), where a date alone means midnight ' +
+      'UTC; either of them epoch seconds; an empty ChoiceList, RefList or Attachments cell ' +
+      `null; and a row its \`id\`. ${WHERE_EXCEPTIONS}`
+  )
 
 export const QuerySchema = z.strictObject({
   docId: z
@@ -50,17 +85,22 @@ export const QuerySchema = z.strictObject({
     })
     .optional(),
   where: z
-    .union([
-      WhereRecord,
-      z.string().describe('The same filter as a JSON-encoded string, for clients that serialize it')
-    ])
+    .union(
+      [
+        WhereFilter,
+        z
+          .string()
+          .describe('The same filter as a JSON-encoded string, for clients that serialize it')
+      ],
+      { error: WHERE_SHAPE }
+    )
     .optional()
     .describe(
-      'Records lane. Equality filter: column → value (or a list of acceptable values = IN). ' +
-        'Omit for all rows. Compares against the STORED value, so filter a Ref column by row id, not by ' +
-        'its displayed text. Date/DateTime columns accept an ISO date ("2026-01-31") or datetime ' +
-        '("2026-01-31T09:30:00Z") string, or the epoch-seconds number; any other string is compared ' +
-        'as text and matches no date.'
+      'Records lane. The rows to return; omit for all. Takes a value of any kind without looking at ' +
+        'the column: "01/31/2026" finds no date and "5" no number (in an on-demand table "5" finds 5), ' +
+        'while an ISO date also finds its epoch seconds and true also finds 1. Grist ignores this ' +
+        'filter on a `_grist_` table when access rules keep part of the document from the user, and ' +
+        'returns every row they may see.'
     ),
   columns: z
     .array(z.string())
@@ -109,7 +149,7 @@ export const QuerySchema = z.strictObject({
 type QueryParams = z.infer<typeof QuerySchema>
 
 /** QueryParams after the stringified-`where` repair — what the records lane takes. */
-type RecordsParams = Omit<QueryParams, 'where'> & { where?: z.infer<typeof WhereRecord> }
+type RecordsParams = Omit<QueryParams, 'where'> & { where?: z.infer<typeof WhereFilter> }
 
 /** The report shape — declared as the tool's outputSchema, so it is also the type the core returns. */
 export const QueryOutputSchema = z.object({
@@ -168,25 +208,14 @@ function decodeTypedCell(value: unknown): unknown {
   }
 }
 
-/** An ISO date as text and as epoch seconds: a Text column matches one, a date column the other. */
-function storedForms(value: unknown): unknown[] {
+/**
+ * What a cell matching this value may store: the column's type is not known here, so null is also an
+ * empty list and an ISO date also its epoch seconds.
+ */
+function storedForms(value: unknown): readonly unknown[] {
+  if (value === null) return EMPTY_LIST
   const seconds = typeof value === 'string' ? isoToEpochSeconds(value) : null
   return seconds === null ? [value] : [value, seconds]
-}
-
-function recordsSearchParams(params: RecordsParams, fetchLimit: number): URLSearchParams {
-  const { where = {}, sort = [], columns = [] } = params
-  const search = new URLSearchParams({ cellFormat: 'typed', limit: String(fetchLimit) })
-  if (columns.length > 0) search.set('hidden', 'true')
-  if (Object.keys(where).length > 0) {
-    const filter = Object.entries(where).map(([col, val]) => [
-      col,
-      (Array.isArray(val) ? val : [val]).flatMap(storedForms)
-    ])
-    search.set('filter', JSON.stringify(Object.fromEntries(filter)))
-  }
-  if (sort.length > 0) search.set('sort', sort.join(','))
-  return search
 }
 
 /** The text of a `{"error": "…"}` answer, or '' when the failure carries none. */
@@ -201,7 +230,9 @@ function engineRefusal(err: unknown): string {
 }
 
 const SORT_REFUSAL = /^(?:unknown key|invalid column id) (.*)/s
+/** Python's repr of the key: a key holding both kinds of quote comes with backslashes. */
 const WHERE_REFUSAL = /\[Sandbox\] KeyError (['"])(.*)\1$/s
+const BACKSLASH_ESCAPE = /\\(.)/gs
 
 async function runRecordsLane(
   env: GristEnv,
@@ -209,16 +240,26 @@ async function runRecordsLane(
   tableId: string,
   params: RecordsParams
 ): Promise<QueryOutput> {
-  const { where = {}, columns = [], limit = DEFAULT_LIMIT, offset = 0 } = params
+  const { where = {}, columns = [], sort = [], limit = DEFAULT_LIMIT, offset = 0 } = params
   const cappedLimit = Math.min(Math.max(Math.trunc(limit), 1), MAX_LIMIT)
   const safeOffset = Math.max(Math.trunc(offset), 0)
-  // The endpoint has no offset; the one row past the page says whether more exist.
-  const search = recordsSearchParams(params, safeOffset + cappedLimit + 1)
+  const filter = Object.fromEntries(
+    Object.entries(where).map(([colId, value]) => [colId, [value].flat().flatMap(storedForms)])
+  )
 
   const response = await rest<{ records: TypedRecord[] }>(
     env,
-    'GET',
-    `/docs/${docId}/tables/${tableId}/records?${search}`
+    'POST',
+    `/docs/${docId}/tables/${tableId}/records/list`,
+    {
+      filter,
+      // Grist reads "A,B" as "A" and drops the rest without an error, and sorts [] by manualSort.
+      ...(sort.length > 0 ? { sort: sort.flatMap((key) => key.split(',')) } : {}),
+      // The endpoint has no offset; the one row past the page says whether more exist.
+      limit: safeOffset + cappedLimit + 1,
+      hidden: columns.length > 0,
+      cellFormat: 'typed'
+    }
   ).catch(async (err: unknown) => {
     const refusal = engineRefusal(err)
     const sortKey = SORT_REFUSAL.exec(refusal)?.[1]
@@ -228,7 +269,7 @@ async function runRecordsLane(
           '(case-sensitive), each optionally prefixed with "-" for descending, e.g. ["-Amount", ' +
           '"Name"]; list them with grist_get_schema.'
       )
-    const whereKey = WHERE_REFUSAL.exec(refusal)?.[2]
+    const whereKey = WHERE_REFUSAL.exec(refusal)?.[2]?.replace(BACKSLASH_ESCAPE, '$1')
     if (whereKey === undefined || !Object.hasOwn(where, whereKey)) throw err
     const columnList = tableId.startsWith('_grist_')
       ? `List its columns with sql: SELECT name FROM pragma_table_info('${tableId}').`
@@ -271,9 +312,11 @@ async function runRecordsLane(
       ? 'No rows matched. `where` compares against the STORED value, not the displayed one: filter a ' +
         'Ref column by row id (not by the text it shows), a Numeric column by a number (not a ' +
         'numeric string), and a Date/DateTime column by an ISO date ("2026-01-31", not ' +
-        '"01/31/2026") or datetime ("2026-01-31T09:30:00Z") string or the epoch-seconds number. ' +
-        '`where` cannot look inside a ChoiceList or RefList cell: to find one choice or reference ' +
-        'there use sql, e.g. SELECT T.id FROM T, json_each(T.Tags) WHERE json_each.value = ?. ' +
+        '"01/31/2026") or datetime ("2026-01-31T09:30:00Z") string or the epoch-seconds number. An ' +
+        'empty Ref holds 0 and an empty Text "" or null; null finds an empty ChoiceList, RefList or ' +
+        "Attachments cell, but can miss one from before the column's type was changed, and finds " +
+        'nothing in an on-demand table. `where` cannot look inside a list: to find one choice or reference there use ' +
+        `sql, which needs full read access to the document, e.g. ${LIST_MEMBER_SQL}. ${LIST_SQL_FAILURE} ` +
         'Check ids and types with grist_get_schema.'
       : undefined
 
@@ -378,11 +421,10 @@ const RECORDS_ONLY_FIELDS = ['tableId', 'where', 'columns', 'sort', 'limit', 'of
 function whereObject(where: QueryParams['where']): Exclude<QueryParams['where'], string> {
   if (typeof where !== 'string') return where
   try {
-    return WhereRecord.parse(JSON.parse(where))
+    return WhereFilter.parse(JSON.parse(where))
   } catch {
     throw new Error(
-      '"where" arrived as a string that does not parse as a JSON filter object. ' +
-        'Pass an object like {"Status": "Active"} (or a list for IN: {"Status": ["Active", "Lead"]}).'
+      `"where" arrived as a string that does not parse as a JSON filter object. ${WHERE_SHAPE}`
     )
   }
 }

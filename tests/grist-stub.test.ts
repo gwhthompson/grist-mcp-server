@@ -87,7 +87,10 @@ describe('HTTP status hints (index.ts describeError)', () => {
   })
 
   test('404 on a records read points at the discovery tools', async () => {
-    answers.set(`/docs/${DOC}/tables/T/records`, { status: 404, body: '{"error":"not found"}' })
+    answers.set(`/docs/${DOC}/tables/T/records/list`, {
+      status: 404,
+      body: '{"error":"not found"}'
+    })
     const t = await text('grist_query', { docId: DOC, tableId: 'T' })
     expect(t).toContain('→ 404')
     expect(t).toContain('grist_get_workspaces')
@@ -179,7 +182,7 @@ describe('tool-specific error paths', () => {
   })
 
   test('records lane: an unknown typed-cell tag passes through verbatim', async () => {
-    answers.set(`/docs/${DOC}/tables/T/records`, {
+    answers.set(`/docs/${DOC}/tables/T/records/list`, {
       status: 200,
       body: JSON.stringify({ records: [{ id: 1, fields: { X: ['Z', 'mystery'], Y: 2 } }] })
     })

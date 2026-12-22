@@ -61,6 +61,7 @@ import {
   withDoc
 } from '../ws.js'
 import { executePagesOp, type PagesOperation, type PagesOpResult } from './pages.js'
+import { WhereFilter } from './query.js'
 
 const HEX_COLOR_RE = /^#[0-9A-Fa-f]{6}(?:[0-9A-Fa-f]{2})?$/
 
@@ -280,10 +281,6 @@ const ColumnDef = z.strictObject({
       'referenced table (a RefList back to this table). Editing either side updates the other.'
   ).optional()
 })
-
-const WhereFilter = z
-  .record(z.string(), z.union([Cell, z.array(Cell)]))
-  .describe('Equality / IN filter: column → value, or column → [acceptable values].')
 
 // Bounded (2-level) page layout. Grist arranges widgets in a box tree whose orientation ALTERNATES
 // with depth (the outer stack is vertical; one level in flips to horizontal), so we expose exactly the
@@ -595,7 +592,13 @@ const operation = z.union([
   z.strictObject({
     op: z.literal('update_where'),
     tableId: TableId,
-    where: WhereFilter,
+    where: WhereFilter.describe(
+      `${WhereFilter.description} Stricter than grist_query's: refused are a value the column's type ` +
+        'does not store ("Alice" or null for a Ref, "5" for a number, 1 for a Bool, a time for a ' +
+        'Date), a DateTime without Z or an offset, an empty list of ' +
+        'values, and anything but null on a ChoiceList, RefList or Attachments column. To change ' +
+        'those rows, list them with grist_query, then use update_records or remove_records.'
+    ),
     set: RecordFields,
     maxRows: z
       .number()
@@ -621,7 +624,7 @@ const operation = z.union([
         'delete_where needs at least one column in "where": an empty filter matches every row. ' +
         'To delete chosen rows use remove_records with their ids (grist_query lists them); to ' +
         'drop the table use remove_table.'
-    }),
+    }).describe('As in update_where, with at least one column.'),
     maxRows: z
       .number()
       .int()
@@ -1063,9 +1066,14 @@ function buildDocSchema(meta: Record<string, TableDataAction>): DocSchema {
   const tableIdByRef = tableIdsByRef(tables)
   const schema: WorkingSchema = new Map()
   const summarySources = metaColumn(tables, 'summarySourceTable')
+  const onDemand = metaColumn(tables, 'onDemand')
   for (const [ref, tableId] of tableIdByRef) {
-    const sourceRef = summarySources[tables[2].indexOf(ref)] as number
-    schema.set(tableId, { columns: new Map(), summaryOf: tableIdByRef.get(sourceRef) })
+    const row = tables[2].indexOf(ref)
+    schema.set(tableId, {
+      columns: new Map(),
+      summaryOf: tableIdByRef.get(summarySources[row] as number),
+      onDemand: onDemand[row] === true
+    })
   }
 
   const parentIds = metaColumn(columns, 'parentId')
@@ -1172,9 +1180,8 @@ function compileSegment(ops: CompileOp[], indexes: number[], schema: DocSchema):
 // ─────────────────────────────────────────────────────────────────────────────
 
 /**
- * Row ids matching `where`, newest doc state. `encodeFilter` type-checks each filter value first, so
- * a display string against a Ref column throws here instead of silently matching nothing. Over-fetches
- * one row past maxRows: matching MORE than the cap is an error, never a silent partial write.
+ * Row ids matching `where`, newest doc state, once `encodeFilter` has checked every filter value.
+ * Over-fetches one row past maxRows: matching MORE than the cap is an error, never a silent partial write.
  */
 async function resolveWhere(
   env: GristEnv,
@@ -1184,11 +1191,11 @@ async function resolveWhere(
   maxRows: number,
   schema: DocSchema
 ): Promise<number[]> {
-  const filter = encodeURIComponent(JSON.stringify(encodeFilter(tableId, where, schema)))
   const { records } = await rest<{ records: Array<{ id: number }> }>(
     env,
-    'GET',
-    `/docs/${docId}/tables/${tableId}/records?filter=${filter}&limit=${maxRows + 1}`
+    'POST',
+    `/docs/${docId}/tables/${tableId}/records/list`,
+    { filter: encodeFilter(tableId, where, schema), limit: maxRows + 1 }
   )
   if (records.length > maxRows) {
     throw new Error(
@@ -1930,12 +1937,9 @@ async function runWhereOp(
     return {
       ...base,
       summary:
-        `${op.op} ${op.tableId}: 0 rows matched. The filter compares against the STORED value: a ` +
-        'Numeric or Int column matches a number, not "5"; a Bool column matches true or false, not ' +
-        '"true"; an empty Ref holds 0, not null; an empty Text cell holds "" or null, depending on ' +
-        'how it was written; a ChoiceList or RefList column matches null for an empty cell, ' +
-        'never one choice or row id inside a list (find those rows with grist_query sql and ' +
-        'json_each, then write by row id).'
+        `${op.op} ${op.tableId}: 0 rows matched. An empty cell can hold null, "" or 0. If rows ` +
+        'should have matched, list them with grist_query, then use update_records or ' +
+        'remove_records by row id.'
     }
   }
 

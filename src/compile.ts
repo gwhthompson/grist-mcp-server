@@ -148,6 +148,7 @@ export interface TableInfo {
   columns: TableColumns
   /** On a summary table: the id of the table it summarises. */
   summaryOf?: string
+  onDemand?: boolean
 }
 /** tableId → its table. Built by the caller from the openDoc meta tables. */
 export type DocSchema = ReadonlyMap<string, TableInfo>
@@ -186,48 +187,30 @@ function isDigitlessString(value: unknown): value is string {
   return typeof value === 'string' && value !== '' && !DIGIT_RE.test(value)
 }
 
-/**
- * Where the value is headed: a write silently coerces a bad value to hidden AltText; a filter
- * silently matches zero rows (it compares against the STORED value). Same rejects, different fix.
- */
-type GuardContext = 'write' | 'filter'
-
-function rejectNumeric(colId: string, value: unknown, base: string, context: GuardContext): void {
+function rejectNumeric(colId: string, value: unknown, base: string): void {
   if (isDigitlessString(value)) {
-    const tail =
-      context === 'filter'
-        ? `A ${base} column stores numbers and the filter compares against them, so this value can ` +
-          'never match — a silent 0-match. Fix: filter by a number (e.g. 42), or filter a Text column.'
-        : "Grist would store it as hidden AltText (it looks set but won't compute, sort, or filter). " +
-          'Fix: pass a number (e.g. 42), a numeric string ("42", "$5" and "1,234" all parse), or change ' +
-          'the column to Text to store arbitrary text.'
     throw new Error(
       `Column "${colId}" has type ${base} but received the string ${JSON.stringify(value)}, which ` +
-        `contains no digits and is not a number. ${tail}`
+        'contains no digits and is not a number. Grist would store it as hidden AltText (it looks set ' +
+        "but won't compute, sort, or filter). Fix: pass a number (e.g. 42), a numeric string " +
+        '("42", "$5" and "1,234" all parse), or change the column to Text to store arbitrary text.'
     )
   }
   if (base === 'Int' && typeof value === 'number' && (value < INT32_MIN || value >= INT32_MAX)) {
-    const tail =
-      context === 'filter'
-        ? 'No Int cell can hold a value that large, so the filter can never match it.'
-        : 'Grist would store it as hidden AltText. Fix: use a Numeric column for values this large.'
     throw new Error(
       `Column "${colId}" has type Int but received ${value}, which is outside Grist's 32-bit integer ` +
-        `range (−2147483648 … 2147483647). ${tail}`
+        'range (−2147483648 … 2147483647). Grist would store it as hidden AltText. Fix: use a Numeric ' +
+        'column for values this large.'
     )
   }
 }
 
-function rejectBool(colId: string, value: unknown, context: GuardContext): void {
+function rejectBool(colId: string, value: unknown): void {
   if (typeof value === 'string' && !BOOL_WORDS.has(value.trim().toLowerCase())) {
-    const tail =
-      context === 'filter'
-        ? 'A Bool column stores true/false and the filter compares against them, so this string can ' +
-          'never match. Fix: filter by true or false.'
-        : 'Anything else is stored as hidden AltText. Fix: pass a boolean (true/false) or 0/1.'
     throw new Error(
       `Column "${colId}" has type Bool but received the string ${JSON.stringify(value)}. Grist ` +
-        `recognizes only true/false/yes/no/1/0 (any case) for Bool. ${tail}`
+        'recognizes only true/false/yes/no/1/0 (any case) for Bool. Anything else is stored as hidden ' +
+        'AltText. Fix: pass a boolean (true/false) or 0/1.'
     )
   }
 }
@@ -236,40 +219,25 @@ const isNotRowId = (value: unknown): boolean =>
   (typeof value === 'string' && value !== '') ||
   (typeof value === 'number' && !Number.isInteger(value))
 
-function rejectRef(colId: string, value: unknown, columnType: string, context: GuardContext): void {
+function rejectRef(colId: string, value: unknown, columnType: string): void {
   if (isNotRowId(value)) {
-    const tail =
-      context === 'filter'
-        ? 'The filter compares against that stored row id, so a display value can never match — a ' +
-          "silent 0-match. Fix: filter by the target's numeric row id, or filter a column of the " +
-          'referenced table directly.'
-        : 'There is NO lookup by display value on write, so this would be stored as hidden AltText. ' +
-          `Fix: pass the target's numeric row id, or use upsert_records with ` +
-          `require:{<keyColumn>: ${JSON.stringify(value)}} to match by a key column.`
     throw new Error(
       `Column "${colId}" is a reference (${columnType}) but received ${JSON.stringify(value)}. A Grist ` +
-        `reference stores the numeric row id of the target row. ${tail}`
+        'reference stores the numeric row id of the target row. There is NO lookup by display value on ' +
+        "write, so this would be stored as hidden AltText. Fix: pass the target's numeric row id, or " +
+        `use upsert_records with require:{<keyColumn>: ${JSON.stringify(value)}} to match by a key column.`
     )
   }
 }
 
-function rejectRefList(
-  colId: string,
-  value: unknown,
-  columnType: string,
-  context: GuardContext
-): void {
+function rejectRefList(colId: string, value: unknown, columnType: string): void {
   const items: unknown[] = Array.isArray(value) ? value : [value]
   if (items.some(isNotRowId)) {
-    const tail =
-      context === 'filter'
-        ? 'The filter compares against those stored ids, so a display value can never match. ' +
-          'Fix: filter by a numeric row id.'
-        : 'There is NO lookup by display value on write, so this would be stored as hidden AltText. ' +
-          'Fix: pass an array of numeric row ids (e.g. [1, 2]).'
     throw new Error(
       `Column "${colId}" is a reference list (${columnType}) but received ` +
-        `${JSON.stringify(value)}. A reference list stores an array of numeric row ids. ${tail}`
+        `${JSON.stringify(value)}. A reference list stores an array of numeric row ids. There is NO ` +
+        'lookup by display value on write, so this would be stored as hidden AltText. Fix: pass an ' +
+        'array of numeric row ids (e.g. [1, 2]).'
     )
   }
 }
@@ -279,19 +247,13 @@ function rejectRefList(
  * cases only: no-op for null/undefined and for types with no zero-false-positive rule (Text,
  * Choice, Date, DateTime, Any, ChoiceList), which are left to the engine.
  */
-function coerceGuard(
-  colId: string,
-  value: unknown,
-  columnType: string,
-  context: GuardContext
-): void {
+function coerceGuard(colId: string, value: unknown, columnType: string): void {
   if (value === null || value === undefined) return
   const base = baseType(columnType)
-  if (base === 'Numeric' || base === 'Int') rejectNumeric(colId, value, base, context)
-  else if (base === 'Bool') rejectBool(colId, value, context)
-  else if (base === 'Ref') rejectRef(colId, value, columnType, context)
-  else if (base === 'RefList' || base === 'Attachments')
-    rejectRefList(colId, value, columnType, context)
+  if (base === 'Numeric' || base === 'Int') rejectNumeric(colId, value, base)
+  else if (base === 'Bool') rejectBool(colId, value)
+  else if (base === 'Ref') rejectRef(colId, value, columnType)
+  else if (base === 'RefList' || base === 'Attachments') rejectRefList(colId, value, columnType)
 }
 
 const ISO_RE =
@@ -313,28 +275,6 @@ export function isoToEpochSeconds(value: string): number | null {
   const real =
     !Number.isNaN(ms) && new Date(`${m[1]}T00:00Z`).toISOString().startsWith(m[1] as string)
   return real ? ms / 1000 : null
-}
-
-/**
- * Filter context only: the records filter compares against the STORED number, so an ISO string is
- * converted to it and a string no parser can date is rejected. On the WRITE path the engine's own
- * parser (parseStrings) handles strings, so this never runs there.
- */
-function dateFilterValue(colId: string, value: unknown, base: string): unknown {
-  if (typeof value !== 'string') return value
-  const seconds = isoToEpochSeconds(value)
-  if (seconds === null) {
-    throw new Error(
-      `Column "${colId}" has type ${base} but received the string ${JSON.stringify(value)}, which ` +
-        `is not an ISO date. The filter compares stored values: a ${base} cell holds epoch seconds, ` +
-        'or text that Grist could not read as a date. This string would match only cells holding ' +
-        'exactly that text, never a date. Fix: filter by an ISO date like "2026-01-31"' +
-        `${base === 'DateTime' ? ' or "2026-01-31T09:00:00Z"' : ''}, by epoch seconds, or by null ` +
-        'to match empty cells. To change the rows that hold this text, list them with grist_query, ' +
-        'then use update_records or remove_records.'
-    )
-  }
-  return seconds
 }
 
 /**
@@ -440,38 +380,186 @@ function encodeFields(
     }
     const base = baseType(column.type)
     assertStorableArray(colId, value, column)
-    coerceGuard(colId, value, column.type, 'write')
+    coerceGuard(colId, value, column.type)
     out[colId] = encodeCell(value, base)
   }
   return out
 }
 
+const isInt = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isInteger(value) && value >= INT32_MIN && value < INT32_MAX
+const isNumberOrNull = (value: unknown): boolean => value === null || typeof value === 'number'
+
+interface StoredKind {
+  stores: string
+  accepts: (value: unknown) => boolean
+  fix: string
+}
+
+const TEXT_KIND: StoredKind = {
+  stores: 'text',
+  accepts: (value) => value === null || typeof value === 'string',
+  fix: 'a text ("5", not 5), or by "" and null for empty cells'
+}
+
+const NUMBER_KIND: StoredKind = {
+  stores: 'a number',
+  accepts: isNumberOrNull,
+  fix: 'a number (5, not "5"), or by null for empty cells'
+}
+
+/** What a cell of each scalar type normally stores, so the only values a write may filter it by. */
+const STORED_KINDS: Readonly<Record<string, StoredKind>> = {
+  Id: {
+    stores: 'a row id, 1 or higher',
+    accepts: (value) => isInt(value) && value >= 1,
+    fix: 'the row ids grist_query returns'
+  },
+  Text: TEXT_KIND,
+  Choice: TEXT_KIND,
+  Numeric: NUMBER_KIND,
+  ManualSortPos: NUMBER_KIND,
+  Int: {
+    stores: 'a 32-bit whole number',
+    accepts: (value) => value === null || isInt(value),
+    fix: 'a whole number (5, not "5"), or by null for empty cells'
+  },
+  Bool: {
+    stores: 'true or false',
+    accepts: (value) => typeof value === 'boolean',
+    fix: 'true or false (false is the default of an empty cell)'
+  },
+  Date: {
+    stores: 'a date',
+    accepts: (value) =>
+      typeof value === 'string'
+        ? value.length === 10 && isoToEpochSeconds(value) !== null
+        : isNumberOrNull(value),
+    fix: 'an ISO date that exists, with no time, like "2026-01-31", by epoch seconds, or by null for empty cells'
+  },
+  DateTime: {
+    stores: 'a point in time',
+    accepts: (value) =>
+      typeof value === 'string'
+        ? isoToEpochSeconds(value) !== null && ISO_RE.exec(value)?.[2] !== undefined
+        : isNumberOrNull(value),
+    fix:
+      'an ISO date and time that exists, with Z or an offset, like "2026-01-31T09:00:00Z" (Grist ' +
+      'decides what one without means), by epoch seconds, or by null for empty cells'
+  },
+  Ref: {
+    stores: 'a row id',
+    accepts: (value) => isInt(value) && value >= 0,
+    fix:
+      "the referenced row's numeric row id, never the text it shows, or by 0, the default of an " +
+      'empty cell'
+  }
+}
+
+const BY_ROW_ID =
+  'list the rows with grist_query, then use update_records or remove_records by row id, or filter ' +
+  'by {"id": [1, 2]}'
+
+/** The hex matches the "L" marker of a list that a retype left as a binary blob, so the SQL fails on it and does not skip it. */
+const listCellSql = (colId: string): string =>
+  `CASE WHEN json_valid(T."${colId}") OR substr(T."${colId}", 6, 6) = x'75010000004C' THEN T."${colId}" END`
+
+/** The rows whose list cell holds one value. Only a JSON array has integer keys, so text such as 1 or {"a":1} is passed over. */
+export const listMemberSql = (tableId: string, colId: string): string =>
+  `SELECT T.id FROM "${tableId}" T WHERE EXISTS (SELECT 1 FROM json_each(${listCellSql(colId)}) ` +
+  "WHERE typeof(key) = 'integer' AND value = ?)"
+
+/** The rows whose list cell holds exactly two values, in that order. */
+export const wholeListSql = (tableId: string, colId: string): string =>
+  `SELECT T.id FROM "${tableId}" T WHERE json(${listCellSql(colId)}) = json_array(?, ?)`
+
+export const LIST_SQL_FAILURE =
+  'If the SQL fails with "malformed JSON", the column holds cells from before its type was changed: ' +
+  'find the rows by reading the column with grist_query.'
+
+/** What an empty list cell normally holds: null, or [] where a formula finds nothing. */
+export const EMPTY_LIST: readonly unknown[] = [null, []]
+
+function listFilterValues(
+  tableId: string,
+  colId: string,
+  type: string,
+  given: unknown[]
+): readonly unknown[] {
+  if (given.length > 0 && given.every((value) => value === null)) return EMPTY_LIST
+  throw new Error(
+    `Column "${colId}" (${type}) stores a list, and "where" compares with the stored value without ` +
+      'looking inside it, so a write filters this column only by null, for empty cells. It received ' +
+      `${JSON.stringify(given.find((value) => value !== null) ?? [])}. Fix: ${BY_ROW_ID}. For the ` +
+      'rows whose list holds one value, use its sql, which needs full read access to the document: ' +
+      `${listMemberSql(tableId, colId)}. ${LIST_SQL_FAILURE}`
+  )
+}
+
+/** Refuse where the column does not say what a cell stores, so a value a read shows may match nothing. */
+function refuseUnknowable(colId: string, type: string, onDemand: boolean): never {
+  const reason = onDemand
+    ? 'is in an on-demand table, which compares in the database and not as Grist does, so null finds ' +
+      'no empty cell'
+    : 'has no type, so what its cells store is not known: a formula can return a record, a date or a ' +
+      'list, which reads as 1, "2026-01-31" or [] and may not be found by that value'
+  const typeFirst = onDemand ? '' : 'give the column its type first with modify_column. Or '
+  throw new Error(
+    `Column "${colId}" (${type}) ${reason}. A write can filter here only by "id". Fix: ` +
+      `${typeFirst}${BY_ROW_ID}.`
+  )
+}
+
+function filterValues(
+  tableId: string,
+  colId: string,
+  type: string,
+  given: unknown
+): readonly unknown[] {
+  const values: unknown[] = Array.isArray(given) ? given : [given]
+  const base = baseType(type)
+  if (LIST_TYPES.has(base)) return listFilterValues(tableId, colId, type, values)
+  const kind = STORED_KINDS[base]
+  if (kind === undefined) return refuseUnknowable(colId, type, false)
+  if (values.length === 0) {
+    throw new Error(
+      `Column "${colId}" (${type}) received an empty list in "where", which names no value and so ` +
+        'matches no row. Fix: give at least one value, or leave this operation out of the spec.'
+    )
+  }
+  const stray = values.find((value) => !kind.accepts(value))
+  if (stray !== undefined) {
+    const onlyThatText = typeof stray === 'string' && isoToEpochSeconds(stray) === null
+    throw new Error(
+      `Column "${colId}" (${type}) stores ${kind.stores}, and "where" compares with the stored value. ` +
+        `${JSON.stringify(stray)} is not such a value` +
+        `${onlyThatText ? ', so it would select only cells that hold exactly that text' : ''}. ` +
+        `Fix: filter by ${kind.fix}.${base === 'Id' ? '' : ` Or ${BY_ROW_ID}.`}`
+    )
+  }
+  return base === 'Date' || base === 'DateTime'
+    ? values.map((value) => (typeof value === 'string' ? isoToEpochSeconds(value) : value))
+    : values
+}
+
 /**
- * Encode a `where` clause into Grist's records filter (`{col: [values]}`), guarding each value in
- * FILTER context: the filter compares against the STORED value, so a display string against a Ref
- * column (or a digitless string against Numeric) can never match — a silent 0-match that reads
- * like "no such rows". Exported because the orchestrator must build this filter BEFORE it can
- * resolve `matchedRowIds`; the encode itself is pure and belongs with the guard it shares.
+ * A write's `where` as Grist's records filter (`{col: [values]}`). A filter that matches nothing
+ * reads like "no such rows" and lets the next operation run, so a value of another kind than the
+ * column stores is refused here, before the filter is sent.
  */
 export function encodeFilter(
   tableId: string,
   where: Record<string, unknown>,
   schema: DocSchema
-): Record<string, CellValue[]> {
+): Record<string, readonly unknown[]> {
   const cols = tableColumns(schema, tableId)
-  const filter: Record<string, CellValue[]> = {}
-  for (const [colId, raw] of Object.entries(where)) {
-    const { type } = columnOf(cols, colId, tableId)
-    const base = baseType(type)
-    const values = Array.isArray(raw) ? raw : [raw]
-    filter[colId] = values.map((value) => {
-      coerceGuard(colId, value, type, 'filter')
-      const stored =
-        base === 'Date' || base === 'DateTime' ? dateFilterValue(colId, value, base) : value
-      return encodeCell(stored, base)
+  return Object.fromEntries(
+    Object.entries(where).map(([colId, given]) => {
+      const type = colId === 'id' ? 'Id' : columnOf(cols, colId, tableId).type
+      if (colId !== 'id' && schema.get(tableId)?.onDemand) refuseUnknowable(colId, type, true)
+      return [colId, filterValues(tableId, colId, type, given)]
     })
-  }
-  return filter
+  )
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

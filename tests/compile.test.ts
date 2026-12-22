@@ -252,19 +252,78 @@ describe('coerce guard — rejects only what Grist stores as silent AltText', ()
   })
 })
 
-describe('encodeFilter — same guard, 0-match framing', () => {
-  test('encodes scalars and IN-lists against column types', () => {
-    expect(encodeFilter('T', { Name: 'a', Age: [1, 2] }, SCHEMA)).toEqual({
-      Name: ['a'],
-      Age: [1, 2]
+describe('encodeFilter — only the values a column stores', () => {
+  const BY_ROW_ID =
+    'list the rows with grist_query, then use update_records or remove_records by row id, or filter by {"id": [1, 2]}.'
+
+  test('encodes scalars, IN-lists and row ids; null on a list column is also []', () => {
+    expect(
+      encodeFilter('T', { Name: 'a', Age: [1, 2], id: 3, Owner: 0, Watchers: null }, SCHEMA)
+    ).toEqual({ Name: ['a'], Age: [1, 2], id: [3], Owner: [0], Watchers: [null, []] })
+  })
+
+  test('a value the column does not store is refused, with what it stores and the row-id route', () => {
+    expect(() => encodeFilter('T', { Owner: [1, 'Alice'] }, SCHEMA)).toThrow(
+      'Column "Owner" (Ref:People) stores a row id, and "where" compares with the stored value. ' +
+        '"Alice" is not such a value, so it would select only cells that hold exactly that text. ' +
+        "Fix: filter by the referenced row's numeric row id, never the text it shows, or by 0, the " +
+        `default of an empty cell. Or ${BY_ROW_ID}`
+    )
+    expect(() => encodeFilter('T', { Name: 5 }, SCHEMA)).toThrow(
+      'Column "Name" (Text) stores text, and "where" compares with the stored value. 5 is not such ' +
+        `a value. Fix: filter by a text ("5", not 5), or by "" and null for empty cells. Or ${BY_ROW_ID}`
+    )
+  })
+
+  test('a row id no row has is refused, with one piece of advice', () => {
+    expect(() => encodeFilter('T', { id: [1, 0] }, SCHEMA)).toThrow(
+      /^Column "id" \(Id\) stores a row id, 1 or higher, and .* 0 is not such a value\. Fix: filter by the row ids grist_query returns\.$/
+    )
+  })
+
+  test('an empty list of values is refused', () => {
+    expect(() => encodeFilter('T', { Owner: [] }, SCHEMA)).toThrow(
+      'Column "Owner" (Ref:People) received an empty list in "where", which names no value and so ' +
+        'matches no row. Fix: give at least one value, or leave this operation out of the spec.'
+    )
+  })
+
+  test('a list column takes only null, and the refusal gives the SQL for one member', () => {
+    expect(() => encodeFilter('T', { Watchers: [null, 1] }, SCHEMA)).toThrow(
+      'Column "Watchers" (RefList:People) stores a list, and "where" compares with the stored value ' +
+        'without looking inside it, so a write filters this column only by null, for empty cells. ' +
+        `It received 1. Fix: ${BY_ROW_ID} For the rows whose list holds one value, use its sql, ` +
+        'which needs full read access to the document: SELECT T.id FROM "T" T WHERE EXISTS (SELECT 1 ' +
+        'FROM json_each(CASE WHEN json_valid(T."Watchers") OR substr(T."Watchers", 6, 6) = ' +
+        "x'75010000004C' THEN T.\"Watchers\" END) WHERE typeof(key) = 'integer' AND value = ?). If " +
+        'the SQL fails with "malformed JSON", the column holds cells from before its type was ' +
+        'changed: find the rows by reading the column with grist_query.'
+    )
+  })
+
+  test('manualSort is filtered by the number it stores', () => {
+    const columns = new Map([['manualSort', { type: 'ManualSortPos' }]])
+    expect(encodeFilter('T', { manualSort: 1.5 }, new Map([['T', { columns }]]))).toEqual({
+      manualSort: [1.5]
     })
   })
 
-  test('a filter that can never match is rejected with the 0-match hint', () => {
-    expect(() => encodeFilter('T', { Owner: 'Alice' }, SCHEMA)).toThrow(/never match/)
-    expect(() => encodeFilter('T', { Age: 'banana' }, SCHEMA)).toThrow(/never match/)
-    expect(() => encodeFilter('T', { Done: 'banana' }, SCHEMA)).toThrow(/never match/)
-    expect(() => encodeFilter('T', { Watchers: 'Alice' }, SCHEMA)).toThrow(/never match/)
+  test('an untyped column and an on-demand table take only id', () => {
+    expect(() => encodeFilter('T', { Note: 'plain' }, SCHEMA)).toThrow(
+      'Column "Note" (Any) has no type, so what its cells store is not known: a formula can return a ' +
+        'record, a date or a list, which reads as 1, "2026-01-31" or [] and may not be found by that ' +
+        'value. A write can filter here only by "id". Fix: give the column its type first with ' +
+        `modify_column. Or ${BY_ROW_ID}`
+    )
+    const columns = SCHEMA.get('T')?.columns ?? new Map()
+    const onDemand: DocSchema = new Map([['T', { columns, onDemand: true }]])
+    expect(() => encodeFilter('T', { id: 1, Age: null }, onDemand)).toThrow(
+      'Column "Age" (Numeric) is in an on-demand table, which compares in the database and not as ' +
+        'Grist does, so null finds no empty cell. A write can filter here only by "id". Fix: ' +
+        BY_ROW_ID
+    )
+    for (const schema of [SCHEMA, onDemand])
+      expect(encodeFilter('T', { id: [1, 2] }, schema)).toEqual({ id: [1, 2] })
   })
 
   test('an unknown filter column throws rather than 0-matching silently', () => {
@@ -1247,14 +1306,6 @@ describe('encodeFilter — Date/DateTime compare against the STORED epoch second
     })
   })
 
-  test('an ISO datetime becomes the epoch seconds of its instant, whatever the column’s zone', () => {
-    const schema = docSchema({ T: { At: 'DateTime:Europe/London' } })
-    expect(encodeFilter('T', { At: '2026-01-31T09:00:00Z' }, schema)).toEqual({ At: [1769850000] })
-    expect(encodeFilter('T', { At: '2026-01-31T10:00:00+01:00' }, schema)).toEqual({
-      At: [1769850000]
-    })
-  })
-
   test('epoch numbers and null (empty cells) pass through', () => {
     expect(encodeFilter('T', { Due: 1769817600 }, SCHEMA)).toEqual({ Due: [1769817600] })
     expect(encodeFilter('T', { Due: null }, SCHEMA)).toEqual({ Due: [null] })
@@ -1294,14 +1345,35 @@ describe('encodeFilter — Date/DateTime compare against the STORED epoch second
     expect(isoToEpochSeconds('2024-02-29')).toBe(1709164800)
   })
 
-  test('a string that is not an ISO date is refused, with what the filter compares', () => {
-    expect(() => encodeFilter('T', { Due: 'next week' }, SCHEMA)).toThrow(
-      /Column "Due" has type Date but received the string "next week", which is not an ISO date.*match only cells holding exactly that text, never a date.*"2026-01-31"/
+  test('a date Grist would store otherwise when it is written is refused, with the form to send', () => {
+    const DAY = '2026-01-31'
+    const LOCAL = '2026-01-31 09:00'
+    const INSTANT = '2026-01-31T09:00:00Z'
+    const OFFSET = '2026-01-31T10:00:00+01:00'
+    const stored = (type: string) =>
+      [DAY, LOCAL, INSTANT, OFFSET].map((At) => {
+        try {
+          return encodeFilter('T', { At }, docSchema({ T: { At: type } })).At?.[0]
+        } catch {
+          return 'refused'
+        }
+      })
+    expect(stored('Date')).toEqual([1769817600, 'refused', 'refused', 'refused'])
+    for (const type of ['DateTime', 'DateTime:UTC', 'DateTime:Europe/London'])
+      expect(stored(type)).toEqual(['refused', 'refused', 1769850000, 1769850000])
+
+    expect(() => encodeFilter('T', { Due: INSTANT }, SCHEMA)).toThrow(
+      'Column "Due" (Date) stores a date, and "where" compares with the stored value. ' +
+        '"2026-01-31T09:00:00Z" is not such a value. Fix: filter by an ISO date that exists, with no ' +
+        'time, like "2026-01-31", by epoch seconds, or by null for empty cells.'
     )
-    expect(() => encodeFilter('T', { Due: '' }, SCHEMA)).toThrow(/null to match empty cells/)
-    expect(() => encodeFilter('T', { Due: '01/31/2026' }, SCHEMA)).toThrow(/not an ISO date/)
-    expect(() => encodeFilter('T', { Due: ['2026-01-31', '2026-02-29'] }, SCHEMA)).toThrow(
-      /received the string "2026-02-29", which is not an ISO date/
+    expect(() =>
+      encodeFilter('T', { At: LOCAL }, docSchema({ T: { At: 'DateTime:Europe/London' } }))
+    ).toThrow(
+      'Column "At" (DateTime:Europe/London) stores a point in time, and "where" compares with the ' +
+        'stored value. "2026-01-31 09:00" is not such a value. Fix: filter by an ISO date and time ' +
+        'that exists, with Z or an offset, like "2026-01-31T09:00:00Z" (Grist decides what one ' +
+        'without means), by epoch seconds, or by null for empty cells.'
     )
   })
 

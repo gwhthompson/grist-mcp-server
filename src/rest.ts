@@ -54,6 +54,13 @@ export async function rest<T>(
     }
     throw err
   }
+  if (res.status === 413) {
+    throw new Error(
+      `${method} ${path} → 413: the list of values in the filter or statement is too large for one ` +
+        'request (Grist takes 1 MB, a proxy in front of it may take less). Split the list over several ' +
+        'calls, or select the rows with grist_query sql instead of listing them.'
+    )
+  }
   if (!res.ok) throw new RestError(res.status, text, method, path)
   if (!text) return undefined as T
   try {

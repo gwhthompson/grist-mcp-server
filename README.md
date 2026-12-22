@@ -10,7 +10,7 @@ MCP server for Grist — 5 tools for documents, schema, and records.
 
 Five tools that let a model discover documents, read a typed schema, query tables or SQL, and change schema, records and pages through one declarative, validated, reversible write. Every write to a document rides Grist's own engine channel as a single undo bundle: dry-run it on a throwaway fork first, revert it in one call afterwards.
 
-**Requires Grist Core 1.7.16 or newer** (the test gate runs on 1.7.20 and the full suite also passes on 1.7.23; Grist Cloud is always current). Everything except conditional formatting also runs on 1.7.13. The npm package runs on **Bun ≥ 1.3**; the `.mcpb` bundle and the release binaries need no runtime at all.
+**Requires Grist Core 1.7.16 or newer** (the test gate runs on 1.7.20 and the full suite also passes on 1.7.23; Grist Cloud is always current). The npm package runs on **Bun ≥ 1.3**; the `.mcpb` bundle and the release binaries need no runtime at all.
 
 ## Quick start
 
@@ -90,6 +90,8 @@ Each tool ships its own description, strict input schema and output schema over 
    - Every apply that commits returns an `undoToken`; `mode:"undo"` reverts the whole spec in one call. A mid-spec failure is rolled back automatically and reported.
    - An `undoToken` is single-use, and only works while its last action is among the document's last 100 and access rules leave the history readable. Two undos of one token sent at the same moment can still both land.
    - An apply that is cancelled, times out or loses its client before it reports is rolled back, so split a load that could outlast the client's timeout into several calls.
+   - `where` has one shape in `grist_query`, `update_where` and `delete_where`: each column takes a value, or a list of values meaning any of them, and every column named must match. It compares with the value the cell stores, not the text it shows, and never looks inside a list cell; null is the value for an empty one. A value a read shows does not always find its cell: the `where` description names the known cases.
+   - A write never touches a row the read would not show. It refuses a value the column's type does not store, anything but null on a ChoiceList, RefList or Attachments column, and any filter but `id` on a column of type `Any` or in an on-demand table. For those rows, list them with `grist_query`, then write by row id.
    - `update_where` / `delete_where` take `dryRun:true` to count matches first and refuse to touch more rows than `maxRows`; `delete_where` refuses an empty `where`.
    - Removing a summary widget, or the page that holds it, also removes its summary table, columns added to it included, when no other widget shows it. The undo token restores it.
    - Values a Grist column would silently store as unusable text (a display name into a `Ref`, a digit-less string into `Numeric`), or as an error (an array into a column that is not a list), are rejected before the write, with the fix in the message.

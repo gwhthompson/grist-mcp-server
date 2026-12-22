@@ -4,6 +4,7 @@ import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { listMemberSql } from '../src/compile.js'
 import { type GristEnv, getEnv } from '../src/env.js'
 import { RestError, rest } from '../src/rest.js'
 import { QuerySchema, runQuery } from '../src/tools/query.js'
@@ -216,6 +217,10 @@ describe('records lane: a wrong id names itself', () => {
       await expect(query({ tableId: 'Invoices', where: { "Client's ref": 'x' } })).rejects.toThrow(
         /"where" names "Client's ref", which Invoices does not have/
       )
+      const quoted = `5' 6" \\ x`
+      await expect(query({ tableId: 'Invoices', where: { [quoted]: 'x' } })).rejects.toThrow(
+        `"where" names ${JSON.stringify(quoted)}, which Invoices does not have`
+      )
       await expect(
         query({ tableId: '_grist_Tables', where: { tableid: 'Invoices' } })
       ).rejects.toThrow(
@@ -380,21 +385,18 @@ describe('records lane: list columns', () => {
   test(
     'one choice or reference matches no row; the note gives the SQL that finds it',
     async () => {
-      for (const where of [{ Tags: 'urgent' }, { Watchers: 1 }]) {
-        const r = await query({ tableId: 'Invoices', where })
-        expect(r.rowCount).toBe(0)
-        expect(r.note).toContain('json_each(T.Tags) WHERE json_each.value = ?')
-      }
       for (const [column, value] of [
         ['Tags', 'urgent'],
         ['Watchers', 1]
       ] as const) {
-        const r = await query({
-          sql: `SELECT T.id FROM Invoices T, json_each(T.${column}) WHERE json_each.value = ?`,
-          sqlArgs: [value]
-        })
+        const none = await query({ tableId: 'Invoices', where: { [column]: value } })
+        expect(none.rowCount).toBe(0)
+        expect(none.note).toContain(listMemberSql('Contacts', 'Tags'))
+        const r = await query({ sql: listMemberSql('Invoices', column), sqlArgs: [value] })
         expect(r.records).toEqual([{ id: 1 }])
       }
+      const empty = await query({ tableId: 'Invoices', where: { Tags: null } })
+      expect(empty.records.map((row) => row.Tags)).toEqual([[], [], []])
     },
     TIMEOUT
   )
@@ -633,9 +635,10 @@ describe('review locks: stringified where', () => {
   test(
     'a malformed where string gets the repair spelled out',
     async () => {
-      await expect(query({ tableId: 'Invoices', where: 'Status = Overdue' })).rejects.toThrow(
-        /JSON filter object/
-      )
+      for (const where of ['Status = Overdue', '{"Tags": [["urgent"]]}'])
+        await expect(query({ tableId: 'Invoices', where })).rejects.toThrow(
+          /JSON filter object\. "where" takes one value for each column/
+        )
     },
     TIMEOUT
   )

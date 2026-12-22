@@ -262,17 +262,9 @@ describe('conditional where-ops (subsumes bulk_update_where)', () => {
     ])
     expect(result.success).toBe(true)
     expect(result.applied?.[0]?.matched).toBe(0)
-    expect(result.applied?.[0]?.summary).toContain('0 rows matched')
-  }, 60_000)
-
-  test('a 0-match names the stored-value traps instead of ruling out a type mismatch', async () => {
-    const result = await apply([
-      { op: 'delete_where', tableId: 'Invoices', where: { Amount: '100' }, maxRows: 5 }
-    ])
-    const summary = result.applied?.[0]?.summary ?? ''
-    expect(summary).toContain('a Numeric or Int column matches a number, not "5"')
-    expect(summary).toContain('a ChoiceList or RefList column matches null for an empty cell')
-    expect(summary).not.toContain('not a type mismatch')
+    expect(result.applied?.[0]?.summary).toContain(
+      '0 rows matched. An empty cell can hold null, "" or 0'
+    )
   }, 60_000)
 
   test('delete_where dryRun: reports matched without deleting', async () => {
@@ -393,22 +385,6 @@ describe('encode validation, where-encoder, resolved ids (#28)', () => {
       .map((r) => r.fields.Amount)
       .sort((a, b) => (a as number) - (b as number))
     expect(amounts).toEqual([5, 12.5, 1234]) // engine parsed each → typed numbers, not AltText
-  }, 60_000)
-
-  test('filtering a Ref column by display text THROWS instead of silently matching 0 rows', async () => {
-    await createTable(env, docId, 'Assignments', [
-      { id: 'Who', fields: { type: 'Ref:People', label: 'Who' } },
-      { id: 'Done', fields: { type: 'Bool', label: 'Done' } }
-    ])
-    await addRecords(env, docId, 'Assignments', [{ Who: 1, Done: false }])
-
-    const result = await apply([
-      { op: 'update_where', tableId: 'Assignments', where: { Who: 'Alice' }, set: { Done: true } }
-    ])
-    expect(result.success).toBe(false)
-    expect(result.message).toMatch(/numeric row id/i)
-    // The real row is untouched (the throw precedes any write).
-    expect((await records(env, docId, 'Assignments'))[0]?.fields.Done).toBe(false)
   }, 60_000)
 
   test('add_table on an existing tableId is REFUSED at compile — never suffixed to Orders2', async () => {

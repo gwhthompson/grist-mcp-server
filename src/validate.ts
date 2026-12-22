@@ -72,7 +72,18 @@ function columnInfos(actions: UserAction[]) {
   )
 }
 
-export const SAMPLE_ROWS = 10
+/** The cells an apply writes back as they were: the text a change between Date and DateTime keeps. */
+function writtenBack(sent: UserAction[]) {
+  return sent
+    .flatMap(([name, updates]) => (name === 'ApplyDocActions' ? (updates as UserAction[]) : []))
+    .flatMap(([, tableId, rowIds, cells]) =>
+      Object.keys(cells as object).flatMap((colId) =>
+        (rowIds as number[]).map((rowId) => ({ key: `${tableId}.${colId}`, rowId }))
+      )
+    )
+}
+
+const SAMPLE_ROWS = 10
 
 /** The cells in error as a run of applies leaves them. */
 export class FormulaCheck {
@@ -91,7 +102,7 @@ export class FormulaCheck {
     for (const { key, formula } of columnInfos(changes ?? sent)) {
       if (formula && formulas.has(formula)) this.column(key).formulaSet = true
     }
-    for (const change of changes ?? []) this.fold(change)
+    this.foldAll(changes ?? [], writtenBack(sent))
     if (isModification && !changes) this.missedChange = true
   }
 
@@ -141,6 +152,18 @@ export class FormulaCheck {
       const [, , rowIds, cells] = await doc.fetchTable(String(tableId))
       const own = colIds.map((colId) => [colId, cells[colId] ?? []])
       this.readCells(String(tableId), rowIds, Object.fromEntries(own))
+    }
+  }
+
+  /** An error in a cell that was written back is no newer than the cell, so what was known of it stands. */
+  private foldAll(changes: UserAction[], kept: ReturnType<typeof writtenBack>): void {
+    const known = kept.map(({ key, rowId }) => this.column(key).errors.get(rowId))
+    for (const change of changes) this.fold(change)
+    for (const [i, { key, rowId }] of kept.entries()) {
+      const { errors } = this.column(key)
+      const name = known[i]
+      errors.delete(rowId)
+      if (name !== undefined) errors.set(rowId, name)
     }
   }
 

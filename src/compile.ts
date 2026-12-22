@@ -141,6 +141,7 @@ export interface ColumnInfo {
   formula?: string
   /** A trigger formula that a change to an existing row recomputes (recalcWhen "manual", recalcDeps). */
   recomputes?: boolean
+  recalcWhen?: number
 }
 /** colId → ColumnInfo, for one table. */
 export type TableColumns = ReadonlyMap<string, ColumnInfo>
@@ -828,8 +829,8 @@ function assertColumnType(
  * one as New York time. A column that is a DateTime already keeps its type, there as here.
  */
 function typeToStore(type: string, timezone: string, current: ColumnInfo | undefined): string {
-  if (type !== 'DateTime') return type
-  return current && baseType(current.type) === type ? current.type : `DateTime:${timezone}`
+  if (type !== 'DateTime' && type !== 'DateTime:') return type
+  return current && baseType(current.type) === 'DateTime' ? current.type : `DateTime:${timezone}`
 }
 
 /**
@@ -918,6 +919,24 @@ function addedColInfo(c: ColumnSpec, schema: DocSchema, timezone: string): Recor
   }
 }
 
+/** Why a change between Date and DateTime is refused to a user who cannot read all of the table. */
+export const READS_WHOLE_COLUMN =
+  'A change to Date or DateTime has to read every cell of the column, because Grist can turn text in ' +
+  'it into dates and the tool puts that text back. Fix: have a user who can read the whole table make ' +
+  'the change, or change the rule.'
+
+/** A column the schema does not show may be a Date or a DateTime already, with cells to convert. */
+function assertNoHiddenDates(
+  op: Extract<Operation, { op: 'modify_column' }>,
+  current: ColumnInfo | undefined
+): void {
+  if (current || !DATE_TYPES.has(baseType(op.changes.type ?? ''))) return
+  throw new Error(
+    `Column "${op.tableId}.${op.colId}" does not exist (check the id), or access rules hide it from this API key's ` +
+      `user. ${READS_WHOLE_COLUMN}`
+  )
+}
+
 /**
  * Between Date and DateTime, Grist's interface converts the values of a data column to the same day in
  * the column's zone. ModifyColumn alone keeps the number, which can be another day there.
@@ -960,6 +979,7 @@ function emitSchema(
             `"${op.changes.colId}" — use a rename_column op for that.`
         )
       }
+      assertNoHiddenDates(op, current)
       const info = colInfo(op.changes, op.colId, schema, timezone, current)
       // A label change alone would also rename the column id to match it; this keeps the id.
       if (op.changes.label !== undefined) info.untieColIdFromLabel = true
@@ -1291,11 +1311,11 @@ function projectOp(working: WorkingSchema, op: SchemaOperation, timezone: string
 }
 
 /**
- * A column with no type and no values yet (Any, an empty formula) takes its type from the first
- * action that writes a value to it, so a record op may write it in one action only: split over
- * two, "1001" then "N/A" stores text in a Numeric column. After that write it is a data column.
+ * An empty column (a formula column with no formula) becomes a data column with the first value
+ * written to it. One with no type (Any) also takes its type from that action, so a record op may
+ * write it in one action only: split over two, "1001" then "N/A" stores text in a Numeric column.
  */
-function settleUntypedColumns(
+function settleEmptyColumns(
   schema: WorkingSchema,
   { op, tableId }: DataOperation,
   actions: UserAction[]
@@ -1304,14 +1324,15 @@ function settleUntypedColumns(
   // The third item of an upsert is its key columns; of the other record actions, their row ids.
   const written = actions.map(([, , keys, fields]) =>
     Object.entries<CellValue[]>({ ...(isUpsert && (keys as object)), ...(fields as object) })
+      .filter(([, values]) => values.some((v) => (v ?? '') !== ''))
+      .map(([colId]) => colId)
   )
   const cols = schema.get(tableId)?.columns
-  for (const [colId, info] of cols ?? []) {
-    if (info.type !== 'Any' || info.isFormula !== true || info.formula) continue
-    const writes = written.filter((columns) =>
-      columns.some(([id, values]) => id === colId && values.some((v) => (v ?? '') !== ''))
-    ).length
-    if (writes > 1) {
+  for (const colId of new Set(written.flat())) {
+    const info = cols?.get(colId)
+    if (info?.isFormula !== true || info.formula) continue
+    const writes = written.filter((colIds) => colIds.includes(colId)).length
+    if (writes > 1 && info.type === 'Any') {
       // Grist writes an upsert's new and matched rows apart, so one shape does not help there.
       throw new Error(
         `Column "${tableId}.${colId}" has no type yet, and these records reach it in ${writes} separate ` +
@@ -1321,19 +1342,17 @@ function settleUntypedColumns(
           (isUpsert ? '.' : ', or give every record the same columns.')
       )
     }
-    if (writes === 1) cols?.set(colId, { ...info, isFormula: false })
+    cols?.set(colId, { ...info, isFormula: false })
   }
 }
 
 /**
  * Grist keeps a value given to a recomputing trigger column only until the next action of the same
  * engine call, so the action that gives it has to be the call's last. New rows are not affected.
- * A conversion is always the last, so the changes Grist sends back are its own.
  */
 function hasToEndCall([name, tableId, , given]: UserAction, schema: DocSchema): boolean {
-  const cols = schema.get(tableId as string)?.columns
-  if (name === 'ConvertFromColumn') return true
   if (name !== 'BulkUpdateRecord' && name !== 'BulkAddOrUpdateRecord') return false
+  const cols = schema.get(tableId as string)?.columns
   return Object.keys(given as object).some((id) => cols?.get(id)?.recomputes)
 }
 
@@ -1358,6 +1377,7 @@ export class CompileError extends Error {
  *
  * Consecutive ops of the same kind merge into one batch; a schema↔data change starts a new one,
  * which is what keeps `BulkAddOrUpdateRecord` out of any apply that also carries schema actions.
+ * A ConvertFromColumn has a batch of its own, so the caller can read the cells it is about to convert.
  * Ops that resolve to nothing (no matched rows, no records) emit no actions and appear in no
  * batch — the caller reports those from its own inputs. `timezone` is the document's own.
  */
@@ -1376,20 +1396,22 @@ export function compileOps(ops: Operation[], schema: DocSchema, timezone: string
       if (schemaOp) actions = projectOp(working, op, timezone)
       else {
         actions = emitData(op, working)
-        settleUntypedColumns(working, op, actions)
+        settleEmptyColumns(working, op, actions)
       }
     } catch (err) {
       throw new CompileError(index, op.op, (err as Error).message, err)
     }
     if (actions.length === 0) continue
     const kind = schemaOp ? 'schema' : 'data'
-    if (current === undefined || current.kind !== kind) {
+    const converts = actions.some(([name]) => name === 'ConvertFromColumn')
+    if (current === undefined || current.kind !== kind || converts) {
       current = { kind, actions: [], opIndexes: [], endsCall: [] }
       batches.push(current)
     }
     current.actions.push(...actions)
     current.opIndexes.push(...actions.map(() => index))
     current.endsCall.push(...actions.map((action) => hasToEndCall(action, working)))
+    if (converts) current = undefined
   }
   return batches
 }

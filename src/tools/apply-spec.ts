@@ -45,12 +45,13 @@ import {
   compileOps,
   type DocSchema,
   encodeFilter,
+  READS_WHOLE_COLUMN,
   type WorkingSchema
 } from '../compile.js'
 import type { GristEnv } from '../env.js'
 import { rest } from '../rest.js'
 import { type RulesSync, syncColumnRules, syncRowRules } from '../rules.js'
-import { FormulaCheck, type FormulaReport, onFork, SAMPLE_ROWS } from '../validate.js'
+import { FormulaCheck, type FormulaReport, onFork } from '../validate.js'
 import {
   type ApplyResult,
   type DocHandle,
@@ -524,11 +525,12 @@ const operation = z.union([
     colId: ColId,
     changes: ColumnDef.partial().describe(
       'Fields to change; the rest stay as they are. type is needed only to change the type. Between ' +
-        "Date and DateTime each cell of a data column keeps its day in the column's zone: a Date becomes " +
+        "Date and DateTime each date in a data column keeps its day in the column's zone: a Date becomes " +
         'midnight there (except, in a few zones, on a day the clocks change), and a DateTime loses ' +
-        'its time. That rewrites the cells, so trigger formulas that depend on the column, or on any edit of ' +
-        'the row, run. An on-demand table, or a column access rules hide from you, is not converted. ' +
-        'Page filters on the column keep their old values: set them again.'
+        'its time. Text in a cell stays. The dates are rewritten, so trigger formulas that depend on the ' +
+        'column, or on any edit of the row, run. On-demand tables are not converted. The conversion is ' +
+        "refused if access rules can hide any of the table from you. The column's page filters keep " +
+        "their old values: set them again, on a DateTime with the zone's offset."
     )
   }),
   z.strictObject({
@@ -966,9 +968,9 @@ export const ApplySpecOutputSchema = z.object({
         .boolean()
         .describe(
           'true: on a fork of the document as it stands, every operation succeeded and put no cell ' +
-            'in error. The caller owns the fork, so this does not check that they may write to the ' +
-            'document: apply can still refuse a viewer, or an editor a write rule blocks. A formula ' +
-            'in a table with no rows has no cell to check, and in an on-demand table only the ' +
+            'in error. The caller owns the fork, so this does not check whether the caller may ' +
+            'make the change: apply can still refuse a viewer, or an editor a rule blocks. A ' +
+            'formula in a table with no rows has no cell to check, and in an on-demand table only the ' +
             'formulas the operations set are checked.'
         ),
       structuralError: z
@@ -1118,6 +1120,7 @@ function buildDocSchema(meta: Record<string, TableDataAction>): DocSchema {
       isFormula: isFormulas[i] === true,
       formula: typeof formula === 'string' ? formula : '',
       recomputes: recalcWhen[i] === RECALC_WHEN.manual || Array.isArray(recalcDeps[i]),
+      recalcWhen: recalcWhen[i] as number,
       ...(typeof stored === 'string' && stored ? { widgetOptions: stored } : {})
     })
   }
@@ -1609,35 +1612,6 @@ function summarizeUpsert(
   }
 }
 
-/** What Grist emptied when it converted the texts of a Date column to DateTime, or ''. */
-function emptiedNote(op: PlainSpecOp, rets: unknown[], changes: UserAction[] | undefined): string {
-  // Only a conversion is two actions, and a conversion to Date empties nothing.
-  if (op.op !== 'modify_column' || rets.length < 2 || baseType(op.changes.type ?? '') === 'Date')
-    return ''
-  const column = `${op.tableId}.${op.colId}`
-  const why =
-    'a text that is a date with a time that does not exist, such as "2026-02-01T25:00", which ' +
-    'Grist reads as no value in a DateTime column'
-  if (!changes) {
-    return ` The type change may have emptied cells of ${column}: Grist did not send back what it did. It empties a cell that holds ${why}.`
-  }
-  const isTypeChange = ([name, tableId, colId]: UserAction) =>
-    name === 'ModifyColumn' && tableId === op.tableId && colId === op.colId
-  const rowIds = changes
-    .slice(changes.map(isTypeChange).lastIndexOf(true) + 1)
-    .flatMap(([name, tableId, target, cells]) => {
-      if (tableId !== op.tableId || !(name as string).endsWith('UpdateRecord')) return []
-      const values = [(cells as Record<string, unknown>)[op.colId]].flat()
-      return [target as number | number[]].flat().filter((_, i) => values[i] === null)
-    })
-  if (rowIds.length === 0) return ''
-  const more = rowIds.length - SAMPLE_ROWS
-  return (
-    ` The type change empties ${rowIds.length} cell(s) of ${column}, in row(s) ` +
-    `${rowIds.slice(0, SAMPLE_ROWS).join(', ')}${more > 0 ? ` and ${more} more` : ''}: each holds ${why}.`
-  )
-}
-
 /**
  * Describe one compiled operation from the engine's own answer. `sent` is the op's first action and
  * `rets` are its retValues (compile.ts keeps opIndexes parallel to actions, which is how both are
@@ -1653,8 +1627,7 @@ function describeOp(
   sent: UserAction,
   result: ApplyResult,
   rets: unknown[],
-  solo: boolean,
-  emptied: string
+  solo: boolean
 ): AppliedStep {
   const base = {
     opIndex,
@@ -1712,8 +1685,7 @@ function describeOp(
           (keptAsData
             ? '. It stays a data column: the formula fills new and triggered cells and the stored ' +
               'values are kept. Pass isFormula:true to convert it to a formula column.'
-            : emptied && '.') +
-          (emptied && `${emptied} Undo restores them.`)
+            : '')
       }
     }
     case 'rename_column': {
@@ -1821,8 +1793,6 @@ interface ApplySession {
   timezone: string
   /** What every write did to formula cells. */
   formulas: FormulaCheck
-  /** The `emptiedNote` of every type change, for validate, which reports no steps. */
-  emptied: string
   /** Whether every operation has run. */
   walked: boolean
 }
@@ -1845,7 +1815,6 @@ function openSession(
     schema: buildDocSchema(doc.meta),
     timezone: String(doc.meta._grist_DocInfo?.[3].timezone?.[0] || 'UTC'),
     formulas,
-    emptied: '',
     walked: false,
     apply: async (actions) => {
       beforeWrite?.()
@@ -1872,6 +1841,64 @@ const REPEATED_KEY =
   'unique"). Fix: write the key in the same form in both records, which then apply in order, or ' +
   'merge them into one record.'
 
+/** Grist's answers to an empty upsert into a table that the caller can read in full. */
+const READ_CHECK_PASSED = /require is empty|Blocked by table create access rules/
+
+/**
+ * A read leaves out the rows that access rules hide and says nothing of it. An upsert needs the whole
+ * table readable, and Grist checks that first, so an empty one, which it never stores, tells.
+ */
+async function assertReadsWholeTable(session: ApplySession, tableId: string): Promise<void> {
+  try {
+    await session.apply([['BulkAddOrUpdateRecord', tableId, {}, {}, {}]])
+    throw new Error(
+      `Grist accepted an empty upsert into table "${tableId}", which it used to refuse, so the tool cannot ` +
+        'tell whether you can read the whole table. Fix: please report this with the version of Grist.'
+    )
+  } catch (err) {
+    const { message } = err as Error
+    if (message.includes('Blocked by table read access rules')) {
+      throw new Error(
+        `Access rules can hide part of table "${tableId}" from this API key's user, and Grist does not ` +
+          `say which part. ${READS_WHOLE_COLUMN}`
+      )
+    }
+    if (!READ_CHECK_PASSED.test(message)) throw err
+  }
+}
+
+/**
+ * ConvertFromColumn moves the dates of a column, but it also reads any text there as a date, loosely
+ * ("15 Mar 23" becomes 2026-03-15). So its call ends by writing back each cell that held no number.
+ */
+async function keepingTexts(session: ApplySession, actions: UserAction[]): Promise<UserAction[]> {
+  const [modify, convert] = actions
+  if (!modify || convert?.[0] !== 'ConvertFromColumn') return actions
+  const [, tableId, colId, info] = modify as [string, string, string, object]
+  const table = session.schema.get(tableId)
+  // Grist converts no cell of an on-demand table.
+  if (table?.onDemand) return actions
+  await assertReadsWholeTable(session, tableId)
+  const [, , rowIds, cells] = await session.doc.fetchTable(tableId)
+  const texts = (cells[colId] ?? []).flatMap((cell, i) =>
+    cell === null || typeof cell === 'number' ? [] : [{ rowId: rowIds[i], cell }]
+  )
+  if (texts.length === 0) return actions
+  // ApplyDocActions stores a value as it is; a plain update would read "2026-02-01" as a date.
+  const values = { [colId]: texts.map(({ cell }) => cell) }
+  const update = ['BulkUpdateRecord', tableId, texts.map(({ rowId }) => rowId), values]
+  const writeBack: UserAction = ['ApplyDocActions', [update]]
+  if (table?.columns.get(colId)?.recalcWhen !== RECALC_WHEN.manual)
+    return [modify, convert, writeBack]
+  // The column's own trigger would replace the converted dates once another action follows.
+  return [
+    ['ModifyColumn', tableId, colId, { ...info, recalcWhen: RECALC_WHEN.never }],
+    convert,
+    writeBack,
+    ['ModifyColumn', tableId, colId, { recalcWhen: RECALC_WHEN.manual }]
+  ]
+}
+
 async function applyOrFail(
   session: ApplySession,
   opIndex: number,
@@ -1880,7 +1907,7 @@ async function applyOrFail(
   lastOpIndex = opIndex
 ): Promise<ApplyResult> {
   try {
-    return await session.apply(actions)
+    return await session.apply(await keepingTexts(session, actions))
   } catch (err) {
     const { message } = err as Error
     const detail = message.includes('require values must be unique') ? REPEATED_KEY : message
@@ -1926,9 +1953,7 @@ async function applyBatch(
       const rets = retValues.filter((_, k) => opIndexes[k] === local)
       const sent = actions[opIndexes.indexOf(local)] as UserAction
       const solo = opIndexes.every((other) => other === local)
-      const emptied = emptiedNote(op, rets, result.changes)
-      session.emptied += emptied
-      session.applied.push(describeOp(op, opIndex, sent, result, rets, solo, emptied))
+      session.applied.push(describeOp(op, opIndex, sent, result, rets, solo))
       // Display, rules, trigger and reverse wiring run AFTER the column exists — every one of
       // them needs an id the engine only hands out on the write.
       for (const w of columnWirings(op, rets)) {
@@ -2389,15 +2414,9 @@ async function runValidate(
       () => null,
       (err) => failureText(asOpFailure(err), session.walked)
     )
-    return {
-      structuralError,
-      formulas: await session.formulas.report(fork),
-      emptied:
-        session.emptied &&
-        `${session.emptied} An apply would do the same: to keep the dates, correct those cells first.`
-    }
+    return { structuralError, formulas: await session.formulas.report(fork) }
   })
-  const { structuralError, formulas, emptied } = result
+  const { structuralError, formulas } = result
   const { formulaErrors, formulaCheckIncomplete } = formulas
   const found = structuralError !== null || formulaErrors.length > 0
   const ok = !found && formulaCheckIncomplete === undefined
@@ -2407,11 +2426,11 @@ async function runValidate(
     docId,
     validation: { ok, structuralError, ...formulas, ...(note ? { note } : {}) },
     message: ok
-      ? `Validation passed: ${operations.length} operation(s) applied cleanly on a fork; no structural or formula errors.${emptied}`
+      ? `Validation passed: ${operations.length} operation(s) applied cleanly on a fork; no structural or formula errors.`
       : (found
           ? `Validation found issues: ${structuralError ? '1 structural error; ' : ''}${countFormulaErrors(formulaErrors)}.`
           : 'Validation found no errors, but it is not a pass.') +
-        `${incompleteText(formulas)}${emptied} Nothing was written to the real doc.`
+        `${incompleteText(formulas)} Nothing was written to the real doc.`
   }
 }
 

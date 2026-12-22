@@ -1625,19 +1625,22 @@ describe('a DateTime column with no zone in the spec', () => {
     colId,
     changes: { type }
   })
+  const BARE = ['DateTime', 'DateTime:']
 
-  test('is created, or retyped, in the zone of the document; a named zone stays as given', () => {
+  test.each(
+    BARE
+  )('%s is created, or retyped, in the zone of the document; a named zone stays as given', (type) => {
     const [table, column, bare, named] = inParis(
       {
         op: 'add_table',
         tableId: 'New',
         columns: [
-          { colId: 'At', type: 'DateTime' },
+          { colId: 'At', type },
           { colId: 'Tokyo', type: 'DateTime:Asia/Tokyo' }
         ]
       },
-      { op: 'add_column', tableId: 'T', column: { colId: 'At', type: 'DateTime' } },
-      retype('Name', 'DateTime'),
+      { op: 'add_column', tableId: 'T', column: { colId: 'At', type } },
+      retype('Name', type),
       retype('Name', 'DateTime:Asia/Tokyo')
     )
     expect(table?.[2]).toMatchObject([
@@ -1649,10 +1652,10 @@ describe('a DateTime column with no zone in the spec', () => {
     expect(named?.[3]).toEqual({ type: 'DateTime:Asia/Tokyo' })
   })
 
-  test('keeps the type it has when it is a DateTime already, as in Grist’s interface', () => {
-    const types = inParis(retype('Utc', 'DateTime'), retype('Bare', 'DateTime')).map(
-      ([, , , c]) => c
-    )
+  test.each(
+    BARE
+  )('%s keeps the type of a column that is a DateTime already, as in Grist’s interface', (type) => {
+    const types = inParis(retype('Utc', type), retype('Bare', type)).map(([, , , c]) => c)
     expect(types).toEqual([{ type: 'DateTime:UTC' }, { type: 'DateTime' }])
   })
 
@@ -1705,14 +1708,60 @@ describe('a data column changed between Date and DateTime has its values convert
     ])
   })
 
-  test('and the conversion ends its engine call, so no later action replaces or adds to its changes', () => {
-    const ops: Operation[] = [
-      { op: 'modify_column', tableId: 'T', colId: 'Day', changes: { type: 'DateTime' } },
-      { op: 'modify_column', tableId: 'T', colId: 'Other', changes: { label: 'Next' } }
+  test('in a batch of its own, so its cells can be read after the earlier operations and before it', () => {
+    const relabel: Operation = {
+      op: 'modify_column',
+      tableId: 'T',
+      colId: 'Other',
+      changes: { label: 'Next' }
+    }
+    const convert = (colId: string): Operation => ({
+      op: 'modify_column',
+      tableId: 'T',
+      colId,
+      changes: { type: 'DateTime' }
+    })
+    const converted = ['ModifyColumn', 'ConvertFromColumn']
+    const ops = [
+      relabel,
+      convert('Day'),
+      { ...convert('Local'), changes: { type: 'Date' } },
+      relabel
     ]
-    expect(compileOps(ops, STORED, 'UTC').map((batch) => batch.endsCall)).toEqual([
-      [false, true, false]
-    ])
+    expect(
+      compileOps(ops, STORED, 'UTC').map(({ actions }) => actions.map(([name]) => name))
+    ).toEqual([['ModifyColumn'], converted, converted, ['ModifyColumn']])
+  })
+
+  test('also when the column was added and given its first value earlier in the spec', () => {
+    const add: Operation = {
+      op: 'add_column',
+      tableId: 'T',
+      column: { colId: 'New', type: 'Date' }
+    }
+    const retype: Operation = {
+      op: 'modify_column',
+      tableId: 'T',
+      colId: 'New',
+      changes: { type: 'DateTime' }
+    }
+    const last = (...ops: Operation[]) => compileOps(ops, STORED, 'UTC').at(-1)?.actions.at(-1)?.[0]
+    const New = '2026-07-04'
+    expect(last(add, { op: 'add_records', tableId: 'T', records: [{ New }] }, retype)).toBe(
+      'ConvertFromColumn'
+    )
+    const twoWrites: RecordFields[] = [{ New }, { New, Other: 'x' }]
+    expect(last(add, { op: 'add_records', tableId: 'T', records: twoWrites }, retype)).toBe(
+      'ConvertFromColumn'
+    )
+    expect(last(add, retype)).toBe('ModifyColumn')
+  })
+
+  test('and a column the schema does not show is refused a date type, since it may hold dates', () => {
+    expect(() => modify('Hidden', { type: 'DateTime' })).toThrow(
+      /^operation 0 \(modify_column\): Column "T\.Hidden" does not exist \(check the id\), or access rules hide it .*Fix: have a user who can read the whole table make the change, or change the rule\.$/
+    )
+    expect(modify('Hidden', { type: 'Text' })).toHaveLength(1)
   })
 
   test('with the options the column ends with, also when it stops being a formula', () => {

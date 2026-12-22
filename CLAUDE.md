@@ -101,10 +101,10 @@ directly; only index.ts speaks MCP. WS is THE doc lane (one socket per tool call
 fork DELETE). Every engine write in apply-spec goes through the session recorder —
 `lint:apply` enforces this.
 
-Apply and validate run one walk, `runSpec`, so what one refuses the other refuses, but for the caller's
-permission to write: they own the fork, so a viewer, or an editor a write rule blocks, can get `ok: true`
-and be refused by apply. `runApply` wraps it in the undo bundle and the rollback; `runValidate` runs it on
-a throwaway fork (`onFork`) with neither. The recorder hands every write's change messages
+Apply and validate run one walk, `runSpec`, so what one refuses the other refuses, but for whether
+the caller may make the change: they own the fork, so a viewer, or an editor a rule blocks,
+can get `ok: true` and be refused by apply. `runApply` wraps it in the undo bundle and the rollback; `runValidate`
+runs it on a throwaway fork (`onFork`) with neither. The recorder hands every write's change messages
 (`ApplyResult.changes`) to a `FormulaCheck` (`src/validate.ts`), which keeps the cells the spec put in
 error and reads back only the columns whose formula it changed. Grist can store a write
 and send `{ error }` in place of its changes, so a missing `changes` never means a failed write, only an

@@ -17,7 +17,8 @@ import {
   createTestDoc,
   createTestWorkspace,
   deleteWorkspace,
-  records
+  records,
+  typedRecords
 } from './helpers.js'
 import { ensureGrist } from './preload.js'
 
@@ -424,137 +425,203 @@ describe('a column changed between Date and DateTime keeps its day', () => {
     60_000
   )
 
-  const IMPOSSIBLE = '2026-02-01T25:00'
-  const WHY =
-    'a text that is a date with a time that does not exist, such as "2026-02-01T25:00", which Grist ' +
-    'reads as no value in a DateTime column.'
+  /** What Grist can store in a date column that is not a date; its own conversion reads most of the text as one. */
+  const NOT_DATES = [
+    ...['15 Mar 23', '4 Jul 21', 'Sep 2019', 'Jan 2025', '04/07/26', '1 Feb 26', 'March 1999'],
+    ...['2026-02-01', '2026-02-01T09:30Z', '2026-02-01T25:00', '1783123200', 'soon', '', ' '],
+    ...[['L', 'a', 'b'], ['L', FOURTH], true, false, ['E', 'ValueError']]
+  ]
+  /** Values stored as they are given: a plain record write reads "2026-02-01" as a date. */
+  const storeAsGiven = (id: string, tableId: string, columns: Record<string, unknown[]>) => {
+    const rowIds = Object.values(columns)[0]?.map((_, i) => i + 1) ?? []
+    return rest(env, 'POST', `/docs/${id}/apply?noparse=1`, [
+      ['BulkAddRecord', tableId, rowIds, {}],
+      ['ApplyDocActions', [['BulkUpdateRecord', tableId, rowIds, columns]]]
+    ])
+  }
+  /** A plain read shows a date cell that holds no number as an empty one. */
+  const typedColumn = async (colId: string, tableId: string, id = docId) =>
+    (await typedRecords(env, id, tableId)).records.map(({ fields }) => fields[colId])
+  /** What a run reports, and the names of the actions in each engine call it makes. */
+  const watched = async <T>(run: () => Promise<T>) => {
+    const spy = spyOn(DocHandle.prototype, 'applyUserActions')
+    try {
+      const report = await run()
+      return { report, calls: spy.mock.calls.map(([actions]) => actions.map(([name]) => name)) }
+    } finally {
+      spy.mockRestore()
+    }
+  }
 
-  test('a DateTime column has no value for a time that does not exist: validate and the step count those cells', async () => {
-    await createTable(env, docId, 'Impossible', [
+  test.each([
+    ['Date', '', 'DateTime', ['D', PARIS_FOURTH, 'Europe/Paris']],
+    ['Date', 'DD/MM/YYYY', 'DateTime:UTC', ['D', FOURTH, 'UTC']],
+    ['Date:UTC', 'YYYY-MM-DD', 'DateTime', ['D', PARIS_FOURTH, 'Europe/Paris']],
+    ['DateTime:Europe/Paris', '', 'Date', ['d', FOURTH]],
+    ['DateTime', 'MM/DD/YY', 'Date', ['d', FOURTH]],
+    ['DateTime:UTC', 'YYYY-DD-MM', 'Date:UTC', ['d', FOURTH]]
+  ])(
+    'a cell of a %s column in format %p that holds no date keeps what it holds in %s',
+    async (from, dateFormat, type, date) => {
+      const tableId = `NotDates${from}${dateFormat}`.replaceAll(/\W/g, '_')
+      const widgetOptions = JSON.stringify({ dateFormat })
+      await createTable(env, docId, tableId, [{ id: 'At', fields: { type: from, widgetOptions } }])
+      await storeAsGiven(docId, tableId, { At: [FOURTH, null, ...NOT_DATES] })
+      const before = await typedColumn('At', tableId)
+      expect(before.slice(1)).toEqual([null, ...NOT_DATES])
+
+      const operations = [retype(tableId, 'At', type)]
+      const { validation } = await runApplySpec(env, { docId, operations, mode: 'validate' })
+      expect(validation).toMatchObject({ ok: true, formulaErrors: [] })
+      const { applied, formulaErrors, undoToken } = await apply(operations)
+      expect(applied?.map(({ summary }) => summary)).toEqual([`Modified column ${tableId}.At`])
+      expect(formulaErrors).toEqual([])
+      expect(await typedColumn('At', tableId)).toEqual([date, null, ...NOT_DATES])
+      await undo(undoToken)
+      expect(await typedColumn('At', tableId)).toEqual(before)
+    },
+    60_000
+  )
+
+  test.each([
+    ['Date', 'DateTime', ['D', PARIS_FOURTH, 'Europe/Paris']],
+    ['DateTime:Europe/Paris', 'Date', ['d', FOURTH]]
+  ])(
+    'a cell of a %s column with no number, or one no date can hold, is a listed error in %s',
+    async (from, type, date) => {
+      const tableId = `NoDate${type}`
+      await apply([
+        {
+          op: 'add_table',
+          tableId,
+          columns: [
+            { colId: 'N', type: 'Numeric' },
+            { colId: 'At', type: from, formula: 'float("nan") if $N == 0 else $N' }
+          ]
+        },
+        { op: 'add_records', tableId, records: [{ N: FOURTH }, { N: 0 }, { N: FOURTH * 1000 }] },
+        { op: 'modify_column', tableId, colId: 'At', changes: { isFormula: false, formula: '' } }
+      ])
+      const { success, formulaErrors } = await apply([retype(tableId, 'At', type)])
+      expect(success).toBe(true)
+      expect(formulaErrors).toMatchObject([
+        { tableId, colId: 'At', name: 'ValueError', rowIds: [2] },
+        { tableId, colId: 'At', name: 'OverflowError', rowIds: [3] }
+      ])
+      expect(await typedColumn('At', tableId)).toEqual([
+        date,
+        ['E', 'ValueError'],
+        ['E', 'OverflowError']
+      ])
+    },
+    60_000
+  )
+
+  test('text an earlier operation left is kept too, one token undoes it all, and a later failure rolls it back', async () => {
+    const texts = ['15 Mar 23', '2026-07-04', '']
+    await createTable(env, docId, 'Chained', [
       { id: 'Day', fields: { type: 'Text' } },
       { id: 'At', fields: { type: 'DateTime:Europe/Paris' } }
     ])
-    const days = ['', 'soon', '2026-07-04', ...Array(11).fill(IMPOSSIBLE)]
-    await rest(env, 'POST', `/docs/${docId}/apply?noparse=1`, [
-      [
-        'BulkAddRecord',
-        'Impossible',
-        days.map(() => null),
-        { Day: days, At: days.map(() => IMPOSSIBLE) }
-      ]
-    ])
-    const operations = [
-      retype('Impossible', 'Day', 'Date'),
-      retype('Impossible', 'Day', 'DateTime'),
-      retype('Impossible', 'At', 'Date')
+    await storeAsGiven(docId, 'Chained', { Day: texts, At: [PARIS_FOURTH, '1 Feb 26', null] })
+    const held = async () => [
+      await typedColumn('Day', 'Chained'),
+      await typedColumn('At', 'Chained')
     ]
-    const empties = `The type change empties 11 cell(s) of Impossible.Day, in row(s) 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 and 1 more: each holds ${WHY}`
-    const validated = await runApplySpec(env, { docId, operations, mode: 'validate' })
-    expect(validated.validation?.ok).toBe(true)
-    expect(validated.message).toEndWith(
-      `no structural or formula errors. ${empties} An apply would do the same: to keep the dates, correct those cells first.`
-    )
-    const { applied, undoToken } = await apply(operations)
-    expect(applied?.map(({ summary }) => summary)).toEqual([
-      'Modified column Impossible.Day',
-      `Modified column Impossible.Day. ${empties} Undo restores them.`,
-      'Modified column Impossible.At'
+    const before = await held()
+    const operations = [
+      retype('Chained', 'Day', 'Date'),
+      retype('Chained', 'Day', 'DateTime'),
+      retype('Chained', 'At', 'Date')
+    ]
+    const { undoToken } = await apply(operations)
+    expect(await held()).toEqual([
+      ['15 Mar 23', ['D', PARIS_FOURTH, 'Europe/Paris'], null],
+      [['d', FOURTH], '1 Feb 26', null]
     ])
-    expect(await column('Day', 'Impossible')()).toEqual([
-      null,
-      'soon',
-      PARIS_FOURTH,
-      ...Array(11).fill(null)
-    ])
-    expect(await column('At', 'Impossible')()).toEqual(days.map(() => IMPOSSIBLE))
     await undo(undoToken)
-    expect(await column('Day', 'Impossible')()).toEqual(days)
-  }, 60_000)
+    expect(await held()).toEqual(before)
 
-  test('and when Grist sends an error in place of its changes, they say the cells were not checked', async () => {
-    const id = await createTestDoc(env, wsId, 'DocDatesErrorFrame')
-    await createTable(env, id, 'T', [
-      { id: 'Text', fields: { type: 'Text' } },
-      { id: 'Day', fields: { type: 'Date' } },
-      { id: 'At', fields: { type: 'DateTime:UTC' } }
-    ])
-    await addRecords(env, id, 'T', [{ Text: 'x' }])
-    await rest(env, 'POST', `/docs/${id}/apply`, [
-      ['AddRecord', '_grist_ACLResources', -1, { tableId: 'T', colIds: '*' }],
-      [
-        'AddRecord',
-        '_grist_ACLRules',
-        null,
-        { resource: -1, aclFormula: 'rec.Text != user.Email', permissionsText: '-R' }
-      ]
-    ])
-    const steps = async (colId: string, type: string) => {
-      const operations: Operations = [
-        {
-          op: 'add_column',
-          tableId: 'T',
-          column: { colId: `For${colId}`, formula: '$Text + "y"' }
-        },
-        retype('T', colId, type)
-      ]
-      const { message } = await runApplySpec(env, { docId: id, operations, mode: 'validate' })
-      const { applied } = await runApplySpec(env, { docId: id, operations })
-      return { message, summary: applied?.at(-1)?.summary }
+    const missing = {
+      op: 'update_records' as const,
+      tableId: 'Chained',
+      updates: [{ id: 99, fields: { Day: 'x' } }]
     }
-    const unchecked = `The type change may have emptied cells of T.Day: Grist did not send back what it did. It empties a cell that holds ${WHY}`
-    const toDateTime = await steps('Day', 'DateTime')
-    expect(toDateTime.message).toContain(`${unchecked} An apply would do the same`)
-    expect(toDateTime.summary).toBe(`Modified column T.Day. ${unchecked} Undo restores them.`)
-    const toDate = await steps('At', 'Date')
-    expect(toDate.message).not.toContain('type change')
-    expect(toDate.summary).toBe('Modified column T.At')
+    const { success, reverted } = await apply([...operations, missing])
+    expect([success, reverted?.reverted]).toEqual([false, true])
+    expect(await held()).toEqual(before)
+    expect(await typeOf('Chained', 'Day')).toBe('Text')
   }, 60_000)
 
-  test('text Grist left in a cell is read with the date format the column ends with', async () => {
-    const DAY_FIRST = { dateFormat: 'DD/MM/YYYY' }
-    const formatted = { type: 'Date', widgetOptions: JSON.stringify(DAY_FIRST) }
-    await createTable(env, docId, 'Texts', [
-      { id: 'Kept', fields: formatted },
-      { id: 'Given', fields: { type: 'Date' } }
-    ])
-    const text = '04/07/2026'
-    await rest(env, 'POST', `/docs/${docId}/apply?noparse=1`, [
-      ['AddRecord', 'Texts', null, { Kept: text, Given: text }]
-    ])
+  test('a column added and filled earlier in the same spec keeps its days', async () => {
     await apply([
-      retype('Texts', 'Kept', 'DateTime'),
+      { op: 'add_table', tableId: 'Filled', columns: [{ colId: 'Name', type: 'Text' }] },
+      { op: 'add_column', tableId: 'Filled', column: { colId: 'Day', type: 'Date' } },
       {
-        op: 'modify_column',
-        tableId: 'Texts',
-        colId: 'Given',
-        changes: {
-          type: 'DateTime',
-          widgetOptions: DAY_FIRST,
-          rules: [{ formula: '$Given', style: { fillColor: '#FFE7B1' } }]
-        }
-      }
+        op: 'add_records',
+        tableId: 'Filled',
+        records: [{ Day: '2026-07-04' }, { Day: '2026-07-04', Name: 'x' }]
+      },
+      retype('Filled', 'Day', 'DateTime')
     ])
-    expect((await records(env, docId, 'Texts'))[0]?.fields).toMatchObject({
-      Kept: PARIS_FOURTH,
-      Given: PARIS_FOURTH
+    expect(await column('Day', 'Filled')()).toEqual([PARIS_FOURTH, PARIS_FOURTH])
+  }, 60_000)
+
+  test('an error the spec left in a cell is still listed after the change', async () => {
+    const { formulaErrors } = await apply([
+      { op: 'add_table', tableId: 'Erring', columns: [{ colId: 'N', type: 'Int' }] },
+      {
+        op: 'add_column',
+        tableId: 'Erring',
+        column: { colId: 'Day', type: 'Date', formula: '1 / $N', isFormula: false }
+      },
+      { op: 'add_records', tableId: 'Erring', records: [{ N: 0 }] },
+      retype('Erring', 'Day', 'DateTime')
+    ])
+    expect(formulaErrors).toMatchObject([
+      { tableId: 'Erring', colId: 'Day', name: 'ZeroDivisionError', rowIds: [1] }
+    ])
+  }, 60_000)
+
+  test('the column keeps the format and the rules the change gives it', async () => {
+    const changes = {
+      type: 'DateTime',
+      widgetOptions: { dateFormat: 'DD/MM/YYYY' },
+      rules: [{ formula: '$Day', style: { fillColor: '#FFE7B1' } }]
+    }
+    await createTable(env, docId, 'Styled', [{ id: 'Day', fields: { type: 'Date' } }])
+    await apply([{ op: 'modify_column', tableId: 'Styled', colId: 'Day', changes }])
+    const { tables } = await getSchema(env, { docId, tables: ['Styled'], includeColumns: true })
+    expect(tables?.[0]?.columns.find(({ colId }) => colId === 'Day')).toMatchObject({
+      ...changes,
+      type: 'DateTime:Europe/Paris'
     })
-    const { tables } = await getSchema(env, { docId, tables: ['Texts'], includeColumns: true })
-    expect(tables?.[0]?.columns.find(({ colId }) => colId === 'Given')).toMatchObject({
-      type: 'DateTime:Europe/Paris',
-      widgetOptions: DAY_FIRST,
-      rules: [{ formula: '$Given', style: { fillColor: '#FFE7B1' } }]
-    })
+  }, 60_000)
+
+  test('an on-demand table, whose cells Grist does not convert, keeps every one', async () => {
+    const id = await createTestDoc(env, wsId, 'DocDatesOnDemand')
+    await createTable(env, id, 'T', [{ id: 'Day', fields: { type: 'Date' } }])
+    await storeAsGiven(id, 'T', { Day: [FOURTH, '15 Mar 23'] })
+    await rest(env, 'POST', `/docs/${id}/apply`, [
+      ['UpdateRecord', '_grist_Tables', 2, { onDemand: true }]
+    ])
+    await rest(env, 'POST', `/docs/${id}/force-reload`)
+    const operations = [retype('T', 'Day', 'DateTime:UTC')]
+    const { report, calls } = await watched(() => runApplySpec(env, { docId: id, operations }))
+    expect(report.success).toBe(true)
+    expect(calls).toEqual([['ModifyColumn', 'ConvertFromColumn']])
+    expect(await typedColumn('Day', 'T', id)).toEqual([['D', FOURTH, 'UTC'], '15 Mar 23'])
   }, 60_000)
 
   test('a formula column computes its days anew, also when it becomes data, and an empty table converts', async () => {
-    const formula = { type: 'Date', isFormula: true, formula: '$Day' }
+    const formula = { type: 'Date', isFormula: true, formula: '$Day or "15 Mar 23"' }
     await createTable(env, docId, 'Computed', [
       { id: 'Day', fields: { type: 'Date' } },
       { id: 'Stays', fields: formula },
       { id: 'Frozen', fields: formula }
     ])
     await createTable(env, docId, 'Empty', [{ id: 'Day', fields: { type: 'Date' } }])
-    await addRecords(env, docId, 'Computed', [{ Day: FOURTH }])
+    await addRecords(env, docId, 'Computed', [{ Day: FOURTH }, {}])
     const { success } = await apply([
       retype('Computed', 'Stays', 'DateTime'),
       {
@@ -566,25 +633,34 @@ describe('a column changed between Date and DateTime keeps its day', () => {
       retype('Empty', 'Day', 'DateTime')
     ])
     expect(success).toBe(true)
-    expect((await records(env, docId, 'Computed'))[0]?.fields).toMatchObject({
-      Day: FOURTH,
-      Stays: PARIS_FOURTH,
-      Frozen: PARIS_FOURTH
-    })
+    expect((await records(env, docId, 'Computed')).map(({ fields }) => fields)).toMatchObject([
+      { Day: FOURTH, Stays: PARIS_FOURTH, Frozen: PARIS_FOURTH },
+      { Day: null, Stays: '15 Mar 23', Frozen: '15 Mar 23' }
+    ])
     expect(await typeOf('Empty', 'Day')).toBe('DateTime:Europe/Paris')
   }, 60_000)
 
-  test('a trigger formula does not overwrite its converted value, and one that depends on it runs', async () => {
-    const START = { New: FOURTH, Itself: FOURTH, Manual: FOURTH, OnNew: 10, OnEdit: 10, OnAdd: 10 }
+  test('a trigger formula overwrites neither its converted dates nor its text, and one that depends on it runs', async () => {
+    const COUNTS = { OnNew: 10, OnEdit: 10, OnAdd: 10 }
+    const all = (value: number | string) => ({
+      New: value,
+      Never: value,
+      Itself: value,
+      Manual: value
+    })
+    const START = { ...all(FOURTH), ...COUNTS, Seen: 'none' }
+    const TEXT = { ...START, ...all('15 Mar 23') }
     const ELSEWHEN = { formula: 'datetime.date(2000, 1, 1)', isFormula: false }
     const COUNT = { formula: '(value or 0) + 1', isFormula: false }
     const TRIGGERS = {
       New: ELSEWHEN,
+      Never: { ...ELSEWHEN, recalcWhen: 'never' as const },
       Itself: { ...ELSEWHEN, recalcDeps: ['Itself'] },
       Manual: { ...ELSEWHEN, recalcWhen: 'manual' as const },
       OnNew: { ...COUNT, recalcDeps: ['New'] },
       OnEdit: { ...COUNT, recalcWhen: 'manual' as const },
-      OnAdd: COUNT
+      OnAdd: COUNT,
+      Seen: { formula: 'str($New)', isFormula: false, recalcWhen: 'manual' as const }
     }
     await createTable(
       env,
@@ -592,10 +668,10 @@ describe('a column changed between Date and DateTime keeps its day', () => {
       'Triggers',
       Object.entries(START).map(([id, value]) => ({
         id,
-        fields: { type: value === FOURTH ? 'Date' : 'Int' }
+        fields: { type: value === FOURTH ? 'Date' : value === 10 ? 'Int' : 'Text' }
       }))
     )
-    await addRecords(env, docId, 'Triggers', [START])
+    await addRecords(env, docId, 'Triggers', [START, TEXT])
     await apply(
       Object.entries(TRIGGERS).map(([colId, changes]) => ({
         op: 'modify_column',
@@ -604,24 +680,32 @@ describe('a column changed between Date and DateTime keeps its day', () => {
         changes
       }))
     )
-    const row = async () => (await records(env, docId, 'Triggers'))[0]?.fields
-    expect(await row()).toMatchObject(START)
+    const rows = async () => (await records(env, docId, 'Triggers')).map(({ fields }) => fields)
+    const manualRuns = async () => {
+      const schema = await getSchema(env, { docId, tables: ['Triggers'], includeColumns: true })
+      return schema.tables?.[0]?.columns.find(({ colId }) => colId === 'Manual')?.recalcWhen
+    }
+    expect(await rows()).toMatchObject([START, TEXT])
 
-    for (const colId of ['New', 'Itself', 'Manual']) {
+    for (const colId of ['New', 'Never', 'Itself', 'Manual']) {
       const { undoToken } = await apply([
         retype('Triggers', colId, 'DateTime'),
         { op: 'add_column', tableId: 'Triggers', column: { colId: 'Note' } }
       ])
       // Grist runs a "manual" trigger on every edit of the row, so on this one too.
-      expect(await row()).toMatchObject({
-        ...START,
+      const edited = {
         Manual: epoch('2000-01-01'),
         OnEdit: 11,
         OnNew: colId === 'New' ? 11 : 10,
-        [colId]: PARIS_FOURTH
-      })
+        Seen: expect.any(String)
+      }
+      expect(await rows()).toMatchObject([
+        { ...START, ...edited, [colId]: PARIS_FOURTH },
+        { ...TEXT, ...edited, [colId]: '15 Mar 23', Seen: '15 Mar 23' }
+      ])
+      expect(await manualRuns()).toBe('manual')
       await undo(undoToken)
-      expect(await row()).toMatchObject(START)
+      expect(await rows()).toMatchObject([START, TEXT])
     }
   }, 60_000)
 
@@ -631,14 +715,21 @@ describe('a column changed between Date and DateTime keeps its day', () => {
       { id: 'Day', fields: { type: 'Date' } },
       { id: 'At', fields: zoned }
     ])
-    await addRecords(env, docId, 'Trips', [
-      { Day: FOURTH, At: epoch('2026-07-05T01:30Z') },
-      { Day: FOURTH, At: epoch('2026-07-04T14:00Z') }
-    ])
+    await storeAsGiven(docId, 'Trips', {
+      Day: [FOURTH, FOURTH, '15 Mar 23'],
+      At: [epoch('2026-07-05T01:30Z'), epoch('2026-07-04T14:00Z'), '15 Mar 23']
+    })
     const shows = (colId: string) => ({ colId, type: 'Ref:Trips', visibleCol: colId })
     await apply([
       { op: 'add_table', tableId: 'Bookings', columns: [shows('Day'), shows('At')] },
-      { op: 'add_records', tableId: 'Bookings', records: [{ Day: 1, At: 1 }] },
+      {
+        op: 'add_records',
+        tableId: 'Bookings',
+        records: [
+          { Day: 1, At: 1 },
+          { Day: 3, At: 3 }
+        ]
+      },
       {
         op: 'create_page',
         name: 'Trip totals',
@@ -653,11 +744,19 @@ describe('a column changed between Date and DateTime keeps its day', () => {
       retype('Trips', 'At', 'Date')
     ])
     expect({ success, formulaErrors }).toEqual({ success: true, formulaErrors: [] })
-    expect(await records(env, docId, 'Trips_summary_Day')).toMatchObject([
-      { fields: { Day: PARIS_FOURTH, count: 2 } }
+    const totals = async (colId: string) => {
+      const groups = await records(env, docId, `Trips_summary_${colId}`)
+      return groups.flatMap(({ fields }) => (fields.count ? [[fields[colId], fields.count]] : []))
+    }
+    expect(await totals('Day')).toEqual([
+      ['15 Mar 23', 1],
+      [PARIS_FOURTH, 2]
     ])
-    expect((await column('count', 'Trips_summary_At')()).filter(Boolean)).toEqual([2])
-    const [booking] = (
+    expect(await totals('At')).toEqual([
+      [expect.any(Number), 2],
+      ['15 Mar 23', 1]
+    ])
+    const [booking, textBooking] = (
       await rest<{ records: Array<{ fields: Record<string, unknown> }> }>(
         env,
         'GET',
@@ -668,34 +767,157 @@ describe('a column changed between Date and DateTime keeps its day', () => {
       gristHelper_Display: ['D', PARIS_FOURTH, 'Europe/Paris'],
       gristHelper_Display2: ['d', FOURTH]
     })
+    expect(textBooking?.fields).toMatchObject({
+      gristHelper_Display: '15 Mar 23',
+      gristHelper_Display2: '15 Mar 23'
+    })
   }, 60_000)
 
-  test('a client that stops waiting after the conversion gets the column back', async () => {
-    await createTable(env, docId, 'Stopped', [{ id: 'Day', fields: { type: 'Date' } }])
-    await addRecords(env, docId, 'Stopped', [{ Day: FOURTH }])
-    const controller = new AbortController()
-    const real = DocHandle.prototype.applyUserActions
-    const sent: unknown[] = []
-    const spy = spyOn(DocHandle.prototype, 'applyUserActions').mockImplementation(async function (
-      this: DocHandle,
-      actions
-    ) {
-      sent.push(...actions.map(([name]) => name))
-      controller.abort()
-      return real.call(this, actions)
-    })
-    const operations = [retype('Stopped', 'Day', 'DateTime')]
-    const { success, message } = await runApplySpec(
-      env,
-      { docId, operations },
-      controller.signal
-    ).finally(() => spy.mockRestore())
-    expect(sent).toEqual(['ModifyColumn', 'ConvertFromColumn'])
-    expect(success).toBe(false)
-    expect(message).toContain('Grist applied the rollback')
-    expect(await column('Day', 'Stopped')()).toEqual([FOURTH])
-    expect(await typeOf('Stopped', 'Day')).toBe('Date')
+  test('the check that the table can be read goes only before a conversion, and leaves no action', async () => {
+    await createTable(env, docId, 'Checked', [
+      { id: 'Day', fields: { type: 'Date' } },
+      { id: 'Computed', fields: { type: 'Date', isFormula: true, formula: '$Day' } }
+    ])
+    await storeAsGiven(docId, 'Checked', { Day: [FOURTH, '15 Mar 23'] })
+    const plain: Operations = [
+      retype('Checked', 'Computed', 'DateTime'),
+      retype('Checked', 'Day', 'Date'),
+      { op: 'modify_column', tableId: 'Checked', colId: 'Day', changes: { label: 'The day' } }
+    ]
+    const { report, calls } = await watched(() =>
+      apply([...plain, retype('Checked', 'Day', 'DateTime')])
+    )
+    expect(calls).toEqual([
+      ['ModifyColumn', 'ModifyColumn', 'ModifyColumn'],
+      ['BulkAddOrUpdateRecord'],
+      ['ModifyColumn', 'ConvertFromColumn', 'ApplyDocActions']
+    ])
+    const [first = 0, ...others] = report.undoToken?.actionNums ?? []
+    expect(others).toEqual([first + 1])
+    await undo(report.undoToken)
+    expect(await typedColumn('Day', 'Checked')).toEqual([['d', FOURTH], '15 Mar 23'])
   }, 60_000)
+
+  test('a client that stops waiting while the column is read or written gets it back', async () => {
+    await createTable(env, docId, 'Stopped', [{ id: 'Day', fields: { type: 'Date' } }])
+    await storeAsGiven(docId, 'Stopped', { Day: [FOURTH, '15 Mar 23'] })
+    const operations = [retype('Stopped', 'Day', 'DateTime')]
+    const stoppedAt = async (method: 'fetchTable' | 'applyUserActions', call = 1) => {
+      const controller = new AbortController()
+      const real = DocHandle.prototype[method] as (...args: unknown[]) => Promise<never>
+      const calls: unknown[][] = []
+      const spy = spyOn(DocHandle.prototype, method).mockImplementation(function (
+        this: DocHandle,
+        ...args: unknown[]
+      ) {
+        calls.push(args)
+        if (calls.length === call) controller.abort()
+        return real.apply(this, args)
+      })
+      const report = await runApplySpec(env, { docId, operations }, controller.signal).finally(() =>
+        spy.mockRestore()
+      )
+      expect(report.success).toBe(false)
+      expect(await typedColumn('Day', 'Stopped')).toEqual([['d', FOURTH], '15 Mar 23'])
+      expect(await typeOf('Stopped', 'Day')).toBe('Date')
+      return { calls, note: report.reverted?.note }
+    }
+    const check = [['BulkAddOrUpdateRecord', 'Stopped', {}, {}, {}]]
+    expect(await stoppedAt('applyUserActions')).toEqual({
+      calls: [[check]],
+      note: 'nothing to undo'
+    })
+    expect(await stoppedAt('fetchTable')).toEqual({ calls: [['Stopped']], note: 'nothing to undo' })
+    const { calls, note } = await stoppedAt('applyUserActions', 2)
+    expect(calls[0]).toEqual([check])
+    expect((calls[1]?.[0] as unknown[][]).map(([name]) => name)).toEqual([
+      'ModifyColumn',
+      'ConvertFromColumn',
+      'ApplyDocActions'
+    ])
+    expect(note).toContain('Grist applied the rollback')
+  }, 60_000)
+
+  test('a user whom access rules can hide any of the table from is refused before a write, and no other user is', async () => {
+    const id = await createTestDoc(env, wsId, 'DocDatesUnread')
+    const EDITOR = 'user.Access != OWNER'
+    const part = (tableId: string) =>
+      `Access rules can hide part of table "${tableId}" from this API key's user, and Grist does not say which part.`
+    const CHECK = [['BulkAddOrUpdateRecord']]
+    const why =
+      ' A change to Date or DateTime has to read every cell of the column, because Grist can turn text ' +
+      'in it into dates and the tool puts that text back. Fix: have a user who can read the whole table ' +
+      'make the change, or change the rule. nothing to undo.'
+    const REFUSED: Record<string, [string, string, string, string, string[][]]> = {
+      Row: ['*', `${EDITOR} and rec.N == 2`, '-R', part('Row') + why, CHECK],
+      RowForAll: ['*', 'rec.N == 2', '-R', part('RowForAll') + why, CHECK],
+      NoSuchRow: ['*', `${EDITOR} and rec.N == 9`, '-R', part('NoSuchRow') + why, CHECK],
+      Cell: ['Day', `${EDITOR} and rec.N == 2`, '-R', part('Cell') + why, CHECK],
+      OtherColumn: ['N', EDITOR, '-R', part('OtherColumn') + why, CHECK],
+      Column: [
+        'Day',
+        EDITOR,
+        '-R',
+        `Column "Column.Day" does not exist (check the id), or access rules hide it from this API key's user.${why}`,
+        []
+      ],
+      // Any other answer to the check stops the change in Grist's own words.
+      NoUpdate: ['*', EDITOR, '-U', 'Blocked by table update access rules. nothing to undo.', CHECK]
+    }
+    const ALLOWED: Record<string, [string, string, string]> = {
+      Free: ['*', 'False', '-R'],
+      ForViewers: ['*', 'user.Access == VIEWER', '-R'],
+      NoAdd: ['*', EDITOR, '-C'],
+      NoRemove: ['*', EDITOR, '-D']
+    }
+    for (const [tableId, [colIds, aclFormula, permissionsText]] of Object.entries({
+      ...REFUSED,
+      ...ALLOWED
+    })) {
+      await createTable(env, id, tableId, [
+        { id: 'Day', fields: { type: 'Date' } },
+        { id: 'N', fields: { type: 'Int' } }
+      ])
+      await storeAsGiven(id, tableId, { Day: [FOURTH, '15 Mar 23'], N: [1, 2] })
+      await rest(env, 'POST', `/docs/${id}/apply`, [
+        ['AddRecord', '_grist_ACLResources', -1, { tableId, colIds }],
+        ['AddRecord', '_grist_ACLRules', null, { resource: -1, aclFormula, permissionsText }]
+      ])
+    }
+    const params = (tableId: string) => ({
+      docId: id,
+      operations: [retype(tableId, 'Day', 'DateTime:UTC')]
+    })
+    const asOwner = <T>(run: () => Promise<T>) => run()
+
+    for (const [tableId, [, , , reason, sent]] of Object.entries(REFUSED)) {
+      const before = await typedColumn('Day', tableId, id)
+      for (const as of tableId === 'RowForAll' ? [asEditor, asOwner] : [asEditor]) {
+        const { report, calls } = await watched(() => as(() => runApplySpec(env, params(tableId))))
+        expect(report.message).toStartWith(`Operation 0 (modify_column) failed: ${reason}`)
+        expect(calls).toEqual(sent)
+      }
+      expect(await typedColumn('Day', tableId, id)).toEqual(before)
+    }
+    const { validation } = await runApplySpec(env, { ...params('RowForAll'), mode: 'validate' })
+    expect(validation?.structuralError).toContain(part('RowForAll'))
+
+    const accepting = spyOn(DocHandle.prototype, 'applyUserActions').mockResolvedValueOnce({
+      actionNum: 0,
+      actionHash: null,
+      retValues: [],
+      isModification: false
+    })
+    const { message } = await runApplySpec(env, params('Free')).finally(() =>
+      accepting.mockRestore()
+    )
+    expect(message).toContain('Grist accepted an empty upsert into table "Free"')
+
+    for (const tableId of Object.keys(ALLOWED)) {
+      expect((await asEditor(() => runApplySpec(env, params(tableId)))).success).toBe(true)
+      expect(await typedColumn('Day', tableId, id)).toEqual([['D', FOURTH, 'UTC'], '15 Mar 23'])
+    }
+  }, 120_000)
 
   test('a user access rules bar from the cells, or from the structure, is refused with nothing changed', async () => {
     const limited = await createTestDoc(env, wsId, 'DocDatesLimited')

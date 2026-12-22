@@ -20,7 +20,8 @@
  * which is what grist_apply_spec's set_page / remove_page take. Each widget is
  * set_page's own PageWidget vocabulary plus its sectionRef — a summary widget is
  * its SOURCE tableId + groupBy, a link is `linkTo` = the source widget's index on
- * the page — so a page's `widgets` array passes back into set_page unchanged.
+ * the page — so a page's `widgets` array passes back into set_page, which refuses
+ * what it cannot declare.
  *
  * `includeColumns` adds every column's EDITABLE settings in modify_column's own
  * vocabulary — widgetOptions, conditional rules, description, visibleCol, trigger
@@ -32,6 +33,7 @@
 import { z } from 'zod'
 import type { GristEnv } from '../env.js'
 import { type CellValue, type TableDataAction, withDoc } from '../ws.js'
+import { resolveLink } from './pages.js'
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Meta reading — openDoc's payload is column-major TableData per `_grist_` table
@@ -184,15 +186,15 @@ export function synthesizeStubs(tables: TableSchema[]): string {
  * Every table in `_grist_Tables` (summary tables included — they are queryable
  * tables, and the engine's Python only shows them as a nested `_Summary` class),
  * alphabetical, with their user-facing columns in display order. `manualSort` and
- * the `gristHelper_` display columns are engine plumbing and stay hidden.
+ * the `gristHelper_` display columns are engine plumbing and stay hidden, as is a
+ * table the caller's access rules hide, which Grist lists with a blank id.
  */
-function readTables(meta: Record<string, TableDataAction>, only?: string[]): TableSchema[] {
-  const requested = only ? new Set(only) : null
+function readTables(meta: Record<string, TableDataAction>): TableSchema[] {
   const allColumns = metaRows(meta, '_grist_Tables_column')
 
   return metaRows(meta, '_grist_Tables')
     .map((t) => ({ tableId: String(t.tableId), ref: t.id }))
-    .filter((t) => !requested || requested.has(t.tableId))
+    .filter((t) => t.tableId)
     .sort((a, b) => a.tableId.localeCompare(b.tableId))
     .map(({ tableId, ref }) => ({
       tableId,
@@ -261,7 +263,7 @@ function columnDetail(
     formula: String(c.formula ?? ''),
     ...(c.description ? { description: String(c.description) } : {}),
     ...(Object.keys(widgetOptions).length > 0 ? { widgetOptions } : {}),
-    ...(visible ? { visibleCol: String(visible.colId) } : {}),
+    ...(visible?.colId ? { visibleCol: String(visible.colId) } : {}),
     ...(rules.length > 0 ? { rules } : {}),
     ...triggerDetail(c, columnsById),
     ...reverseDetail(c, columnsById, tables)
@@ -269,15 +271,17 @@ function columnDetail(
 }
 
 /** Every table with its columns' editable settings and its row rules. */
-function readColumnDetails(meta: Record<string, TableDataAction>, only?: string[]): TableDetail[] {
-  const requested = only ? new Set(only) : null
+function readColumnDetails(
+  meta: Record<string, TableDataAction>,
+  tableIds: ReadonlySet<string>
+): TableDetail[] {
   const tables = new Map(metaRows(meta, '_grist_Tables').map((t) => [t.id, t]))
   const columns = metaRows(meta, '_grist_Tables_column')
   const columnsById = new Map(columns.map((c) => [c.id, c]))
   const sections = new Map(metaRows(meta, '_grist_Views_section').map((s) => [s.id, s]))
 
   return [...tables.values()]
-    .filter((t) => !requested || requested.has(String(t.tableId)))
+    .filter((t) => tableIds.has(String(t.tableId)))
     .sort((a, b) => String(a.tableId).localeCompare(String(b.tableId)))
     .map((t) => {
       const own = columns
@@ -341,8 +345,11 @@ function readPages(meta: Record<string, TableDataAction>): PageInfo[] {
     filters: metaRows(meta, '_grist_Filters')
   }
   const sections = metaRows(meta, '_grist_Views_section')
+  // Grist hides a page when access rules hide the table of any widget on it, and sends that ref as 0.
+  const hiddenViews = new Set(sections.filter((s) => !s.tableRef).map((s) => s.parentId))
 
   return metaRows(meta, '_grist_Pages')
+    .filter((page) => !hiddenViews.has(page.viewRef))
     .sort((a, b) => Number(a.pagePos) - Number(b.pagePos))
     .map((page) => {
       const viewRef = Number(page.viewRef)
@@ -355,19 +362,21 @@ function readPages(meta: Record<string, TableDataAction>): PageInfo[] {
     })
 }
 
-/** `[-5, "3:naturalSort"]` → `["-Amount", "Name:naturalSort"]`. */
+const SORT_FLAG_SEPARATOR = /[:;]/
+
+/** `[-5, "3:emptyLast;naturalSort"]` → `["-Amount", "Name:emptyLast;naturalSort"]`. */
 function decodeSort(sortColRefs: unknown, columns: Map<number, MetaRow>): string[] {
   if (typeof sortColRefs !== 'string' || !sortColRefs) return []
   try {
     const parsed: unknown = JSON.parse(sortColRefs)
     if (!Array.isArray(parsed)) return []
     return parsed.flatMap((item) => {
-      const [head, ...flags] = String(item).split(':')
+      const [head, ...flags] = String(item).split(SORT_FLAG_SEPARATOR)
       const signed = Number(head)
       const column = columns.get(Math.abs(signed))
       if (!column) return []
       return [
-        `${signed < 0 ? '-' : ''}${String(column.colId)}${flags.length > 0 ? `:${flags.join(':')}` : ''}`
+        `${signed < 0 ? '-' : ''}${String(column.colId)}${flags.length > 0 ? `:${flags.join(';')}` : ''}`
       ]
     })
   } catch {
@@ -391,7 +400,8 @@ function decodeFilters(sectionRef: number, pm: PageMeta): WidgetFilterInfo[] {
       const column = pm.columns.get(Number(f.colRef))
       if (!column) return []
       const type = String(column.type)
-      const spec = parseJson(f.filter)
+      // Grist blanks the id of a hidden column but still sends the cell values its filter names.
+      const spec = column.colId ? parseJson(f.filter) : {}
       const list = (v: unknown) =>
         Array.isArray(v) ? v.map((x) => naturalFilterValue(x, type)) : undefined
       return [
@@ -414,16 +424,33 @@ function typeConfig(section: MetaRow, parentKey: string): Pick<PageWidgetInfo, '
     return { chart: { type: String(section.chartType || 'bar'), options: chartOptions } }
   if (parentKey === 'custom') {
     const custom = parseJson(customView)
-    return {
-      custom: { url: String(custom.url ?? ''), access: String(custom.access ?? 'read table') }
-    }
+    return { custom: { url: String(custom.url ?? ''), access: String(custom.access || 'none') } }
   }
   return {}
 }
 
 /**
+ * The table a section shows, as set_page names (and matches) it: a summary section points at the
+ * engine's summary table, and the caller sees its SOURCE table + groupBy.
+ */
+function declaredTable(
+  section: MetaRow,
+  pm: PageMeta
+): Pick<PageWidgetInfo, 'tableId' | 'groupBy'> {
+  const table = pm.tables.get(Number(section.tableRef))
+  const source = pm.tables.get(Number(table?.summarySourceTable ?? 0))
+  if (!source) return { tableId: String(table?.tableId ?? '') }
+  const groupBy = pm.columnRows
+    .filter((c) => c.parentId === table?.id && Number(c.summarySourceCol ?? 0) > 0)
+    .map((c) => String(c.colId))
+  return { tableId: String(source.tableId ?? ''), groupBy }
+}
+
+/**
  * The cursor link a section follows, in set_page's vocabulary: `linkTo` is the SOURCE
  * widget's index among this page's widgets (what set_page's linkTo means), never a sectionRef.
+ * A link that set_page would not resolve back to the stored refs lists both column ids, a form
+ * set_page refuses, so giving a page back never rewrites a link.
  */
 function linkDetail(
   section: MetaRow,
@@ -432,22 +459,33 @@ function linkDetail(
 ): Pick<PageWidgetInfo, 'linkTo' | 'linkVia'> {
   // linkSrcSectionRef 0 means "not linked" and is never on the page. The engine leaves the
   // column refs behind when it clears a dangling link, so a colId is only meaningful — and
-  // only reported — alongside a live source. The link travels through whichever ref is set.
+  // only reported — alongside a live source.
   const linkTo = onPage.findIndex((s) => s.id === Number(section.linkSrcSectionRef ?? 0))
-  if (linkTo === -1) return {}
-  const viaRef = Number(section.linkTargetColRef ?? 0) || Number(section.linkSrcColRef ?? 0)
-  const linkVia = pm.columns.get(viaRef)?.colId
-  return { linkTo, ...(linkVia ? { linkVia: String(linkVia) } : {}) }
+  const source = onPage[linkTo]
+  if (!source) return {}
+  const srcColRef = Number(section.linkSrcColRef ?? 0)
+  const targetColRef = Number(section.linkTargetColRef ?? 0)
+  const colId = (ref: number) => String(pm.columns.get(ref)?.colId ?? '')
+  const via = srcColRef || targetColRef
+  const pair = { linkTo, ...(via ? { linkVia: colId(via) } : {}) }
+  try {
+    const resolved = resolveLink(
+      'set_page',
+      onPage.indexOf(section),
+      { ...declaredTable(section, pm), ...pair },
+      declaredTable(source, pm),
+      [...pm.tables.values()],
+      pm.columnRows
+    )
+    if (resolved.srcColRef === srcColRef && resolved.targetColRef === targetColRef) return pair
+  } catch {
+    // set_page refuses the pair, so it cannot declare this link either.
+  }
+  return { linkTo, linkVia: `${colId(srcColRef)}, ${colId(targetColRef)}` }
 }
 
-/**
- * One `_grist_Views_section` row as set_page declares it. A summary section points at the
- * engine's summary table; the caller sees its SOURCE table + groupBy, which is how set_page
- * names (and matches) a summary widget.
- */
+/** One `_grist_Views_section` row as set_page declares it. */
 function pageWidget(section: MetaRow, onPage: readonly MetaRow[], pm: PageMeta): PageWidgetInfo {
-  const table = pm.tables.get(Number(section.tableRef))
-  const source = pm.tables.get(Number(table?.summarySourceTable ?? 0))
   const parentKey = String(section.parentKey)
   const columns = pm.fields
     .filter((f) => f.parentId === section.id)
@@ -456,15 +494,11 @@ function pageWidget(section: MetaRow, onPage: readonly MetaRow[], pm: PageMeta):
       const column = pm.columns.get(Number(f.colRef))
       return column && isUserColumn(column.colId) ? [String(column.colId)] : []
     })
-  const groupBy = pm.columnRows
-    .filter((c) => c.parentId === table?.id && Number(c.summarySourceCol ?? 0) > 0)
-    .map((c) => String(c.colId))
   const sort = decodeSort(section.sortColRefs, pm.columns)
   const filters = decodeFilters(section.id, pm)
   return {
     sectionRef: section.id,
-    tableId: String((source ?? table)?.tableId ?? ''),
-    ...(source ? { groupBy } : {}),
+    ...declaredTable(section, pm),
     widgetType: WIDGET_TYPE_LABEL[parentKey] ?? parentKey,
     title: String(section.title ?? ''),
     ...linkDetail(section, onPage, pm),
@@ -493,7 +527,7 @@ const WidgetFilterInfoSchema = z.object({
   pinned: z.boolean()
 })
 
-/** set_page’s PageWidget, field for field, plus sectionRef — so a page’s widgets pass back verbatim. */
+/** set_page’s PageWidget, field for field, plus sectionRef. */
 const PageWidgetInfoSchema = z.object({
   sectionRef: z.number().describe('The live widget id set_page reconciles against.'),
   tableId: z
@@ -523,7 +557,9 @@ const PageWidgetInfoSchema = z.object({
     .optional()
     .describe(
       'The colId of the Ref/RefList column the link travels through (with linkTo; absent for ' +
-        'a same-table or summary-group link).'
+        'a same-table or summary-group link). A stored link that set_page could not declare as it ' +
+        'is reads "<source widget’s column>, <this widget’s column>" instead, blank where there is ' +
+        'no column or access rules hide it, and set_page refuses it.'
     ),
   columns: z
     .array(z.string())
@@ -543,7 +579,7 @@ const PageWidgetInfoSchema = z.object({
   custom: z
     .object({ url: z.string(), access: z.string() })
     .optional()
-    .describe('Custom widgets: URL and access level.')
+    .describe('Custom widgets: URL and access level ("none" when nothing is granted).')
 })
 
 const ColumnDetailSchema = z.object({
@@ -587,7 +623,14 @@ const PageInfoSchema = z.object({
     .array(PageWidgetInfoSchema)
     .describe(
       'In creation order, in set_page’s own vocabulary: pass this array back to set_page ' +
-        'unchanged (or edited) to re-declare the page.'
+        'as is or edited to re-declare the page, but leave out widgetType "calendar"; a stored ' +
+        'link or filter set_page cannot declare is refused, and so is a filter, sort or link on a ' +
+        'column that access rules hide from this user, whose id is left blank. To keep what is ' +
+        'stored, leave out the widget’s whole filters or sort, or both linkTo and linkVia. linkTo ' +
+        'is an index into the array you send: renumber it when you reorder, add or remove ' +
+        'widgets. When access rules hide part of the document from this user, columns leaves the ' +
+        'hidden ones out, so only this user should give the array back: sent by a user who sees ' +
+        'more, it removes those columns from the widget and can re-point a link.'
     )
 })
 
@@ -604,8 +647,10 @@ export const GetSchemaOutputSchema = z.object({
   docId: z.string(),
   python: z
     .string()
+    .optional()
     .describe(
-      'The verbatim Python the data engine compiles for this document: one class per table.'
+      'The verbatim Python the data engine compiles for this document: one class per table. ' +
+        'Absent when access rules withhold it from this API key’s user; message then says so.'
     ),
   stubs: z
     .string()
@@ -632,12 +677,21 @@ export type GetSchemaOutput = z.infer<typeof GetSchemaOutputSchema>
 export function getSchema(env: GristEnv, params: GetSchemaParams): Promise<GetSchemaOutput> {
   const { docId } = params
   return withDoc(env, docId, async (doc) => {
+    const all = readTables(doc.meta)
+    const known = new Set(all.map((t) => t.tableId))
+    const requested = new Set(params.tables ?? known)
+    const unknown = [...requested].filter((id) => !known.has(id))
+    if (unknown.length > 0)
+      throw new Error(
+        `"tables" names ${unknown.join(', ')}, which ${docId} does not have. Its tables are ` +
+          `${[...known].join(', ')} (ids are case-sensitive).`
+      )
+    const tables = all.filter((t) => requested.has(t.tableId))
     // One socket: the engine's own Python, and the meta snapshot openDoc already
     // delivered. Nothing writes here, so the snapshot IS the current schema.
     const python = await doc.fetchPythonCode()
-    const tables = readTables(doc.meta, params.tables)
     const pages = params.includePages ? readPages(doc.meta) : undefined
-    const details = params.includeColumns ? readColumnDetails(doc.meta, params.tables) : undefined
+    const details = params.includeColumns ? readColumnDetails(doc.meta, requested) : undefined
 
     return {
       success: true,
@@ -645,12 +699,16 @@ export function getSchema(env: GristEnv, params: GetSchemaParams): Promise<GetSc
       python,
       stubs: synthesizeStubs(tables),
       tableCount: tables.length,
-      ...(pages ? { pages } : {}),
-      ...(details ? { tables: details } : {}),
+      pages,
+      tables: details,
       message:
         `Schema for ${tables.length} table(s) in ${docId}` +
         `${pages ? `, ${pages.length} page(s)` : ''}` +
-        `${details ? ', with column settings' : ''}`
+        `${details ? ', with column settings' : ''}` +
+        (python === undefined
+          ? '. "python" is left out: access rules withhold the document\'s code from this API key\'s ' +
+            'user. The stubs, and any columns and pages here, are what that user may see.'
+          : '')
     }
   })
 }
@@ -671,7 +729,10 @@ export const GetSchemaSchema = z.strictObject({
     }),
   tables: z
     .array(z.string())
-    .describe('Limit the synthesized stubs to these table IDs. Omit for every table in the doc.')
+    .describe(
+      'Limit the synthesized stubs to these table IDs; an id the document does not have is ' +
+        'refused. Omit for every table in the doc.'
+    )
     .optional(),
   includePages: z
     .boolean()
@@ -681,7 +742,8 @@ export const GetSchemaSchema = z.strictObject({
         'custom). Needed to drive grist_apply_spec’s set_page / remove_page, which reference ' +
         'these ids. Each widget is set_page’s own PageWidget plus its sectionRef — a summary ' +
         'widget is its source tableId + groupBy, linkTo is the source widget’s index on the page — ' +
-        'so a page’s widgets array can be passed back to set_page unchanged. Default false.'
+        'so a page’s widgets array can be passed back to set_page (leave out widgetType ' +
+        '"calendar"; a stored link or filter it cannot declare is refused). Default false.'
     )
     .optional(),
   includeColumns: z
@@ -700,9 +762,10 @@ export const GET_SCHEMA_TOOL = {
   title: 'Get Document Schema',
   description:
     'Typed schema view for a document, read in one WebSocket session: the raw Python the data engine ' +
-    'compiles plus synthesized .pyi stubs with Choice/Ref types and lookupRecords signatures. ' +
-    'includePages adds each page’s widgets in exactly the form grist_apply_spec’s set_page takes ' +
-    '(ids, links, groupBy, columns, sort, filters, chart, custom — pass them back unchanged); ' +
+    'compiles (left out when access rules withhold it from the API key’s user) plus synthesized ' +
+    '.pyi stubs with Choice/Ref types and lookupRecords signatures. ' +
+    'includePages adds each page’s widgets in the form grist_apply_spec’s set_page takes ' +
+    '(ids, links, groupBy, columns, sort, filters, chart, custom); ' +
     'includeColumns adds every column’s formatting, conditional ' +
     'rules and other editable settings for modify_column. Use this before generating formulas, SQL, ' +
     'or schema-changing operations.',

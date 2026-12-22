@@ -22,7 +22,12 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test'
 import { type GristEnv, getEnv } from '../src/env.js'
 import { rest } from '../src/rest.js'
-import { executePagesOp, type PagesOperation, type PagesOpResult } from '../src/tools/pages.js'
+import {
+  type DeclaredWidget,
+  executePagesOp,
+  type PagesOperation,
+  type PagesOpResult
+} from '../src/tools/pages.js'
 import { type ApplyResult, type DocHandle, WsConnection } from '../src/ws.js'
 import {
   addRecords,
@@ -119,6 +124,7 @@ interface Box {
   leaf?: number
   size?: number
   children?: Box[]
+  collapsed?: Box[]
 }
 
 const pageRow = async (viewRef: number) =>
@@ -568,6 +574,47 @@ describe('set_page — widget reconcile', () => {
     expect(leaves(await layoutOf(viewRef))).toEqual([refs[0] as number, refs[2] as number])
   }, 60_000)
 
+  test('a collapsed widget stays collapsed when widgets are added and removed around it', async () => {
+    const { viewRef, refs } = await createPage({
+      name: 'Tray',
+      widgets: [{ tableId: 'People' }, { tableId: 'Deals' }, { tableId: 'Tasks' }]
+    })
+    const [shown, tray, alsoTray] = refs as [number, number, number]
+    // As Grist stores it for one shown widget: a bare leaf at the root.
+    const stored = { leaf: shown, collapsed: [{ leaf: tray }, { leaf: alsoTray }] }
+    await doc.applyUserActions([
+      ['UpdateRecord', '_grist_Views', viewRef, { layoutSpec: JSON.stringify(stored) }]
+    ])
+    const people = { sectionRef: shown, tableId: 'People' }
+    const deals = { sectionRef: tray, tableId: 'Deals' }
+    const tasks = { sectionRef: alsoTray, tableId: 'Tasks' }
+    const declare = async (widgets: DeclaredWidget[]) =>
+      (await run({ op: 'set_page', viewRef, widgets })).result.resolvedSectionRefs as number[]
+
+    const added = (await declare([people, deals, tasks, { tableId: 'Notes' }]))[3] as number
+    expect(await layoutOf(viewRef)).toEqual({
+      children: [{ leaf: shown }, { leaf: added }],
+      collapsed: [{ leaf: tray }, { leaf: alsoTray }]
+    })
+
+    const notes = { sectionRef: added, tableId: 'Notes' }
+    await declare([deals, tasks, notes])
+    expect(await layoutOf(viewRef)).toEqual({
+      children: [{ leaf: added }],
+      collapsed: [{ leaf: tray }, { leaf: alsoTray }]
+    })
+
+    const swapped = (await declare([deals, { tableId: 'People' }]))[1] as number
+    expect(await layoutOf(viewRef)).toEqual({
+      children: [{ leaf: swapped }],
+      collapsed: [{ leaf: tray }]
+    })
+
+    // Grist never leaves a page with nothing shown, so the last widget comes out of the tray.
+    await declare([deals])
+    expect(leaves(await layoutOf(viewRef))).toEqual([tray])
+  }, 60_000)
+
   test('changes a widget type in place — same sectionRef, new parentKey (P-P1)', async () => {
     const { viewRef, refs } = await createPage({
       name: 'Retype',
@@ -777,6 +824,40 @@ describe('remove_page', () => {
     expect(await sectionsOf(viewRef)).toHaveLength(0)
     expect(await records(env, docId, 'People')).toEqual(peopleBefore)
     expect(await tableIds()).toContain('People')
+  }, 60_000)
+
+  test('takes a summary table no other widget shows, added columns too; undo restores it', async () => {
+    const { viewRef } = await createPage({
+      name: 'Summary only here',
+      widgets: [{ tableId: 'Deals', groupBy: ['Title'] }]
+    })
+    await doc.applyUserActions([
+      ['AddColumn', 'Deals_summary_Title', 'Titles', { formula: 'len($group)', isFormula: true }]
+    ])
+    const columnsOf = async (tableId: string) => {
+      const tableRef = (await metaRows('_grist_Tables')).find((t) => t.tableId === tableId)?.id
+      return (await metaRows('_grist_Tables_column'))
+        .filter((c) => c.parentId === tableRef)
+        .map((c) => c.colId)
+    }
+    expect(await columnsOf('Deals_summary_Title')).toContain('Titles')
+
+    await doc.startBundle()
+    let removed: { applies: ApplyResult[] }
+    try {
+      removed = await run({ op: 'remove_page', viewRef })
+    } finally {
+      await doc.stopBundle()
+    }
+    expect(await tableIds()).not.toContain('Deals_summary_Title')
+
+    await doc.applyUserActionsById(
+      removed.applies.map((a) => a.actionNum),
+      removed.applies.map((a) => a.actionHash as string),
+      true
+    )
+    expect(await columnsOf('Deals_summary_Title')).toContain('Titles')
+    expect(await pageRow(viewRef)).toBeDefined()
   }, 60_000)
 })
 
@@ -988,7 +1069,8 @@ describe('summary, chart and custom widgets', () => {
       ]
     })
     const section = await sectionRow(refs[0] as number)
-    expect(section).toMatchObject({ parentKey: 'chart', chartType: 'bar' })
+    // An empty chartType is a bar chart (ViewSectionRec chartTypeDef), so bar writes nothing.
+    expect(section).toMatchObject({ parentKey: 'chart', chartType: '' })
     expect(JSON.parse(String(section?.options))).toEqual({ stacked: true, orientation: 'h' })
     const fields = (await metaRows('_grist_Views_section_field'))
       .filter((f) => f.parentId === refs[0])
@@ -1028,6 +1110,71 @@ describe('summary, chart and custom widgets', () => {
       widgets: [{ tableId: 'Deals', widgetType: 'custom' }]
     })
     expect(err.message).toMatch(/no "custom" block/)
+  })
+
+  test('a chart or custom block with no widgetType makes that kind of widget', async () => {
+    const { refs } = await createPage({
+      name: 'Implied',
+      widgets: [
+        { tableId: 'Deals', chart: { type: 'pie' }, columns: ['Stage', 'Amount'] },
+        { tableId: 'Deals', custom: { url: 'https://example.com/implied' } }
+      ]
+    })
+    expect((await sectionRow(refs[0] as number))?.parentKey).toBe('chart')
+    const custom = await sectionRow(refs[1] as number)
+    expect(custom?.parentKey).toBe('custom')
+    expect(custom?.options).toContain('read table')
+  })
+
+  test('a custom widget keeps its stored settings on the same URL and starts afresh on a new one', async () => {
+    const url = 'https://example.com/mapped'
+    const { viewRef, refs } = await createPage({
+      name: 'Mapped',
+      widgets: [{ tableId: 'Deals', custom: { url, access: 'full' } }]
+    })
+    const sectionRef = refs[0] as number
+    const customView = async () =>
+      JSON.parse(
+        String(
+          (JSON.parse(String((await sectionRow(sectionRef))?.options)) as { customView: string })
+            .customView
+        )
+      ) as Record<string, unknown>
+    const mapped = {
+      ...(await customView()),
+      columnsMapping: { Label: await colRefOf('Deals', 'Title') },
+      widgetOptions: { colour: 'red' },
+      renderAfterReady: true
+    }
+    await doc.applyUserActions([
+      [
+        'UpdateRecord',
+        '_grist_Views_section',
+        sectionRef,
+        { options: JSON.stringify({ customView: JSON.stringify(mapped) }) }
+      ]
+    ])
+    const setCustom = (custom: { url: string; access?: 'none' | 'read table' | 'full' }) =>
+      run({ op: 'set_page', viewRef, widgets: [{ sectionRef, tableId: 'Deals', custom }] })
+
+    expect((await setCustom({ url })).applies).toHaveLength(0)
+    await setCustom({ url, access: 'read table' })
+    expect(await customView()).toEqual({ ...mapped, access: 'read table' })
+
+    await setCustom({ url: 'https://example.com/named', access: 'full' })
+    expect(await customView()).toMatchObject({ access: 'full' })
+    await setCustom({ url: 'https://example.com/other' })
+    expect(await customView()).toMatchObject({
+      mode: 'url',
+      url: 'https://example.com/other',
+      access: 'none',
+      widgetId: null,
+      widgetDef: null,
+      pluginId: '',
+      widgetOptions: null,
+      columnsMapping: null,
+      renderAfterReady: false
+    })
   })
 })
 
@@ -1155,8 +1302,39 @@ describe('per-widget columns, sort and filters', () => {
       widgets: [{ tableId: 'Deals', filters: [{ colId: 'Due', included: ['31/01/2026'] }] }]
     })
     expect(notIso.message).toMatch(
-      /widget 0 filter on "Due" \(Date\) received the string "31\/01\/2026", which is not an ISO date/
+      /widget 0 filter on "Due" \(Date\) received the string "31\/01\/2026", which is not an ISO date\. Use an ISO date like "2026-01-31"/
     )
+    for (const colId of ['Amount', 'Title']) {
+      const notDate = await failure({
+        op: 'create_page',
+        name: 'x',
+        widgets: [{ tableId: 'Deals', filters: [{ colId, max: [{ quantity: -7, unit: 'day' }] }] }]
+      })
+      expect(notDate.message).toMatch(/has a relative date bound, which only a Date or DateTime/)
+    }
+  })
+
+  test('two sort flags are stored joined by ";" as Grist writes them; a relative date bound is stored as given', async () => {
+    const relative = [{ quantity: -7, unit: 'day' as const }]
+    const { refs } = await createPage({
+      name: 'Flags',
+      widgets: [
+        {
+          tableId: 'Deals',
+          sort: ['Title:emptyLast;naturalSort', '-Stage:emptyLast:orderByChoice'],
+          filters: [{ colId: 'Due', min: relative }]
+        }
+      ]
+    })
+    const [title, stage] = await Promise.all([
+      colRefOf('Deals', 'Title'),
+      colRefOf('Deals', 'Stage')
+    ])
+    expect((await sectionRow(refs[0] as number))?.sortColRefs).toBe(
+      JSON.stringify([`${title}:emptyLast;naturalSort`, `${-stage}:emptyLast;orderByChoice`])
+    )
+    const [filter] = (await metaRows('_grist_Filters')).filter((f) => f.viewSectionRef === refs[0])
+    expect(filter?.filter).toBe(JSON.stringify({ min: relative }))
   })
 })
 

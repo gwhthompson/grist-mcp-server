@@ -67,7 +67,7 @@ jobs:
         run: |
           echo "Waiting for Grist to start..."
           for i in {1..60}; do
-            if curl -sf http://localhost:8989/api/profile -H "x-boot-key: test_boot_key" > /dev/null 2>&1; then
+            if curl -sf "http://localhost:8989/status?ready=1" > /dev/null; then
               echo "Grist is ready!"
               break
             fi
@@ -78,7 +78,7 @@ jobs:
       - name: Get API key
         id: api-key
         run: |
-          API_KEY=$(curl -sf http://localhost:8989/api/profile/apiKey -H "x-boot-key: test_boot_key" | tr -d '"')
+          API_KEY=$(curl -sf -X POST http://localhost:8989/api/profile/apiKey -H "x-boot-key: test_boot_key" | tr -d '"')
           echo "::add-mask::$API_KEY"
           echo "key=$API_KEY" >> $GITHUB_OUTPUT
 
@@ -92,6 +92,8 @@ jobs:
           # tests/preload.ts treats a preset GRIST_URL as an external instance:
           # no Docker management, no teardown — exactly right for this container.
           GRIST_URL: http://localhost:8989
+        # Named, bash runs with -o pipefail, so a test failure is not hidden by tee's exit code.
+        shell: bash
         run: |
           bun test tests --timeout 30000 2>&1 | tee test-output.txt
           echo "result=success" >> $GITHUB_OUTPUT

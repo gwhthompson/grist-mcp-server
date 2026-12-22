@@ -15,7 +15,10 @@ import { createServer } from '../src/index.js'
 import { WsConnection } from '../src/ws.js'
 
 /** Per-path canned answers; a test sets what it needs. */
-const answers = new Map<string, { status: number; body: string }>()
+const NO_ORG_IN_URL = { status: 400, body: '{"error":"No organization chosen"}' }
+const answers = new Map<string, { status: number; body: string; contentType?: string }>([
+  ['/orgs/current', NO_ORG_IN_URL]
+])
 /** The stub accepts WS upgrades but never sends clientConnect; this fires when a client closes. */
 let onWsClose = (): void => {}
 
@@ -32,7 +35,7 @@ beforeAll(async () => {
       const hit = answers.get(path) ?? { status: 599, body: `no stub for ${path}` }
       return new Response(hit.body, {
         status: hit.status,
-        headers: { 'content-type': 'application/json' }
+        headers: { 'content-type': hit.contentType ?? 'application/json' }
       })
     },
     websocket: {
@@ -103,6 +106,60 @@ describe('HTTP status hints (index.ts describeError)', () => {
     answers.set('/orgs', { status: 418, body: 'teapot' })
     const t = await text('grist_get_workspaces', {})
     expect(t).toBe('grist_get_workspaces failed: GET /orgs → 418: teapot')
+  })
+
+  test('a 200 that is not JSON says what came back and from which URL', async () => {
+    answers.set('/orgs', {
+      status: 200,
+      body: '<!DOCTYPE html><html><title>Sign in</title></html>',
+      contentType: 'text/html; charset=utf-8'
+    })
+    const t = await text('grist_get_workspaces', {})
+    expect(t).toContain(
+      `GET http://127.0.0.1:${stub.port}/api/orgs answered 200 (text/html; charset=utf-8) with a ` +
+        'body that is not JSON: "<!DOCTYPE html><html><title>Sign in</title></html>"'
+    )
+    expect(t).toContain('check that GRIST_URL is the Grist server')
+  })
+})
+
+describe('get_workspaces lists the orgs whose documents open at GRIST_URL', () => {
+  const orgsOf = async () => {
+    const result = await client.callTool({ name: 'grist_get_workspaces', arguments: {} })
+    return (result.structuredContent as { items: Array<{ org: string }> }).items.map((w) => w.org)
+  }
+
+  test('every org with no org in the URL or the merged personal org; only the one a URL names', async () => {
+    answers.set('/orgs', {
+      status: 200,
+      body: '[{"id":2,"name":"Personal"},{"id":3,"name":"Team"}]'
+    })
+    answers.set('/orgs/2/workspaces', {
+      status: 200,
+      body: '[{"id":10,"name":"Home","access":"owners","docs":[]}]'
+    })
+    answers.set('/orgs/3/workspaces', {
+      status: 200,
+      body: '[{"id":11,"name":"Shared","access":"editors","docs":[]}]'
+    })
+    expect(await orgsOf()).toEqual(['Personal', 'Team'])
+    answers.set('/orgs/current', { status: 200, body: '{"id":0,"name":"Personal"}' })
+    expect(await orgsOf()).toEqual(['Personal', 'Team'])
+    answers.set('/orgs/current', { status: 200, body: '{"id":3,"name":"Team"}' })
+    expect(await orgsOf()).toEqual(['Team'])
+    answers.set('/orgs/current', NO_ORG_IN_URL)
+  })
+
+  test('an org the server does not have names the URL; any other failure is reported, not read as "no org"', async () => {
+    answers.set('/orgs/current', { status: 404, body: '{"error":"organization not found"}' })
+    expect(await text('grist_get_workspaces', {})).toContain(
+      `GRIST_URL http://127.0.0.1:${stub.port} names no org that server has (404: {"error":"organization not found"})`
+    )
+    for (const status of [403, 429, 503]) {
+      answers.set('/orgs/current', { status, body: '{"error":"busy"}' })
+      expect(await text('grist_get_workspaces', {})).toContain(`GET /orgs/current → ${status}`)
+    }
+    answers.set('/orgs/current', NO_ORG_IN_URL)
   })
 })
 
@@ -176,4 +233,18 @@ describe('env + transport edges (pure)', () => {
     // …and drop its abort listener, so a later cancel has nothing left to touch.
     expect(() => ac.abort()).not.toThrow()
   }, 2_000)
+
+  test('a socket closed with a code before the handshake says so and does not blame the key', async () => {
+    const restarting = Bun.serve({
+      port: 0,
+      fetch: (req, server) => (server.upgrade(req) ? undefined : new Response('')),
+      websocket: { open: (ws) => ws.close(1012, 'Service Restart'), message() {} }
+    })
+    const baseUrl = `http://127.0.0.1:${restarting.port}`
+    // Not expect().rejects: it spins the event loop this stub shares, and the close reads as 1006.
+    const refusal = await WsConnection.connect({ baseUrl, apiKey: 'x' }).catch(String)
+    expect(refusal).toContain('before its handshake (close code 1012: Service Restart)')
+    expect(refusal).not.toContain('GRIST_API_KEY')
+    restarting.stop(true)
+  })
 })

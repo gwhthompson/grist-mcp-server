@@ -54,13 +54,20 @@ export type LayoutRow = { widget: number; size?: number } | { columns: number[];
 export type WidgetType = 'grid' | 'card' | 'card_list' | 'form' | 'chart' | 'custom'
 export type ChartType = 'bar' | 'pie' | 'donut' | 'area' | 'line' | 'scatter' | 'kaplan_meier'
 
+/** A relative date bound as Grist stores it: periods applied in turn to today (RelativeDates.ts). */
+interface RelativeDatePeriod {
+  quantity: number
+  unit: 'day' | 'week' | 'month' | 'year'
+  endOf?: boolean
+}
+
 /** One widget filter: included OR excluded values, and/or a min/max range. */
 export interface WidgetFilter {
   colId: string
   included?: unknown[]
   excluded?: unknown[]
-  min?: number | string
-  max?: number | string
+  min?: number | string | RelativeDatePeriod[]
+  max?: number | string | RelativeDatePeriod[]
   pinned?: boolean
 }
 
@@ -147,6 +154,7 @@ interface BoxSpec {
   leaf?: number
   size?: number
   children?: BoxSpec[]
+  collapsed?: BoxSpec[]
 }
 
 /** The engine's summary-table naming (summary.py encode_summary_table_name): sorted group col ids. */
@@ -268,9 +276,10 @@ function refsTo(
 /**
  * The link fields `widget` needs to follow `source`, from the two tables' shapes: a summary
  * source selects its group's rows; the same table follows the record; a Ref in either table
- * carries the link, `linkVia` choosing when several could.
+ * carries the link, `linkVia` choosing when several could. grist_get_schema calls it too, to
+ * report as a pair only a stored link that the pair resolves back to.
  */
-function resolveLink(
+export function resolveLink(
   opName: string,
   index: number,
   widget: PageWidget,
@@ -378,7 +387,7 @@ function planLinks(
     if (w.linkTo === i)
       throw new Error(
         `${opName}: widget ${i} links to itself. linkTo is the index of a DIFFERENT widget in this op, whose ` +
-          'selected row filters this one.'
+          'selected row filters this one. To keep a link already stored, leave out linkTo and linkVia.'
       )
     const source = widgets[w.linkTo]
     if (!source)
@@ -401,7 +410,8 @@ function assertNoLinkCycle(opName: string, plan: Map<number, LinkTarget | null>)
       if (path.includes(next))
         throw new Error(
           `${opName}: the linkTo chain ${path.join(' → ')} → ${next} is circular. A widget can only filter by ` +
-            'a widget that is not itself (indirectly) filtered by it.'
+            'a widget that is not itself (indirectly) filtered by it. To keep a circle already stored, leave out ' +
+            'linkTo and linkVia on its widgets.'
         )
       path.push(next)
       next = plan.get(next)?.source
@@ -605,23 +615,26 @@ function pruneBox(box: BoxSpec, keep: ReadonlySet<number>, placed: Set<number>):
  * Keep the page's live arrangement across a reconcile: prune the leaves of removed sections
  * (the engine leaves layoutSpec stale — P-P2), then append everything not already placed as
  * full-width rows, in declaration order. The append pass also rescues a survivor the stored
- * spec never mentioned, so no widget is left off the page.
+ * spec never mentioned, so no widget is left off the page. Collapsed widgets stay collapsed
+ * unless nothing else would show, a state Grist's own menu never allows.
  */
 function preserveLayout(currentSpec: string, keep: readonly number[]): BoxSpec {
   const wanted = new Set(keep)
   const placed = new Set<number>()
   let root: BoxSpec | null = null
+  let collapsed: BoxSpec[] = []
   try {
-    const parsed: unknown = JSON.parse(currentSpec)
-    if (parsed !== null && typeof parsed === 'object')
-      root = pruneBox(parsed as BoxSpec, wanted, placed)
+    const parsed = JSON.parse(currentSpec) as BoxSpec | null
+    if (parsed !== null && typeof parsed === 'object') {
+      root = pruneBox(parsed, wanted, placed)
+      collapsed = (parsed.collapsed ?? []).filter((box) => pruneBox(box, wanted, placed))
+    }
   } catch {
     // layoutSpec is client-owned free-form JSON; an unreadable one just means a fresh stack
   }
-  const rows = root === null ? [] : root.leaf === undefined ? (root.children ?? []) : [root]
-  return {
-    children: [...rows, ...keep.filter((ref) => !placed.has(ref)).map((leaf) => ({ leaf }))]
-  }
+  const rows = root?.leaf === undefined ? (root?.children ?? []) : [{ leaf: root.leaf }]
+  const children = [...rows, ...keep.filter((ref) => !placed.has(ref)).map((leaf) => ({ leaf }))]
+  return children.length > 0 ? { children, collapsed } : { children: collapsed }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -739,8 +752,9 @@ function fieldActions(
 }
 
 const SORT_FLAGS = new Set(['emptyLast', 'naturalSort', 'orderByChoice'])
+const SORT_FLAG_SEPARATOR = /[:;]/
 
-/** `["-Amount", "Name:naturalSort"]` → Grist's `sortColRefs` JSON (`[-5, "3:naturalSort"]`). */
+/** `["-Amount", "Name:emptyLast;naturalSort"]` → Grist's `sortColRefs` JSON (`[-5, "3:emptyLast;naturalSort"]`). */
 function sortSpec(
   opName: string,
   index: number,
@@ -749,7 +763,7 @@ function sortSpec(
   live: LiveMeta
 ): string {
   const entries = sort.map((item) => {
-    const [head, ...flags] = item.split(':')
+    const [head, ...flags] = item.split(SORT_FLAG_SEPARATOR)
     const descending = head?.startsWith('-') ?? false
     const colId = descending ? (head as string).slice(1) : (head ?? '')
     for (const flag of flags)
@@ -760,9 +774,28 @@ function sortSpec(
         )
     const colRef = sectionColumn(opName, index, live, section, colId, '"sort"').id
     const signed = descending ? -colRef : colRef
-    return flags.length > 0 ? `${signed}:${flags.join(':')}` : signed
+    return flags.length > 0 ? `${signed}:${flags.join(';')}` : signed
   })
   return JSON.stringify(entries)
+}
+
+/** A filter value as Grist stores it: an ISO date on a date column becomes its epoch seconds. */
+function storedFilterValue(label: string, base: string, value: unknown): unknown {
+  const isDate = base === 'Date' || base === 'DateTime'
+  if (!isDate && Array.isArray(value) && typeof value[0] === 'object')
+    throw new Error(
+      `${label} (${base}) has a relative date bound, which only a Date or DateTime column can use: ` +
+        'filter one of those, or give a number.'
+    )
+  if (!isDate || typeof value !== 'string') return value
+  const seconds = isoToEpochSeconds(value)
+  if (seconds === null)
+    throw new Error(
+      `${label} (${base}) received the string ` +
+        `${JSON.stringify(value)}, which is not an ISO date. Use an ISO date like "2026-01-31" ` +
+        'or epoch seconds.'
+    )
+  return seconds
 }
 
 /** The `_grist_Filters` rows a widget wants, as {colRef, filter JSON, pinned}. */
@@ -775,33 +808,18 @@ function filterRows(
 ): Array<{ colRef: number; filter: string; pinned: boolean }> {
   return filters.map((f) => {
     const column = sectionColumn(opName, index, live, section, f.colId, '"filters"')
-    const type = String(column.type)
+    const label = `${opName}: widget ${index} filter on "${f.colId}"`
     if (
       f.included === undefined &&
       f.excluded === undefined &&
       f.min === undefined &&
       f.max === undefined
     )
-      throw new Error(
-        `${opName}: widget ${index} filter on "${f.colId}" sets no condition. Give included, excluded, min and/or max.`
-      )
+      throw new Error(`${label} sets no condition. Give included, excluded, min and/or max.`)
     if (f.included !== undefined && f.excluded !== undefined)
-      throw new Error(
-        `${opName}: widget ${index} filter on "${f.colId}" sets both included and excluded — pick one.`
-      )
-    const base = baseType(type)
-    const stored = (value: unknown): unknown => {
-      if ((base !== 'Date' && base !== 'DateTime') || typeof value !== 'string') return value
-      const seconds = isoToEpochSeconds(value)
-      if (seconds === null)
-        throw new Error(
-          `${opName}: widget ${index} filter on "${f.colId}" (${base}) received the string ` +
-            `${JSON.stringify(value)}, which is not an ISO date. The filter compares against the ` +
-            'stored epoch seconds, so this value would never match. Use an ISO date like ' +
-            '"2026-01-31" or epoch seconds.'
-        )
-      return seconds
-    }
+      throw new Error(`${label} sets both included and excluded: pick one.`)
+    const stored = (value: unknown) =>
+      storedFilterValue(label, baseType(String(column.type)), value)
     const spec: Record<string, unknown> = {}
     if (f.included !== undefined) spec.included = f.included.map(stored)
     if (f.excluded !== undefined) spec.excluded = f.excluded.map(stored)
@@ -836,24 +854,41 @@ function filterActions(
   return actions
 }
 
+/**
+ * The same URL changes only access. A new URL resets a configured widget, access included, as the
+ * Grist UI does (CustomWidgetGallery.ts `_saveCustomUrlWidget`): Grist prefers widgetId over url.
+ */
+function customView(custom: NonNullable<PageWidget['custom']>, stored: unknown): unknown {
+  const view = parseJson(stored)
+  if (custom.url === String(view.url ?? '')) {
+    const { access } = custom
+    return access === undefined || access === (view.access || 'none')
+      ? stored
+      : JSON.stringify({ ...view, access })
+  }
+  return JSON.stringify({
+    ...view,
+    mode: 'url',
+    url: custom.url,
+    access: custom.access ?? (stored ? 'none' : 'read table'),
+    widgetId: null,
+    widgetDef: null,
+    pluginId: '',
+    widgetOptions: null,
+    columnsMapping: null,
+    renderAfterReady: false
+  })
+}
+
 /** chartType, chart options and custom widget config — all on the section row, options merged. */
 function sectionOptionChanges(widget: PageWidget, section: MetaRow): Record<string, CellValue> {
   const changes: Record<string, CellValue> = {}
-  if (widget.chart && widget.chart.type !== String(section.chartType ?? ''))
+  if (widget.chart && widget.chart.type !== String(section.chartType || 'bar'))
     changes.chartType = widget.chart.type
   const current = parseJson(section.options)
   const next = { ...current }
   if (widget.chart?.options) Object.assign(next, widget.chart.options)
-  if (widget.custom) {
-    next.customView = JSON.stringify({
-      mode: 'url',
-      url: widget.custom.url,
-      access: widget.custom.access ?? 'read table',
-      widgetId: '',
-      pluginId: '',
-      sectionId: ''
-    })
-  }
+  if (widget.custom) next.customView = customView(widget.custom, current.customView)
   if (JSON.stringify(next) !== JSON.stringify(current)) changes.options = JSON.stringify(next)
   return changes
 }
@@ -1298,6 +1333,12 @@ async function setPage(
   }
 }
 
+/** A widget with a chart or custom block and no widgetType is that kind of widget. */
+function withImpliedType<W extends PageWidget>(widget: W): W {
+  if (widget.widgetType !== undefined || !(widget.chart || widget.custom)) return widget
+  return { ...widget, widgetType: widget.chart ? 'chart' : 'custom' }
+}
+
 export async function executePagesOp(
   op: PagesOperation,
   doc: DocHandle,
@@ -1305,14 +1346,15 @@ export async function executePagesOp(
 ): Promise<PagesOpResult> {
   switch (op.op) {
     case 'create_page':
-      return createPage(op, doc, apply)
+      return createPage({ ...op, widgets: op.widgets.map(withImpliedType) }, doc, apply)
 
     case 'set_page':
-      return setPage(op, doc, apply)
+      return setPage({ ...op, widgets: op.widgets?.map(withImpliedType) }, doc, apply)
 
     // One BulkRemoveRecord: the engine's @override_action cascades the tabBar
     // item, every view section + its fields, and the _grist_Pages entry as ONE
-    // action. The underlying DATA tables are untouched.
+    // action. Data tables stay, except a summary table no other widget shows
+    // (docmodel.py setAutoRemove), which goes with its last widget.
     case 'remove_page':
       await apply([['BulkRemoveRecord', '_grist_Views', [op.viewRef]]])
       return {}

@@ -241,6 +241,34 @@ describe('tools/call rejections (never reach Grist)', () => {
     )
     expect(unknownKey).toContain('Unrecognized key: "cascade"')
 
+    const everyRow = errorText(
+      await client.callTool({
+        name: 'grist_apply_spec',
+        arguments: { docId, operations: [{ op: 'delete_where', tableId: 'T', where: {} }] }
+      })
+    )
+    expect(everyRow).toContain('operations.0.where')
+    expect(everyRow).toContain('delete_where needs at least one column in "where"')
+
+    const badWidget = async (widget: Record<string, unknown>) =>
+      errorText(
+        await client.callTool({
+          name: 'grist_apply_spec',
+          arguments: {
+            docId,
+            operations: [{ op: 'create_page', name: 'P', widgets: [{ tableId: 'T', ...widget }] }]
+          }
+        })
+      )
+    expect(await badWidget({ widgetType: 'calendar' })).toContain(
+      'To keep a calendar that grist_get_schema reported, leave widgetType out'
+    )
+    const day = { quantity: -1, unit: 'day' }
+    for (const min of [[], [day, day, day]])
+      expect(await badWidget({ filters: [{ colId: 'Due', min }] })).toContain(
+        'A relative date takes one or two periods'
+      )
+
     // The stringified form is parsed before validation, so its errors are just as precise.
     const stringified = errorText(
       await client.callTool({

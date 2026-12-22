@@ -104,7 +104,7 @@ interface CommSocket {
   close(): void
   addEventListener(type: 'message', listener: (event: { data: string }) => void): void
   addEventListener(type: 'error', listener: (event: { message?: string }) => void): void
-  addEventListener(type: 'close', listener: () => void): void
+  addEventListener(type: 'close', listener: (event: { code: number; reason: string }) => void): void
 }
 
 const CONNECT_TIMEOUT_MS = 15_000
@@ -118,6 +118,9 @@ const OVERLAP_RE =
 
 export const OVERLAPPED =
   'another write was in progress on this document, so Grist did not apply this one'
+
+/** No close frame: Grist 1.7.20 drops a socket this way for refused credentials and for a restart alike. */
+const ABNORMAL_CLOSE = 1006
 
 export class WsConnection {
   private nextReqId = 0
@@ -140,7 +143,8 @@ export class WsConnection {
   ): Promise<WsConnection> {
     if (isCancelled(env)) throw new Error(CANCELLED)
     const ws: CommSocket = new WebSocket(`${env.baseUrl.replace(HTTP_PREFIX, 'ws')}/`, {
-      headers: { Authorization: `Bearer ${env.apiKey}` }
+      // Read only when nothing else names an org; Grist opens no document without one.
+      headers: { Authorization: `Bearer ${env.apiKey}`, Organization: 'docs' }
     })
     const conn = new WsConnection(ws, env.signal)
     env.signal?.addEventListener('abort', conn.cancel)
@@ -166,12 +170,24 @@ export class WsConnection {
           clearTimeout(timer)
           reject(new Error(`WS connection error${event.message ? `: ${event.message}` : ''}`))
         })
-        ws.addEventListener('close', () => {
+        ws.addEventListener('close', ({ code, reason }) => {
           clearTimeout(timer)
           const closed = new Error(conn.cancelled ? CANCELLED : 'WebSocket closed before response')
           for (const slot of conn.pending.values()) slot.reject(closed)
           conn.pending.clear()
-          reject(closed)
+          const cause =
+            code === ABNORMAL_CLOSE
+              ? '. It does this when it refuses the credentials (an invalid or revoked ' +
+                'GRIST_API_KEY, or a disabled user), and when it restarts or drops the connection. ' +
+                'Retry; if it happens again, check the key on your Grist profile page.'
+              : ` (close code ${code}${reason && `: ${reason}`}). Wait a moment and retry.`
+          reject(
+            conn.cancelled
+              ? closed
+              : new Error(
+                  `Grist closed the WebSocket to ${env.baseUrl} before its handshake${cause}`
+                )
+          )
         })
       })
     } catch (err) {
@@ -303,8 +319,14 @@ export class DocHandle {
     return this.conn.call('getFormulaError', this.fd, tableId, colId, rowId) as Promise<CellValue>
   }
 
-  fetchPythonCode(): Promise<string> {
-    return this.conn.call('fetchPythonCode', this.fd) as Promise<string>
+  /** Undefined when access rules withhold the document's code from the caller. */
+  async fetchPythonCode(): Promise<string | undefined> {
+    try {
+      return (await this.conn.call('fetchPythonCode', this.fd)) as string
+    } catch (err) {
+      if ((err as Error).message.startsWith('Cannot view code')) return undefined
+      throw err
+    }
   }
 
   fork(): Promise<ForkResult> {

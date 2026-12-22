@@ -19,8 +19,10 @@ export interface GristEnv {
   runId: string
 }
 
+/** Read before any test starts the container and sets the same variable. */
+export const presetUrl = process.env.GRIST_URL
+
 let gristPromise: Promise<GristEnv> | null = null
-let usedExternal = false
 let initialWorkspaceIds = new Set<number>()
 
 const RUN_ID = `run${Date.now().toString(36)}`
@@ -47,23 +49,23 @@ async function recordInitialWorkspaces(url: string, apiKey: string): Promise<voi
 async function start(): Promise<GristEnv> {
   testContainer.registerCleanupHandlers()
 
-  // External instance fast path (same contract as the vitest globalSetup).
-  if (process.env.GRIST_URL && process.env.GRIST_API_KEY) {
-    try {
-      const res = await authed(process.env.GRIST_URL, process.env.GRIST_API_KEY, '/orgs')
-      if (res.ok) {
-        usedExternal = true
-        const env = {
-          url: process.env.GRIST_URL,
-          apiKey: process.env.GRIST_API_KEY,
-          runId: RUN_ID
-        }
-        await recordInitialWorkspaces(env.url, env.apiKey)
-        return env
-      }
-    } catch {
-      // fall through to Docker
+  // A preset instance is used as given, never silently swapped for the pinned container.
+  if (presetUrl) {
+    const presetKey = process.env.GRIST_API_KEY
+    const fix = 'Unset GRIST_URL to test against the pinned Docker container instead.'
+    if (!presetKey)
+      throw new Error(`GRIST_URL=${presetUrl} is preset without GRIST_API_KEY. ${fix}`)
+    const res = await authed(presetUrl, presetKey, '/orgs').catch((err: unknown) => {
+      throw new Error(`GRIST_URL=${presetUrl} is preset but unreachable: ${String(err)}. ${fix}`)
+    })
+    if (!res.ok) {
+      throw new Error(
+        `GRIST_URL=${presetUrl} is preset but GET /api/orgs answered ${res.status}; check ` +
+          `GRIST_API_KEY. ${fix}`
+      )
     }
+    await recordInitialWorkspaces(presetUrl, presetKey)
+    return { url: presetUrl, apiKey: presetKey, runId: RUN_ID }
   }
 
   const { url, apiKey } = await testContainer.start()
@@ -107,5 +109,5 @@ afterAll(async () => {
     console.log('[preload] SKIP_CLEANUP=true, leaving container running')
     return
   }
-  if (!usedExternal) await testContainer.stop()
+  if (!presetUrl) await testContainer.stop()
 })

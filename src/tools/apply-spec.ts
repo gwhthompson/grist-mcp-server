@@ -321,6 +321,23 @@ const LayoutRow = z.union([
   })
 ])
 
+const RelativeDate = z
+  .array(
+    z.strictObject({
+      quantity: z.number().int(),
+      unit: z.enum(['day', 'week', 'month', 'year']),
+      endOf: z.boolean().optional()
+    })
+  )
+  .refine((periods) => periods.length === 1 || periods.length === 2, {
+    error: 'A relative date takes one or two periods, the most Grist can show.'
+  })
+  .describe(
+    'A date relative to today, as Grist stores it: one or two periods applied in turn, e.g. ' +
+      '[{quantity:-7, unit:"day"}] is 7 days ago and [{quantity:0, unit:"month"}] the 1st of this ' +
+      'month; endOf:true takes the last day of that week, month or year instead.'
+  )
+
 const WidgetFilter = z.strictObject({
   colId: ColId.describe('The column to filter (a summary column for a groupBy widget).'),
   included: z
@@ -329,10 +346,12 @@ const WidgetFilter = z.strictObject({
     .optional(),
   excluded: z.array(Cell).describe('Hide rows whose value is one of these.').optional(),
   min: z
-    .union([z.number(), z.string()])
-    .describe('Range lower bound (number, or ISO date for Date/DateTime columns).')
+    .union([z.number(), z.string(), RelativeDate])
+    .describe(
+      'Range lower bound (number; for Date/DateTime columns an ISO date or a relative date).'
+    )
     .optional(),
-  max: z.union([z.number(), z.string()]).describe('Range upper bound.').optional(),
+  max: z.union([z.number(), z.string(), RelativeDate]).describe('Range upper bound.').optional(),
   pinned: z
     .boolean()
     .describe('Show the filter as a button in the widget’s filter bar (default true).')
@@ -345,11 +364,15 @@ const PageWidget = z.strictObject({
     'The existing data table this widget shows (the SOURCE table for a groupBy widget).'
   ),
   widgetType: z
-    .enum(['grid', 'card', 'card_list', 'form', 'chart', 'custom'])
+    .enum(['grid', 'card', 'card_list', 'form', 'chart', 'custom'], {
+      error:
+        'widgetType takes grid, card, card_list, form, chart or custom. To keep a calendar that ' +
+        'grist_get_schema reported, leave widgetType out; add a new calendar in Grist.'
+    })
     .describe(
       'grid (table) | card (single record) | card_list (cards) | form | chart (needs `chart`) | ' +
-        'custom (needs `custom`). A NEW widget defaults to grid; on an EXISTING widget, omit this ' +
-        'to keep whatever type it already has.'
+        'custom (needs `custom`). Omitted, a widget with a `chart` or `custom` block is that type; ' +
+        'otherwise a NEW widget defaults to grid and an EXISTING widget keeps its type.'
     )
     .optional(),
   groupBy: z
@@ -375,8 +398,8 @@ const PageWidget = z.strictObject({
     .array(z.string())
     .describe(
       'Widget sort order: colIds, "-" prefix for descending, optional flag suffix ":emptyLast", ' +
-        '":naturalSort" or ":orderByChoice" — e.g. ["-Amount", "Name:naturalSort"]. Complete list; ' +
-        '[] clears; omit to leave alone.'
+        '":naturalSort" or ":orderByChoice", several joined by ";" — e.g. ["-Amount", ' +
+        '"Name:emptyLast;naturalSort"]. Complete list; [] clears; omit to leave alone.'
     )
     .optional(),
   filters: z
@@ -405,10 +428,18 @@ const PageWidget = z.strictObject({
       url: z.string().describe('The widget URL (a Grist widget gallery URL works).'),
       access: z
         .enum(['none', 'read table', 'full'])
-        .describe('Data access granted to the widget (default "read table").')
+        .describe(
+          'Data access granted to the widget. Omit to keep the stored access; omitted with a new ' +
+            'URL, it is "none" on a widget that already has custom settings stored and "read ' +
+            'table" on any other.'
+        )
         .optional()
     })
-    .describe('widgetType "custom": the widget URL and its access level.')
+    .describe(
+      'widgetType "custom": the widget URL and its access level. The same URL keeps the widget’s ' +
+        'stored settings (column mapping, its own options); a new URL starts the widget afresh, ' +
+        'as choosing a Custom URL in Grist does.'
+    )
     .optional(),
   title: z
     .string()
@@ -428,16 +459,28 @@ const PageWidget = z.strictObject({
         'and cycles are rejected. null removes an existing link; omit to leave it alone.'
     )
     .optional(),
-  linkVia: ColId.describe(
-    'colId of the Ref/RefList column that carries `linkTo`, in either table. Needed only when ' +
-      'SEVERAL columns qualify — the error lists the candidates.'
-  ).optional()
+  linkVia: z
+    .string()
+    .refine((v) => ColId.safeParse(v).success, {
+      error:
+        'linkVia takes the id of one column. A value with a comma in it is how grist_get_schema ' +
+        'gives a stored link that set_page cannot declare: leave out both linkTo and linkVia to ' +
+        'keep it as it is.'
+    })
+    .describe(
+      'colId of the Ref/RefList column that carries `linkTo`, in either table. Needed only when ' +
+        'SEVERAL columns qualify — the error lists the candidates.'
+    )
+    .optional()
 })
 
 const PagePosition = z
   .number()
   .int()
-  .describe('0-based position in the page list (0 = first). Omit to append (create) or keep (set).')
+  .describe(
+    '0-based position in the page list (0 = first), counting every page of the document, ' +
+      'including pages access rules hide from the caller. Omit to append (create) or keep (set).'
+  )
   .optional()
 
 const operation = z.union([
@@ -573,7 +616,12 @@ const operation = z.union([
   z.strictObject({
     op: z.literal('delete_where'),
     tableId: TableId,
-    where: WhereFilter,
+    where: WhereFilter.refine((where) => Object.keys(where).length > 0, {
+      error:
+        'delete_where needs at least one column in "where": an empty filter matches every row. ' +
+        'To delete chosen rows use remove_records with their ids (grist_query lists them); to ' +
+        'drop the table use remove_table.'
+    }),
     maxRows: z
       .number()
       .int()
@@ -597,8 +645,9 @@ const operation = z.union([
       viewRef: z.number().int().describe('The page id to delete (a _grist_Views rowId).')
     })
     .describe(
-      'HARD delete of a page and ALL its widgets (the underlying DATA tables are untouched — only the ' +
-        'view/layout). Reversible only via the undo token.'
+      'HARD delete of a page and ALL its widgets. Data tables stay, but a summary table that no ' +
+        'other widget shows is removed with its widget, including any columns added to it. ' +
+        'Reversible only via the undo token, which restores the summary table too.'
     ),
   z
     .strictObject({
@@ -651,7 +700,8 @@ const operation = z.union([
         )
         .describe(
           'The page’s COMPLETE desired widget set. Any live widget you do not list here is REMOVED ' +
-            '(its data table is untouched). Listed widgets are matched to live ones — by sectionRef ' +
+            '(its data table stays, but a summary table no other widget shows goes with it, added ' +
+            'columns included; the undo token restores it). Listed widgets are matched to live ones — by sectionRef ' +
             'when given, else by tableId in declaration order — and updated in place; unmatched ones ' +
             'are created. Individual fields stay partial: omit title/widgetType/linkTo to leave those ' +
             'as they are. [] is rejected — use remove_page to delete a page.'
@@ -1665,8 +1715,8 @@ function pagesSummary(op: PagesSpecOp, result: PagesOpResult): string {
       return `Created page "${op.name}" (page id ${result.resolvedViewRef}) with ${op.widgets.length} widget(s)`
     case 'remove_page':
       return (
-        `Removed page ${op.viewRef} and its widgets (engine cascade; underlying data tables ` +
-        'untouched). Reversible only via the undo token.'
+        `Removed page ${op.viewRef} and its widgets (engine cascade; data tables stay, a summary ` +
+        'table no other widget shows went with them). Reversible only via the undo token.'
       )
     // Counted from the diff, never guessed: "0 added, 0 updated, 0 removed" is a real, honest
     // outcome here (a faithful re-declaration writes nothing).
@@ -1880,8 +1930,12 @@ async function runWhereOp(
     return {
       ...base,
       summary:
-        `${op.op} ${op.tableId}: 0 rows matched (filter values are well-typed, so no row ` +
-        'currently holds them — not a type mismatch)'
+        `${op.op} ${op.tableId}: 0 rows matched. The filter compares against the STORED value: a ` +
+        'Numeric or Int column matches a number, not "5"; a Bool column matches true or false, not ' +
+        '"true"; an empty Ref holds 0, not null; an empty Text cell holds "" or null, depending on ' +
+        'how it was written; a ChoiceList or RefList column matches null for an empty cell, ' +
+        'never one choice or row id inside a list (find those rows with grist_query sql and ' +
+        'json_each, then write by row id).'
     }
   }
 

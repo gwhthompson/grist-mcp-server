@@ -320,16 +320,18 @@ export function isoToEpochSeconds(value: string): number | null {
  * converted to it and a string no parser can date is rejected. On the WRITE path the engine's own
  * parser (parseStrings) handles strings, so this never runs there.
  */
-export function dateFilterValue(colId: string, value: unknown, base: string): unknown {
+function dateFilterValue(colId: string, value: unknown, base: string): unknown {
   if (typeof value !== 'string') return value
   const seconds = isoToEpochSeconds(value)
   if (seconds === null) {
     throw new Error(
       `Column "${colId}" has type ${base} but received the string ${JSON.stringify(value)}, which ` +
-        `is not an ISO date. A ${base} column stores epoch seconds and the filter compares against ` +
-        'them, so this value can never match. Fix: filter by an ISO date like "2026-01-31"' +
+        `is not an ISO date. The filter compares stored values: a ${base} cell holds epoch seconds, ` +
+        'or text that Grist could not read as a date. This string would match only cells holding ' +
+        'exactly that text, never a date. Fix: filter by an ISO date like "2026-01-31"' +
         `${base === 'DateTime' ? ' or "2026-01-31T09:00:00Z"' : ''}, by epoch seconds, or by null ` +
-        'to match empty cells.'
+        'to match empty cells. To change the rows that hold this text, list them with grist_query, ' +
+        'then use update_records or remove_records.'
     )
   }
   return seconds

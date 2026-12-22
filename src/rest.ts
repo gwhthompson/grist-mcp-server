@@ -29,10 +29,11 @@ export async function rest<T>(
   path: string,
   body?: unknown
 ): Promise<T> {
+  const url = `${env.baseUrl}/api${path}`
   let res: Response
   let text: string
   try {
-    res = await fetch(`${env.baseUrl}/api${path}`, {
+    res = await fetch(url, {
       method,
       headers: {
         Authorization: `Bearer ${env.apiKey}`,
@@ -54,5 +55,17 @@ export async function rest<T>(
     throw err
   }
   if (!res.ok) throw new RestError(res.status, text, method, path)
-  return text ? (JSON.parse(text) as T) : (undefined as T)
+  if (!text) return undefined as T
+  try {
+    return JSON.parse(text) as T
+  } catch {
+    throw new Error(
+      `${method} ${url} answered ${res.status} ` +
+        `(${res.headers.get('content-type') ?? 'no content type'})` +
+        `${res.redirected ? ` after a redirect to ${res.url}` : ''} with a body that is not JSON: ` +
+        `${JSON.stringify(text.slice(0, 80))}. Something other than the Grist API answered, such ` +
+        'as a sign-in page or a proxy in front of Grist: check that GRIST_URL is the Grist server ' +
+        'and that requests reach it directly.'
+    )
+  }
 }

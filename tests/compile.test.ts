@@ -1294,9 +1294,9 @@ describe('encodeFilter — Date/DateTime compare against the STORED epoch second
     expect(isoToEpochSeconds('2024-02-29')).toBe(1709164800)
   })
 
-  test('a string no parser can date is rejected with the 0-match framing', () => {
+  test('a string that is not an ISO date is refused, with what the filter compares', () => {
     expect(() => encodeFilter('T', { Due: 'next week' }, SCHEMA)).toThrow(
-      /Column "Due" has type Date but received the string "next week", which is not an ISO date.*never match.*"2026-01-31"/
+      /Column "Due" has type Date but received the string "next week", which is not an ISO date.*match only cells holding exactly that text, never a date.*"2026-01-31"/
     )
     expect(() => encodeFilter('T', { Due: '' }, SCHEMA)).toThrow(/null to match empty cells/)
     expect(() => encodeFilter('T', { Due: '01/31/2026' }, SCHEMA)).toThrow(/not an ISO date/)

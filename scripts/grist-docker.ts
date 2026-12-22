@@ -35,6 +35,7 @@ interface ContainerInfo {
 interface GristContainerConfig {
   name: string
   webhookDomains?: string[]
+  singleOrg?: boolean
 }
 
 /**
@@ -43,11 +44,13 @@ interface GristContainerConfig {
 export class GristContainer {
   readonly name: string
   private readonly webhookDomains: string[]
+  private readonly singleOrg: boolean
   private started = false
 
   constructor(config: GristContainerConfig) {
     this.name = config.name
     this.webhookDomains = config.webhookDomains ?? ['webhook.site', 'example.com']
+    this.singleOrg = config.singleOrg ?? true
   }
 
   /**
@@ -200,6 +203,7 @@ export class GristContainer {
 
     // Start with ephemeral port (Docker assigns available port)
     console.log('Starting Grist container with ephemeral port...')
+    this.started = true
     await execFileAsync('docker', [
       'run',
       '-d',
@@ -220,13 +224,11 @@ export class GristContainer {
       'GRIST_FORCE_LOGIN=true',
       '-e',
       'GRIST_DEFAULT_EMAIL=test@example.com',
-      '-e',
-      'GRIST_SINGLE_ORG=example',
+      ...(this.singleOrg ? ['-e', 'GRIST_SINGLE_ORG=example'] : []),
       '-e',
       `ALLOWED_WEBHOOK_DOMAINS=${this.webhookDomains.join(',')}`,
       GRIST_IMAGE
     ])
-    this.started = true
 
     // Get assigned port via docker inspect
     const { stdout } = await execFileAsync('docker', [
@@ -284,10 +286,14 @@ export class GristContainer {
   }
 
   /**
-   * Register SIGINT/SIGTERM handlers for cleanup.
+   * Register SIGINT/SIGTERM handlers that clean up, then exit.
    */
   registerCleanupHandlers(): void {
-    const cleanup = () => this.cleanupSync()
+    const cleanup = () => {
+      this.cleanupSync()
+      // Deferred so that every other container's handler runs first.
+      setImmediate(() => process.exit(1))
+    }
     process.on('SIGINT', cleanup)
     process.on('SIGTERM', cleanup)
   }

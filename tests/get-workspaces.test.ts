@@ -18,6 +18,7 @@
 
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { type GristEnv, getEnv } from '../src/env.js'
+import { rest } from '../src/rest.js'
 import {
   GET_WORKSPACES_TOOL,
   GetWorkspacesSchema,
@@ -71,6 +72,13 @@ describe('success cases', () => {
     expect(typeof result.offset).toBe('number')
     expect(typeof result.limit).toBe('number')
     expect(typeof result.hasMore).toBe('boolean')
+  }, 30_000)
+
+  test('under GRIST_SINGLE_ORG only that org is listed, not the Personal org it cannot open', async () => {
+    const orgs = await rest<Array<{ name: string }>>(env, 'GET', '/orgs')
+    expect(orgs.map((o) => o.name)).toContain('Personal')
+    const result = await getWorkspaces(env, { limit: 1000 })
+    expect(new Set(result.items.map((ws) => ws.org))).toEqual(new Set(['example']))
   }, 30_000)
 
   test('returns workspace items with expected structure', async () => {

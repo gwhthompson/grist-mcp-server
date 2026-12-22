@@ -265,6 +265,16 @@ describe('conditional where-ops (subsumes bulk_update_where)', () => {
     expect(result.applied?.[0]?.summary).toContain('0 rows matched')
   }, 60_000)
 
+  test('a 0-match names the stored-value traps instead of ruling out a type mismatch', async () => {
+    const result = await apply([
+      { op: 'delete_where', tableId: 'Invoices', where: { Amount: '100' }, maxRows: 5 }
+    ])
+    const summary = result.applied?.[0]?.summary ?? ''
+    expect(summary).toContain('a Numeric or Int column matches a number, not "5"')
+    expect(summary).toContain('a ChoiceList or RefList column matches null for an empty cell')
+    expect(summary).not.toContain('not a type mismatch')
+  }, 60_000)
+
   test('delete_where dryRun: reports matched without deleting', async () => {
     const before = await records(env, docId, 'Invoices')
     const result = await apply([

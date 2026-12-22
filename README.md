@@ -46,7 +46,7 @@ claude mcp add grist \
 }
 ```
 
-Without Bun, point `command` at the release binary for your platform instead (`grist-mcp-server-<version>-<os>-<arch>`, with `.exe` on Windows), with no `args`.
+Without Bun, point `command` at the release binary for your platform instead (`grist-mcp-server-<version>-<os>-<arch>`, with `.exe` on Windows), with no `args`. Each release, and each `.mcpb`, carries `THIRD_PARTY_NOTICES` with the licences of the packages the binary bundles.
 
 ### From source
 
@@ -82,15 +82,16 @@ Each tool ships its own description, strict input schema and output schema over 
 
 ## How the tools fit together
 
-1. **`grist_get_workspaces`** finds the `docId` (or a `workspaceId` for `grist_create_document`).
-2. **`grist_get_schema`** returns the Python the data engine compiles for the document plus `.pyi` stubs with `Literal[...]` choices and `Ref` targets. Add `includePages` for page and widget ids (with each widget's columns, sort, filters, chart and link), and `includeColumns` for every column's formatting, conditional rules and other editable settings.
+1. **`grist_get_workspaces`** finds the `docId` (or a `workspaceId` for `grist_create_document`). When `GRIST_URL` names one org (a team subdomain, a `/o/<org>` path, or a server run with `GRIST_SINGLE_ORG`), it lists only that org, because Grist opens only that org's documents there.
+2. **`grist_get_schema`** returns the Python the data engine compiles for the document plus `.pyi` stubs with `Literal[...]` choices and `Ref` targets. Add `includePages` for page and widget ids (with each widget's columns, sort, filters, chart and link), and `includeColumns` for every column's formatting, conditional rules and other editable settings. When access rules withhold the document's code from the API key's user, that Python is left out and the report says so.
 3. **`grist_query`** reads: pass `tableId` for a typed, filtered read of one table (dates as ISO strings, references as row ids, formula errors named), or `sql` for joins and aggregates across the document.
 4. **`grist_apply_spec`** writes: an ordered list of operations — tables, columns (types, formatting, conditional cell rules, descriptions, trigger formulas, two-way reverse refs), records, keyed upserts, conditional `update_where` / `delete_where`, table row rules, and pages with grid / card / card_list / form / chart / custom widgets, summary widgets via groupBy, cursor links, per-widget columns, sort, filters, layout and position — applied in one undo bundle.
    - `mode:"validate"` runs the same operations on a throwaway fork and returns the operation an apply would refuse and the formula cells the spec would put in error, in tables it does not name too, with Python tracebacks. Nothing touches the document. The caller owns the fork, so it does not check that they may write to the document. With no operations it lists the formula errors the document holds now, on-demand tables left out. An apply reports the formula cells it put in error too.
    - Every apply that commits returns an `undoToken`; `mode:"undo"` reverts the whole spec in one call. A mid-spec failure is rolled back automatically and reported.
    - An `undoToken` is single-use, and only works while its last action is among the document's last 100 and access rules leave the history readable. Two undos of one token sent at the same moment can still both land.
    - An apply that is cancelled, times out or loses its client before it reports is rolled back, so split a load that could outlast the client's timeout into several calls.
-   - `update_where` / `delete_where` take `dryRun:true` to count matches first and refuse to touch more rows than `maxRows`.
+   - `update_where` / `delete_where` take `dryRun:true` to count matches first and refuse to touch more rows than `maxRows`; `delete_where` refuses an empty `where`.
+   - Removing a summary widget, or the page that holds it, also removes its summary table, columns added to it included, when no other widget shows it. The undo token restores it.
    - Values a Grist column would silently store as unusable text (a display name into a `Ref`, a digit-less string into `Numeric`), or as an error (an array into a column that is not a list), are rejected before the write, with the fix in the message.
    - Some ids and types are refused too, because Grist would store them under another id or broken: a leading underscore, a column named `id` or `manualSort`, a new column id that a summary table of the same table already holds, a `reverseCol` id the referenced table already holds, an unknown type, or a `Ref` to a table that does not exist yet. For two tables that reference each other, add both tables first, then each reference column with `add_column`. A label change keeps the column id.
    - `add_records` returns the new rows' ids in record order, as `[first, last]` ranges above 1,000 records. A column a record leaves out takes its type default or trigger formula. Records that name different columns are applied shape by shape and load slower, so give every record of a bulk load the same columns. Mixed records that would write a column with no type yet, as in a new document's `Table1`, are refused: give the column a type first.

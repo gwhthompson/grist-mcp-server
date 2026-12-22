@@ -4,10 +4,15 @@
  *
  * There is no WebSocket lane for this: hosted grist-core registers only
  * `openDoc` on the Comm socket (FlexServer.ts:1611-1613), so every home-API
- * question is irreducibly REST. Two hops: GET /orgs, then
- * GET /orgs/:id/workspaces per org. The second response already carries each
- * workspace's `docs[]`, so a docId costs one tool call and the former separate
- * document-listing step is absorbed here.
+ * question is irreducibly REST. GET /orgs, then GET /orgs/:id/workspaces per
+ * org. The second response already carries each workspace's `docs[]`, so a
+ * docId costs one tool call and the former separate document-listing step is
+ * absorbed here.
+ *
+ * GET /orgs/current first: when GRIST_URL names one org (GRIST_SINGLE_ORG, a team
+ * subdomain, a /o/<org> path), Grist opens only that org's documents
+ * (HomeDBManager `_applyLimit`), so only that org is listed. With no org in the
+ * URL (400) or the merged personal org (id 0), every org is listed.
  *
  * The workspace payload has no `org`/`orgName` of its own (probed on 1.7.14 —
  * it carries only `orgDomain`), so the org name is threaded down from the
@@ -16,7 +21,7 @@
 
 import { z } from 'zod'
 import type { GristEnv } from '../env.js'
-import { rest } from '../rest.js'
+import { RestError, rest } from '../rest.js'
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Wire shapes — the fields of the home API this tool reads (v1.7.14)
@@ -68,7 +73,9 @@ const WorkspaceSummarySchema = z.object({
 /** The report shape — declared as the tool's outputSchema, so it is also the type the core returns. */
 export const GetWorkspacesOutputSchema = z.object({
   items: z.array(WorkspaceSummarySchema),
-  total: z.number().describe('Workspaces matching nameContains across every org, before paging.'),
+  total: z
+    .number()
+    .describe('Workspaces matching nameContains across the listed orgs, before paging.'),
   offset: z.number(),
   limit: z.number(),
   hasMore: z.boolean(),
@@ -86,7 +93,17 @@ export async function getWorkspaces(
   params: GetWorkspacesParams = {}
 ): Promise<GetWorkspacesOutput> {
   const detailed = params.detailLevel === 'detailed'
-  const orgs = await rest<OrgRow[]>(env, 'GET', '/orgs')
+  const current = await rest<OrgRow>(env, 'GET', '/orgs/current').catch((err: unknown) => {
+    if (!(err instanceof RestError)) throw err
+    if (err.status === 400) return null
+    if (err.status === 404)
+      throw new Error(
+        `GRIST_URL ${env.baseUrl} names no org that server has (404: ${err.body}). Correct its ` +
+          '/o/<org> path or subdomain to the one your browser shows with a document open.'
+      )
+    throw err
+  })
+  const orgs = current?.id ? [current] : await rest<OrgRow[]>(env, 'GET', '/orgs')
 
   const perOrg = await Promise.all(
     orgs.map(async (org) => {
@@ -177,7 +194,8 @@ export const GET_WORKSPACES_TOOL = {
   name: 'grist_get_workspaces',
   title: 'Get Workspaces',
   description:
-    'List every Grist workspace you can access, across all orgs, with the documents each one holds — ' +
+    'List every Grist workspace you can access, across all orgs (or only the one org the server URL ' +
+    'names, the only one whose documents open there), with the documents each one holds — ' +
     'this is how you find a docId for the other tools and a workspaceId for grist_create_document. ' +
     'Filter by workspace name with nameContains and page with offset/limit; detailLevel "detailed" ' +
     'adds the org domain and timestamps. Each document comes back as {docId, name}; the docId is the ' +

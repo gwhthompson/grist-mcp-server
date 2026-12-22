@@ -11,14 +11,21 @@
  * check the doc moved, or stayed byte-identical when nothing was edited.
  */
 
-import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
+import { afterAll, beforeAll, describe, expect, spyOn, test } from 'bun:test'
 import { type GristEnv, getEnv } from '../src/env.js'
 import { rest } from '../src/rest.js'
 import { ApplySpecSchema, runApplySpec } from '../src/tools/apply-spec.js'
 import { getSchema } from '../src/tools/get-schema.js'
 import { executePagesOp, type PagesOpResult } from '../src/tools/pages.js'
 import { type DocHandle, WsConnection } from '../src/ws.js'
-import { createTable, createTestDoc, createTestWorkspace, deleteWorkspace } from './helpers.js'
+import {
+  createTable,
+  createTestDoc,
+  createTestWorkspace,
+  deleteWorkspace,
+  records,
+  textColumns
+} from './helpers.js'
 import { ensureGrist } from './preload.js'
 
 let env: GristEnv
@@ -225,6 +232,152 @@ describe('python + stubs', () => {
     expect(result.stubs).toContain('class Contacts:')
     expect(result.stubs).not.toContain('class Orders:')
   }, 30_000)
+
+  test('a tables entry the document does not have is refused, naming the tables it has', async () => {
+    await expect(getSchema(env, { docId, tables: ['Contacts', 'contacts'] })).rejects.toThrow(
+      new RegExp(`"tables" names contacts, which ${docId} does not have\\. Its tables are .*Orders`)
+    )
+  }, 30_000)
+
+  test('a table hidden by access rules leaves no blank in that list, nor in the schema', async () => {
+    const hiddenDoc = await createTestDoc(env, wsId)
+    await createTable(env, hiddenDoc, 'Secret', [{ id: 'A', fields: { type: 'Text' } }])
+    await rest(env, 'POST', `/docs/${hiddenDoc}/apply`, [
+      ['AddRecord', '_grist_ACLResources', -1, { tableId: 'Secret', colIds: '*' }],
+      [
+        'AddRecord',
+        '_grist_ACLRules',
+        null,
+        { resource: -1, aclFormula: 'True', permissionsText: '-R' }
+      ]
+    ])
+    await expect(getSchema(env, { docId: hiddenDoc, tables: ['Secret'] })).rejects.toThrow(
+      `"tables" names Secret, which ${hiddenDoc} does not have. Its tables are Table1 (ids`
+    )
+    const result = await getSchema(env, { docId: hiddenDoc, includeColumns: true })
+    expect(result.tableCount).toBe(1)
+    expect(result.stubs).not.toContain('class :')
+    expect(result.tables?.map((t) => t.tableId)).toEqual(['Table1'])
+  }, 30_000)
+
+  test('an editor whose reads are limited gets what they may see, and why python is missing', async () => {
+    const limitedDoc = await createTestDoc(env, wsId)
+    await createTable(env, limitedDoc, 'Orders', [
+      ...textColumns('Item', 'Margin'),
+      { id: 'Buyer', fields: { type: 'Ref:Table1' } },
+      { id: 'Payer', fields: { type: 'Ref:Table1' } }
+    ])
+    await createTable(env, limitedDoc, 'Secret', textColumns('Code'))
+    const apply = async (...operations: unknown[]) =>
+      runApplySpec(env, ApplySpecSchema.parse({ docId: limitedDoc, operations }))
+    const page = (name: string, ...widgets: unknown[]) => ({ op: 'create_page', name, widgets })
+    const built = await apply(
+      {
+        op: 'add_column',
+        tableId: 'Orders',
+        column: { colId: 'Parent', type: 'Ref:Orders', visibleCol: 'Margin' }
+      },
+      { op: 'add_column', tableId: 'Table1', column: { colId: 'Boss', type: 'Ref:Table1' } },
+      page('Filtered', {
+        tableId: 'Orders',
+        filters: [{ colId: 'Margin', included: ['VALUE-margin'] }]
+      }),
+      page('Sorted', { tableId: 'Orders', sort: ['-Margin'] }),
+      page('Linked', { tableId: 'Table1' }, { tableId: 'Orders', linkTo: 0, linkVia: 'Buyer' }),
+      page('TwoWay', { tableId: 'Table1' }, { tableId: 'Orders', linkTo: 0, linkVia: 'Payer' }),
+      page(
+        'Withheld',
+        { tableId: 'Orders' },
+        { tableId: 'Secret', filters: [{ colId: 'Code', included: ['VALUE-code'] }] },
+        { tableId: 'Secret', custom: { url: 'https://example.com/VALUE-url' } }
+      )
+    )
+    expect(built.success).toBe(true)
+    const { records: columns } = await rest<{ records: Row[] }>(
+      env,
+      'GET',
+      `/docs/${limitedDoc}/tables/_grist_Tables_column/records`
+    )
+    const twoWay = built.applied?.find((s) => s.summary.includes('TwoWay'))?.resolvedSectionRefs
+    const hideFromNonOwners = (resource: number) => [
+      'AddRecord',
+      '_grist_ACLRules',
+      null,
+      { resource, aclFormula: 'user.Access != OWNER', permissionsText: '-R' }
+    ]
+    await rest(env, 'POST', `/docs/${limitedDoc}/apply`, [
+      ['AddRecord', '_grist_ACLResources', -1, { tableId: 'Secret', colIds: '*' }],
+      ['AddRecord', '_grist_ACLResources', -2, { tableId: 'Orders', colIds: 'Margin,Buyer' }],
+      ['AddRecord', '_grist_ACLResources', -3, { tableId: 'Table1', colIds: 'Boss' }],
+      hideFromNonOwners(-1),
+      hideFromNonOwners(-2),
+      hideFromNonOwners(-3),
+      [
+        'UpdateRecord',
+        '_grist_Views_section',
+        twoWay?.[1],
+        { linkSrcColRef: columns.find((c) => c.fields.colId === 'Boss')?.id }
+      ]
+    ])
+
+    // Grist's own "View As", with the example editor it offers on every document.
+    const asEditor = async <T>(run: () => Promise<T>): Promise<T> => {
+      const { call } = WsConnection.prototype
+      const viewAs = spyOn(WsConnection.prototype, 'call').mockImplementation(function (
+        this: WsConnection,
+        method,
+        ...args
+      ) {
+        if (method === 'openDoc')
+          args.push({ linkParameters: { aclAsUser: 'editor1@example.com' } })
+        return call.call(this, method, ...args)
+      })
+      return run().finally(() => viewAs.mockRestore())
+    }
+    const read = () =>
+      getSchema(env, { docId: limitedDoc, includePages: true, includeColumns: true })
+    const hidden = /Secret|Code|Margin|Buyer|Boss|VALUE-(margin|code|url)|Withheld/g
+    const editor = await asEditor(read)
+
+    expect(editor.success).toBe(true)
+    expect(editor.python).toBeUndefined()
+    expect(editor.message).toContain(
+      `"python" is left out: access rules withhold the document's code from this API key's user.`
+    )
+    expect(editor.stubs).toContain(
+      'class Orders:\n    id: int\n    Item: str\n    Payer: Table1\n    Parent: Orders\n\n'
+    )
+    expect(editor.tables?.map((t) => t.tableId)).toEqual(['Orders', 'Table1'])
+    expect(editor.tables?.[0]?.columns.at(-1)).not.toHaveProperty('visibleCol')
+    expect(editor.pages?.map((p) => p.name)).toEqual([
+      'Table1',
+      'Orders',
+      'Filtered',
+      'Sorted',
+      'Linked',
+      'TwoWay'
+    ])
+    expect(editor.pages?.at(-1)?.widgets[1]?.linkVia).toBe(', Payer')
+    expect(JSON.stringify(editor).match(hidden)).toBeNull()
+
+    const owner = await read()
+    expect(owner.message).not.toContain('python')
+    expect(owner.python).toContain('class Secret')
+    expect(new Set(JSON.stringify(owner).match(hidden)).size).toBe(9)
+
+    // What the editor read, given back: refused where an id is hidden, and nothing is altered.
+    for (const { viewRef, name, widgets } of editor.pages ?? []) {
+      const refused = await asEditor(() => apply({ op: 'set_page', viewRef, widgets })).then(
+        (report) => !report.success,
+        () => true
+      )
+      expect({ name, refused }).toEqual({
+        name,
+        refused: ['Filtered', 'Sorted', 'Linked', 'TwoWay'].includes(name)
+      })
+    }
+    expect((await read()).pages).toEqual(owner.pages)
+  }, 60_000)
 
   test('omits pages unless asked', async () => {
     const result = await getSchema(env, { docId })
@@ -694,4 +847,346 @@ describe('includePages widgets are set_page’s own vocabulary — a page round-
     const second = await getSchema(env, { docId, includePages: true })
     expect(second.pages?.find((p) => p.viewRef === viewRef)).toEqual(page)
   }, 60_000)
+})
+
+describe('a page holding each widget kind set_page takes, stored as the Grist UI stores it', () => {
+  const META_TABLES = [
+    '_grist_Views',
+    '_grist_Views_section',
+    '_grist_Views_section_field',
+    '_grist_Filters',
+    '_grist_Tables',
+    '_grist_Tables_column'
+  ]
+  const records = async (tableId: string) =>
+    (await rest<{ records: Row[] }>(env, 'GET', `/docs/${docId}/tables/${tableId}/records`)).records
+  const storedMeta = async () =>
+    Object.fromEntries(await Promise.all(META_TABLES.map(async (t) => [t, await records(t)])))
+  const apply = (actions: unknown[]) =>
+    rest<{ retValues: Array<{ viewRef: number; sectionRef: number }> }>(
+      env,
+      'POST',
+      `/docs/${docId}/apply`,
+      actions
+    )
+  let viewRef = 0
+  const ref: Record<string, number | undefined> = {}
+
+  // The writes the UI makes: GristDoc._addPage / _addWidgetToPage, then each section's settings.
+  beforeAll(async () => {
+    const tables = await records('_grist_Tables')
+    const columns = await records('_grist_Tables_column')
+    const tableRef = (tableId: string) => tables.find((t) => t.fields.tableId === tableId)?.id
+    const colRef = (tableId: string, colId: string) =>
+      columns.find((c) => c.fields.parentId === tableRef(tableId) && c.fields.colId === colId)
+        ?.id as number
+    const contacts = tableRef('Contacts')
+    const page = await apply([['CreateViewSection', contacts, 0, 'record', null, null]])
+    viewRef = page.retValues[0]?.viewRef as number
+    ref.grid = page.retValues[0]?.sectionRef
+    const widgets: Array<[string, number | undefined, number[] | null]> = [
+      ['single', contacts, null],
+      ['detail', contacts, null],
+      ['form', contacts, null],
+      ['chart', contacts, null],
+      ['record', tableRef('Orders'), [colRef('Orders', 'Contact')]],
+      ['custom', contacts, null],
+      ['custom', contacts, null],
+      ['custom', contacts, null]
+    ]
+    const added = await apply(
+      widgets.map(([type, table, groupBy]) => [
+        'CreateViewSection',
+        table,
+        viewRef,
+        type,
+        groupBy,
+        null
+      ])
+    )
+    ;[ref.card, ref.cardList, ref.form, ref.chart, ref.summary, ref.url, ref.gallery, ref.unset] =
+      added.retValues.map((r) => r.sectionRef)
+    const customView = (view: Record<string, unknown>) => ({
+      options: JSON.stringify({ customView: JSON.stringify(view) })
+    })
+    await apply([
+      [
+        'UpdateRecord',
+        '_grist_Views_section',
+        ref.grid,
+        {
+          sortColRefs: JSON.stringify([
+            -colRef('Contacts', 'Age'),
+            `${colRef('Contacts', 'Name')}:emptyLast;naturalSort`
+          ])
+        }
+      ],
+      [
+        'BulkAddRecord',
+        '_grist_Filters',
+        [null, null],
+        {
+          viewSectionRef: [ref.grid, ref.grid],
+          colRef: [colRef('Contacts', 'Status'), colRef('Contacts', 'Born')],
+          filter: [
+            JSON.stringify({ included: ['Active'] }),
+            JSON.stringify({
+              min: [{ quantity: -7, unit: 'day' }],
+              max: [{ quantity: 0, unit: 'month', endOf: true }]
+            })
+          ],
+          pinned: [true, false]
+        }
+      ],
+      [
+        'UpdateRecord',
+        '_grist_Views_section',
+        ref.card,
+        { linkSrcSectionRef: ref.grid, linkSrcColRef: 0, linkTargetColRef: 0 }
+      ],
+      [
+        'UpdateRecord',
+        '_grist_Views_section',
+        ref.url,
+        customView({
+          mode: 'url',
+          url: 'https://example.com/widget',
+          widgetId: null,
+          widgetDef: null,
+          access: 'read table',
+          pluginId: '',
+          sectionId: '',
+          renderAfterReady: false,
+          widgetOptions: { colour: 'red' },
+          columnsMapping: { Label: colRef('Contacts', 'Name') }
+        })
+      ],
+      [
+        'UpdateRecord',
+        '_grist_Views_section',
+        ref.gallery,
+        customView({
+          mode: 'url',
+          url: null,
+          widgetId: '@gristlabs/widget-calendar',
+          widgetDef: {
+            widgetId: '@gristlabs/widget-calendar',
+            name: 'Calendar',
+            url: 'https://gristlabs.github.io/grist-widget/calendar/index.html'
+          },
+          access: 'full',
+          pluginId: '@gristlabs/grist-widget',
+          sectionId: '',
+          renderAfterReady: true,
+          widgetOptions: null,
+          columnsMapping: { startDate: colRef('Contacts', 'Born') }
+        })
+      ]
+    ])
+  }, 60_000)
+
+  test('get_schema reads its widgets, and set_page given them back writes nothing', async () => {
+    const before = await storedMeta()
+    const read = await getSchema(env, { docId, includePages: true })
+    const widgets = read.pages?.find((p) => p.viewRef === viewRef)?.widgets ?? []
+    const widget = (sectionRef: number | undefined) =>
+      widgets.find((w) => w.sectionRef === sectionRef)
+    expect(widgets).toHaveLength(9)
+    expect(widget(ref.grid)).toMatchObject({
+      widgetType: 'grid',
+      sort: ['-Age', 'Name:emptyLast;naturalSort'],
+      filters: [
+        { colId: 'Status', included: ['Active'], pinned: true },
+        {
+          colId: 'Born',
+          min: [{ quantity: -7, unit: 'day' }],
+          max: [{ quantity: 0, unit: 'month', endOf: true }],
+          pinned: false
+        }
+      ]
+    })
+    expect(widget(ref.card)).toMatchObject({ widgetType: 'card', linkTo: 0 })
+    expect(widget(ref.cardList)?.widgetType).toBe('card_list')
+    expect(widget(ref.form)?.widgetType).toBe('form')
+    expect(widget(ref.chart)).toMatchObject({ widgetType: 'chart', chart: { type: 'bar' } })
+    expect(widget(ref.summary)).toMatchObject({ tableId: 'Orders', groupBy: ['Contact'] })
+    expect(widget(ref.url)?.custom).toEqual({
+      url: 'https://example.com/widget',
+      access: 'read table'
+    })
+    expect(widget(ref.gallery)?.custom).toEqual({ url: '', access: 'full' })
+    expect(widget(ref.unset)?.custom).toEqual({ url: '', access: 'none' })
+
+    const params = ApplySpecSchema.parse({
+      docId,
+      operations: [{ op: 'set_page', viewRef, widgets }]
+    })
+    const r = await runApplySpec(env, params)
+    expect(r.success).toBe(true)
+    expect(r.applied?.[0]?.summary).toContain('0 widget(s) added, 0 changed, 0 removed')
+    expect(await storedMeta()).toEqual(before)
+  }, 60_000)
+})
+
+describe('a stored link, read and given back unchanged', () => {
+  interface Shown {
+    table: string
+    groupBy?: string[]
+    type?: string
+  }
+  const people: Shown = { table: 'People' }
+  const orders: Shown = { table: 'Orders' }
+  const tasks: Shown = { table: 'Tasks' }
+  const byPayer: Shown = { table: 'Orders', groupBy: ['Payer'] }
+  const byParent: Shown = { table: 'Orders', groupBy: ['Parent'] }
+  const byBoth: Shown = { table: 'Orders', groupBy: ['Parent', 'Payer'] }
+  const customPeople: Shown = { table: 'People', type: 'custom' }
+
+  // Each shape Grist's own isValidLink (app/common/LinkNode.ts) offers, then some only an API call
+  // stores: source widget, its column, target widget, its column, and the linkVia it reads as.
+  const LINKS: Array<[Shown, string, Shown, string, string | undefined]> = [
+    [people, '', people, '', undefined],
+    [people, '', people, 'Boss', 'Boss'],
+    [people, '', orders, 'Payer', 'Payer'],
+    [people, '', orders, 'Buyers', 'Buyers'],
+    [people, '', orders, 'Twin', 'Twin'],
+    [orders, 'Payer', people, '', 'Payer'],
+    [orders, 'Buyers', people, '', 'Buyers'],
+    [byPayer, '', orders, '', undefined],
+    [customPeople, '', people, '', undefined],
+    [customPeople, '', orders, 'Payer', 'Payer'],
+    [people, 'Boss', people, '', 'Boss, '],
+    [people, 'Boss', people, 'Boss', 'Boss, Boss'],
+    [people, 'Boss', orders, 'Payer', 'Boss, Payer'],
+    [people, 'Twin', orders, '', 'Twin, '],
+    [orders, 'Payer', tasks, 'Owner', 'Payer, Owner'],
+    [orders, 'Buyers', tasks, 'Owner', 'Buyers, Owner'],
+    [people, '', byPayer, 'Payer', ', Payer'],
+    [byPayer, 'Payer', people, '', 'Payer, '],
+    [byPayer, 'Payer', tasks, 'Owner', 'Payer, Owner'],
+    [byParent, 'Parent', orders, '', 'Parent, '],
+    [byPayer, 'group', orders, 'Parent', 'group, Parent'],
+    [byPayer, 'group', tasks, 'Order', 'group, Order'],
+    [byPayer, '', byPayer, '', ', '],
+    [byPayer, '', byBoth, '', ', '],
+    [byBoth, '', byPayer, '', ', '],
+    [people, '', orders, '', ', '],
+    [people, '', tasks, 'Order', ', Order']
+  ]
+  let linkDoc: string
+  let shown: Array<{ viewRef: number; sectionRef: number }>
+  const sections = () => records(env, linkDoc, '_grist_Views_section')
+  const apply = (actions: unknown[]) =>
+    rest<{ retValues: Array<{ viewRef: number; sectionRef: number }> }>(
+      env,
+      'POST',
+      `/docs/${linkDoc}/apply`,
+      actions
+    )
+  const readPages = async () =>
+    (await getSchema(env, { docId: linkDoc, includePages: true })).pages ?? []
+  const giveBack = async (viewRef: number | undefined, widgets: unknown[]) => {
+    const sent = ApplySpecSchema.safeParse({
+      docId: linkDoc,
+      operations: [{ op: 'set_page', viewRef, widgets }]
+    })
+    if (!sent.success) return sent.error.message
+    const report = await runApplySpec(env, sent.data)
+    return report.success && !report.undoToken ? 'nothing written' : report.message
+  }
+
+  beforeAll(async () => {
+    linkDoc = await createTestDoc(env, wsId)
+    const column = (id: string, type: string) => ({ id, type })
+    await apply([
+      ['AddTable', 'People', [column('Name', 'Text'), column('Boss', 'Ref:People')]],
+      [
+        'AddTable',
+        'Orders',
+        [
+          column('Payer', 'Ref:People'),
+          column('Buyers', 'RefList:People'),
+          column('Parent', 'Ref:Orders'),
+          column('Twin', 'Ref:People')
+        ]
+      ],
+      ['AddTable', 'Tasks', [column('Order', 'Ref:Orders'), column('Owner', 'Ref:People')]],
+      ['AddColumn', 'People', 'Twin', { type: 'Ref:Orders' }]
+    ])
+    const refs = async () => {
+      const tables = await records(env, linkDoc, '_grist_Tables')
+      const columns = await records(env, linkDoc, '_grist_Tables_column')
+      const table = (tableId: string) => tables.find((t) => t.fields.tableId === tableId)?.id
+      return {
+        table,
+        column: (tableId: string, colId: string) =>
+          columns.find((c) => c.fields.parentId === table(tableId) && c.fields.colId === colId)?.id
+      }
+    }
+    const { table, column: source } = await refs()
+    const show = ({ table: id, groupBy, type = 'record' }: Shown, viewRef = 0) => [
+      'CreateViewSection',
+      table(id),
+      viewRef,
+      type,
+      groupBy?.map((colId) => source(id, colId)) ?? null,
+      null
+    ]
+    const from = (await apply(LINKS.map(([widget]) => show(widget)))).retValues
+    shown = (await apply(LINKS.map(([, , widget], i) => show(widget, from[i]?.viewRef)))).retValues
+    const { column: stored } = await refs()
+    const colRef = ({ table: id, groupBy }: Shown, colId: string) =>
+      colId ? stored(groupBy ? `${id}_summary_${groupBy.join('_')}` : id, colId) : 0
+    await apply(
+      LINKS.map(([source, sourceCol, target, targetCol], i) => [
+        'UpdateRecord',
+        '_grist_Views_section',
+        shown[i]?.sectionRef,
+        {
+          linkSrcSectionRef: from[i]?.sectionRef,
+          linkSrcColRef: colRef(source, sourceCol),
+          linkTargetColRef: colRef(target, targetCol)
+        }
+      ])
+    )
+  }, 60_000)
+
+  test('writes nothing or is refused, whatever the link', async () => {
+    const before = await sections()
+    const pages = await readPages()
+    const seen: unknown[] = []
+    for (const [i, [source, sourceCol, target, targetCol]] of LINKS.entries()) {
+      const { viewRef, widgets = [] } = pages.find((p) => p.viewRef === shown[i]?.viewRef) ?? {}
+      const [first, linked] = widgets
+      const { linkTo, linkVia, ...unlinked } = linked ?? {}
+      const answer = await giveBack(viewRef, widgets)
+      const refused = answer.includes('leave out both linkTo and linkVia to keep it as it is')
+      if (refused) expect(await giveBack(viewRef, [first, unlinked])).toBe('nothing written')
+      seen.push([source, sourceCol, target, targetCol, linkVia, linkTo, refused || answer])
+    }
+    expect(seen).toEqual(
+      LINKS.map((link) => [...link, 0, link[4]?.includes(',') || 'nothing written'])
+    )
+    expect(await sections()).toEqual(before)
+  }, 60_000)
+
+  test('two widgets that follow each other, which Grist allows on one table, are refused', async () => {
+    const pageOf = async () => (await readPages()).find((p) => p.viewRef === shown[0]?.viewRef)
+    const [one, two] = (await pageOf())?.widgets ?? []
+    await apply([
+      [
+        'UpdateRecord',
+        '_grist_Views_section',
+        one?.sectionRef,
+        { linkSrcSectionRef: two?.sectionRef }
+      ]
+    ])
+    const before = await sections()
+    const circle = await pageOf()
+    expect(circle?.widgets.map((w) => w.linkTo)).toEqual([1, 0])
+    expect(await giveBack(circle?.viewRef, circle?.widgets ?? [])).toContain(
+      'To keep a circle already stored, leave out linkTo and linkVia'
+    )
+    expect(await sections()).toEqual(before)
+  }, 30_000)
 })

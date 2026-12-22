@@ -69,6 +69,14 @@ describe('ws', () => {
     conn.close()
   })
 
+  test('a refused API key: Grist drops the socket as it does for a restart, and the message names both', async () => {
+    await expect(
+      withDoc({ ...env, apiKey: 'not-a-real-key' }, docId, async () => undefined)
+    ).rejects.toThrow(
+      /closed the WebSocket .* before its handshake.*invalid or revoked GRIST_API_KEY.*it restarts/
+    )
+  })
+
   test('P1 lock: applyUserActions parses rich strings (parseStrings hardcoded)', async () => {
     await withDoc(env, docId, async (doc) => {
       const applied = await doc.applyUserActions([['AddRecord', 'T1', null, { N: '$5' }]])
@@ -121,11 +129,13 @@ describe('ws', () => {
     })
   })
 
-  test('fetchPythonCode returns the engine schema view', async () => {
+  test('fetchPythonCode returns the engine schema view, and a failed read throws', async () => {
     await withDoc(env, docId, async (doc) => {
       const code = await doc.fetchPythonCode()
       expect(code).toContain('class T1')
       expect(code).toContain('grist.Numeric()')
+      await doc.closeDoc()
+      await expect(doc.fetchPythonCode()).rejects.toThrow('Invalid docFD')
     })
   })
 

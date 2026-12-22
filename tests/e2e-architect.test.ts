@@ -1120,7 +1120,7 @@ describe('Architect end to end over stdio', () => {
         linkTargetColRef: 0,
         parentKey: 'single'
       })
-      expect(await section(chart)).toMatchObject({ parentKey: 'chart', chartType: 'bar' })
+      expect(await section(chart)).toMatchObject({ parentKey: 'chart', chartType: '' })
       expect((await section(grid)).sortColRefs).toBe(
         JSON.stringify([-must(colRef['Projects.Budget'], 'Budget')])
       )

@@ -7,7 +7,13 @@ import { join } from 'node:path'
 import { type GristEnv, getEnv } from '../src/env.js'
 import { RestError, rest } from '../src/rest.js'
 import { QuerySchema, runQuery } from '../src/tools/query.js'
-import { createTable, createTestDoc, createTestWorkspace, deleteWorkspace } from './helpers.js'
+import {
+  addRecords,
+  createTable,
+  createTestDoc,
+  createTestWorkspace,
+  deleteWorkspace
+} from './helpers.js'
 import { ensureGrist } from './preload.js'
 
 let env: GristEnv
@@ -23,9 +29,7 @@ beforeAll(async () => {
   docId = await createTestDoc(env, wsId)
 
   await createTable(env, docId, 'People', [{ id: 'Name', fields: { type: 'Text', label: 'Name' } }])
-  await rest(env, 'POST', `/docs/${docId}/tables/People/records`, {
-    records: [{ fields: { Name: 'Alice' } }, { fields: { Name: 'Bob' } }]
-  })
+  await addRecords(env, docId, 'People', [{ Name: 'Alice' }, { Name: 'Bob' }])
 
   await createTable(env, docId, 'Invoices', [
     { id: 'Customer', fields: { type: 'Text', label: 'Customer' } },
@@ -43,39 +47,33 @@ beforeAll(async () => {
   ])
 
   // Due/Seen as epoch seconds — the lane must hand them back as strings, not numbers.
-  await rest(env, 'POST', `/docs/${docId}/tables/Invoices/records`, {
-    records: [
-      {
-        fields: {
-          Customer: 'Alice',
-          Amount: 100,
-          Status: 'Overdue',
-          Due: 1705276800,
-          Seen: 1705276800,
-          Tags: ['L', 'urgent', 'new'],
-          Owner: 1,
-          Watchers: ['L', 1, 2]
-        }
-      },
-      { fields: { Customer: 'Bob', Amount: 200, Status: 'Paid', Due: 1708387200, Owner: 2 } },
-      { fields: { Customer: 'Carol', Amount: 300, Status: 'Overdue', Due: 1709985600 } },
-      { fields: { Customer: 'Dave', Amount: 400, Status: 'Pending', Due: 1711526400 } }
-    ]
-  })
+  await addRecords(env, docId, 'Invoices', [
+    {
+      Customer: 'Alice',
+      Amount: 100,
+      Status: 'Overdue',
+      Due: 1705276800,
+      Seen: 1705276800,
+      Tags: ['L', 'urgent', 'new'],
+      Owner: 1,
+      Watchers: ['L', 1, 2]
+    },
+    { Customer: 'Bob', Amount: 200, Status: 'Paid', Due: 1708387200, Owner: 2 },
+    { Customer: 'Carol', Amount: 300, Status: 'Overdue', Due: 1709985600 },
+    { Customer: 'Dave', Amount: 400, Status: 'Pending', Due: 1711526400 }
+  ])
 
-  // Date-filter fixtures: a Date, a DateTime, and a Text column holding a date-shaped
-  // string (which must NOT be converted).
+  // Title holds date-shaped text, which must not be converted; the last Due is text in a Date column.
   await createTable(env, docId, 'Deadlines', [
     { id: 'Title', fields: { type: 'Text', label: 'Title' } },
     { id: 'Due', fields: { type: 'Date', label: 'Due' } },
     { id: 'At', fields: { type: 'DateTime:UTC', label: 'At' } }
   ])
-  await rest(env, 'POST', `/docs/${docId}/tables/Deadlines/records`, {
-    records: [
-      { fields: { Title: 'Launch', Due: 1769817600, At: 1769851800 } }, // 2026-01-31, 09:30Z
-      { fields: { Title: '2026-02-14', Due: 1771027200, At: 1771091100 } } // 2026-02-14, 17:45Z
-    ]
-  })
+  await addRecords(env, docId, 'Deadlines', [
+    { Title: 'Launch', Due: 1769817600, At: 1769851800 }, // 2026-01-31, 09:30Z
+    { Title: '2026-02-14', Due: 1771027200, At: 1771091100 }, // 2026-02-14, 17:45Z
+    { Title: '2026-03-01', Due: 'Q3 2026' }
+  ])
 }, 120_000)
 
 afterAll(async () => {
@@ -208,6 +206,26 @@ describe('records lane: a wrong id names itself', () => {
   )
 
   test(
+    'a `where` key naming no column is refused with the table’s columns, not Grist’s KeyError',
+    async () => {
+      await expect(
+        query({ tableId: 'Invoices', where: { Customer: 'Alice', Custmer: 'Alice' } })
+      ).rejects.toThrow(
+        /"where" names "Custmer", which Invoices does not have\. Its columns are Customer, Amount, Status/
+      )
+      await expect(query({ tableId: 'Invoices', where: { "Client's ref": 'x' } })).rejects.toThrow(
+        /"where" names "Client's ref", which Invoices does not have/
+      )
+      await expect(
+        query({ tableId: '_grist_Tables', where: { tableid: 'Invoices' } })
+      ).rejects.toThrow(
+        /"where" names "tableid", which _grist_Tables does not have\. List its columns with sql: SELECT name FROM pragma_table_info\('_grist_Tables'\)/
+      )
+    },
+    TIMEOUT
+  )
+
+  test(
     'a hidden column can be named in `columns`; a read without `columns` leaves it out',
     async () => {
       const named = await query({ tableId: 'Invoices', columns: ['manualSort', 'Customer'] })
@@ -264,7 +282,6 @@ describe('records lane — typed decode (closed tag set)', () => {
       const r = await query({ tableId: 'Invoices', where: { Owner: 'Alice' } })
       expect(r.rowCount).toBe(0)
       expect(r.note).toMatch(/STORED value/)
-      expect(r.note).toMatch(/Date\/DateTime column by an ISO date/)
     },
     TIMEOUT
   )
@@ -318,24 +335,66 @@ describe('records lane — Date/DateTime filters round-trip the decoded form', (
     TIMEOUT
   )
 
-  test(
-    'a non-ISO string on a Date column still 0-matches with the hint naming the accepted forms',
-    async () => {
-      const r = await query({ tableId: 'Deadlines', where: { Due: '31/01/2026' } })
+  test.each(['01/31/2026', '2026-02-30', 'today'])(
+    'a date written another way, or a day that does not exist, matches nothing and the note says how to write it: %s',
+    async (value) => {
+      const r = await query({ tableId: 'Deadlines', where: { Due: value, Title: 'Launch' } })
       expect(r.rowCount).toBe(0)
-      expect(r.note).toMatch(/epoch-seconds number/)
+      expect(r.note).toContain('by an ISO date ("2026-01-31", not "01/31/2026")')
     },
     TIMEOUT
   )
 
   test(
-    'an IN list on a Date column refuses a non-ISO member rather than dropping it',
+    'text stored in a Date column is found by that text, whatever else is filtered, and mixes with ISO dates',
     async () => {
-      await expect(
-        query({ tableId: 'Deadlines', where: { Due: ['2026-01-31', '02/14/2026'] } })
-      ).rejects.toThrow(
-        /Column "Due" has type Date but received the string "02\/14\/2026", which is not an ISO date/
-      )
+      const alone = await query({ tableId: 'Deadlines', where: { Due: 'Q3 2026' } })
+      expect(alone.records.map((x) => x.Due)).toEqual(['Q3 2026'])
+      const both = await query({
+        tableId: 'Deadlines',
+        where: { Due: 'Q3 2026', Title: '2026-03-01' }
+      })
+      expect(both.rowCount).toBe(1)
+      const mixed = await query({
+        tableId: 'Deadlines',
+        where: { Due: ['2026-01-31', 'Q3 2026'] }
+      })
+      expect(mixed.records.map((x) => x.Title)).toEqual(['Launch', '2026-03-01'])
+    },
+    TIMEOUT
+  )
+
+  test(
+    'a metatable is filtered like any table, digits and dates in the value included',
+    async () => {
+      const r = await query({ tableId: '_grist_Tables', where: { tableId: 'Table1' } })
+      expect(r.records.map((x) => x.tableId)).toEqual(['Table1'])
+      const dated = await query({ tableId: '_grist_Tables', where: { tableId: '2026-01-31' } })
+      expect(dated.rowCount).toBe(0)
+    },
+    TIMEOUT
+  )
+})
+
+describe('records lane: list columns', () => {
+  test(
+    'one choice or reference matches no row; the note gives the SQL that finds it',
+    async () => {
+      for (const where of [{ Tags: 'urgent' }, { Watchers: 1 }]) {
+        const r = await query({ tableId: 'Invoices', where })
+        expect(r.rowCount).toBe(0)
+        expect(r.note).toContain('json_each(T.Tags) WHERE json_each.value = ?')
+      }
+      for (const [column, value] of [
+        ['Tags', 'urgent'],
+        ['Watchers', 1]
+      ] as const) {
+        const r = await query({
+          sql: `SELECT T.id FROM Invoices T, json_each(T.${column}) WHERE json_each.value = ?`,
+          sqlArgs: [value]
+        })
+        expect(r.records).toEqual([{ id: 1 }])
+      }
     },
     TIMEOUT
   )
@@ -400,6 +459,23 @@ describe('sql lane', () => {
       })
       expect(r.via).toBe('sql')
       expect(r.records).toEqual([{ Customer: 'Carol' }])
+    },
+    TIMEOUT
+  )
+
+  test(
+    'more sqlArgs than placeholders names the mismatch; fewer bind NULL, as described',
+    async () => {
+      await expect(
+        query({ sql: 'select Customer from Invoices where Status = ?', sqlArgs: ['Overdue', 150] })
+      ).rejects.toThrow(
+        /SQLITE_RANGE: column index out of range\. "sqlArgs" has more values than the statement has "\?" placeholders/
+      )
+      const fewer = await query({
+        sql: 'select Customer from Invoices where Status = ? and Amount > ?',
+        sqlArgs: ['Overdue']
+      })
+      expect(fewer.records).toEqual([])
     },
     TIMEOUT
   )

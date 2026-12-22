@@ -88,6 +88,8 @@ Each tool ships its own description, strict input schema and output schema over 
 4. **`grist_apply_spec`** writes: an ordered list of operations — tables, columns (types, formatting, conditional cell rules, descriptions, trigger formulas, two-way reverse refs), records, keyed upserts, conditional `update_where` / `delete_where`, table row rules, and pages with grid / card / card_list / form / chart / custom widgets, summary widgets via groupBy, cursor links, per-widget columns, sort, filters, layout and position — applied in one undo bundle.
    - `mode:"validate"` replays the same spec on a throwaway fork and returns real formula errors with Python tracebacks. Nothing touches the document.
    - Every apply that commits returns an `undoToken`; `mode:"undo"` reverts the whole spec in one call. A mid-spec failure is rolled back automatically and reported.
+   - An `undoToken` is single-use, and only works while its last action is among the document's last 100 and access rules leave the history readable. Two undos of one token sent at the same moment can still both land.
+   - An apply that is cancelled, times out or loses its client before it reports is rolled back, so split a load that could outlast the client's timeout into several calls.
    - `update_where` / `delete_where` take `dryRun:true` to count matches first and refuse to touch more rows than `maxRows`.
    - Values a Grist column would silently store as unusable text (a display name into a `Ref`, a digit-less string into `Numeric`) are rejected before the write, with the fix in the message.
 
@@ -124,7 +126,8 @@ The last page is a company list, a contact list filtered by the selected company
 - Built on the MCP TypeScript SDK v2; the stdio entry serves both the 2025-era handshake (`initialize`) and the 2026-07-28 revision (`server/discover`, per-request envelopes, cache hints for `tools/list`).
 - Every tool declares `outputSchema` and returns `structuredContent`, validated before it leaves the server, alongside the same JSON as text.
 - Tool annotations are truthful: the three read tools are `readOnlyHint`, `grist_apply_spec` is the one `destructiveHint`.
-- Read-only calls honour cancellation; writes always run to completion and report.
+- Read-only calls honour cancellation, and so does an apply, by rolling back; an undo and `grist_create_document` run to completion. Closed stdin, SIGINT and SIGTERM cancel every call in flight. The report or error of a write that the client did not receive goes to stderr.
+- A write has no timeout of its own: one that hangs on an unresponsive Grist holds the process open until a second SIGTERM or a SIGKILL. Either of those stops a write part-way, with no rollback.
 - Input errors come back as `isError` results that name the field and the rule, so the model can self-correct.
 
 ## Development

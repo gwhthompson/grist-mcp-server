@@ -50,12 +50,21 @@ export interface ApplyResult {
   actionHash: string | null
   retValues: unknown[]
   isModification: boolean
+  /** Grist stored the action but failed the call: retValues is empty, isModification assumed. */
+  resultLost?: true
 }
 
-export interface ApplyOptions {
-  desc?: string
-  linkId?: number
-  otherId?: number
+/** The document's last 100 actions, oldest first; none, and censored, when access rules limit the caller's reads. */
+export interface RecentHistory {
+  actions: {
+    actionNum: number
+    isUndo: boolean
+    /** On an undo, the first action of the set it reverted. */
+    otherId: number
+    /** Chains the applies of one bundle: 0 on the first, then the previous actionNum. */
+    linkId: number
+  }[]
+  censored: boolean
 }
 
 export interface ForkResult {
@@ -92,6 +101,13 @@ const CONNECT_TIMEOUT_MS = 15_000
 const HTTP_PREFIX = /^http/
 
 const CANCELLED = 'the tool call was cancelled by the client'
+
+/** What Grist 1.7.20 throws when writes overlap; it can throw the last after storing this one. */
+const OVERLAP_RE =
+  /Cannot start a bundle while one is already in progress|Cannot read properties of null \(reading 'isDirect'\)|no active bundle/
+
+export const OVERLAPPED =
+  'another write was in progress on this document, so Grist did not apply this one'
 
 export class WsConnection {
   private nextReqId = 0
@@ -179,7 +195,7 @@ export class WsConnection {
     // would never settle and the tool call would hang forever.
     if (this.ws.readyState !== 1 /* OPEN */) {
       return Promise.reject(
-        new Error(`WS ${method}: connection to Grist is closed — retry the tool call`)
+        new Error(`WS ${method}: the connection to Grist closed before this request was sent`)
       )
     }
     const reqId = this.nextReqId++
@@ -194,7 +210,7 @@ export class WsConnection {
       docFD: number
       doc: Record<string, TableDataAction>
     }
-    return new DocHandle(this, open.docFD, open.doc)
+    return new DocHandle(this, docId, open.docFD, open.doc)
   }
 
   close(): void {
@@ -208,18 +224,39 @@ export class WsConnection {
 }
 
 export class DocHandle {
+  private lastStored = 0
+
   constructor(
     private readonly conn: WsConnection,
+    private readonly docId: string,
     private readonly fd: number,
     /** Every `_grist_` meta table, delivered by openDoc. */
     readonly meta: Record<string, TableDataAction>
   ) {}
 
-  applyUserActions(actions: UserAction[], options?: ApplyOptions): Promise<ApplyResult> {
-    return this.conn.call('applyUserActions', this.fd, actions, {
-      parseStrings: true,
-      ...options
-    }) as Promise<ApplyResult>
+  private async write(method: string, ...args: unknown[]): Promise<ApplyResult> {
+    let result: ApplyResult
+    try {
+      result = (await this.conn.call(method, this.fd, ...args)) as ApplyResult
+    } catch (err) {
+      if (!OVERLAP_RE.test((err as Error).message)) throw err
+      // openDoc's log, because access rules censor getActionSummaries and not this.
+      const { docFD, log } = (await this.conn.call('openDoc', this.docId)) as {
+        docFD: number
+        log: { actionNum: number; actionHash: string; fromSelf: boolean }[]
+      }
+      await this.conn.call('closeDoc', docFD)
+      const stored = log.filter((a) => a.fromSelf && a.actionNum > this.lastStored).at(-1)
+      if (!stored) throw new Error(OVERLAPPED)
+      const { actionNum, actionHash } = stored
+      result = { actionNum, actionHash, retValues: [], isModification: true, resultLost: true }
+    }
+    this.lastStored = result.actionNum
+    return result
+  }
+
+  applyUserActions(actions: UserAction[]): Promise<ApplyResult> {
+    return this.write('applyUserActions', actions, { parseStrings: true })
   }
 
   /** Undo (or redo) by history reference; actionNums oldest-first, hashes enforced. */
@@ -228,13 +265,13 @@ export class DocHandle {
     actionHashes: string[],
     undo: boolean
   ): Promise<ApplyResult> {
-    return this.conn.call(
-      'applyUserActionsById',
-      this.fd,
-      actionNums,
-      actionHashes,
-      undo
-    ) as Promise<ApplyResult>
+    return this.write('applyUserActionsById', actionNums, actionHashes, undo, {
+      otherId: actionNums[0]
+    })
+  }
+
+  recentHistory(): Promise<RecentHistory> {
+    return this.conn.call('getActionSummaries', this.fd) as Promise<RecentHistory>
   }
 
   async fetchTable(tableId: string, waitForFormulas = true): Promise<TableDataAction> {
@@ -270,7 +307,10 @@ export class DocHandle {
   }
 }
 
-/** Open a socket, open the doc, run `fn`, close the socket — the per-tool-call shape. */
+/**
+ * Open a socket, open the doc, run `fn`, close both — the per-tool-call shape. Grist keeps a
+ * document loaded for a client whose socket merely dropped, so the doc is closed first.
+ */
 export async function withDoc<T>(
   env: GristEnv,
   docId: string,
@@ -279,7 +319,11 @@ export async function withDoc<T>(
   const conn = await WsConnection.connect(env)
   try {
     const doc = await conn.openDoc(docId)
-    return await fn(doc, conn)
+    try {
+      return await fn(doc, conn)
+    } finally {
+      await doc.closeDoc().catch(() => undefined)
+    }
   } finally {
     conn.close()
   }

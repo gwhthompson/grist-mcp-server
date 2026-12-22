@@ -5,10 +5,10 @@
  * undo with hash enforcement (A3), fork lane incl. cleanup order (V4).
  */
 
-import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
+import { afterAll, beforeAll, describe, expect, spyOn, test } from 'bun:test'
 import { type GristEnv, getEnv } from '../src/env.js'
 import { RestError, rest } from '../src/rest.js'
-import { WsConnection, withDoc } from '../src/ws.js'
+import { type DocHandle, WsConnection, withDoc } from '../src/ws.js'
 import { createTestDoc, createTestWorkspace, deleteWorkspace } from './helpers.js'
 import { ensureGrist } from './preload.js'
 
@@ -53,6 +53,20 @@ describe('ws', () => {
       expect(Object.keys(doc.meta)).toContain('_grist_Tables_column')
       expect(Object.keys(doc.meta)).toContain('_grist_Views')
     })
+  })
+
+  test('withDoc closes the document before its socket, so Grist can unload it', async () => {
+    const closeSpy = spyOn(WsConnection.prototype, 'close').mockImplementation(() => undefined)
+    let doc: DocHandle
+    let conn: WsConnection
+    try {
+      ;[doc, conn] = await withDoc(env, docId, async (...opened) => opened)
+    } finally {
+      closeSpy.mockRestore()
+    }
+    // The socket is still open here, so this refusal is Grist's own answer.
+    await expect(doc.fetchTable('T1')).rejects.toThrow(/docFD/)
+    conn.close()
   })
 
   test('P1 lock: applyUserActions parses rich strings (parseStrings hardcoded)', async () => {
@@ -198,6 +212,9 @@ describe('closed-socket guard', () => {
     // promise would never settle and the tool call would hang the MCP client.
     const conn = await WsConnection.connect(env)
     conn.close()
-    expect(conn.call('openDoc', docId)).rejects.toThrow(/closed/)
+    // No "retry": the caller decides that, and a write's caller must not re-run its spec.
+    expect(conn.call('openDoc', docId)).rejects.toThrow(
+      /^WS openDoc: the connection to Grist closed before this request was sent$/
+    )
   })
 })

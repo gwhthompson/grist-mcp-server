@@ -7,11 +7,9 @@ export interface GristEnv {
   baseUrl: string
   apiKey: string
   /**
-   * Cancellation, where honouring it is safe. The MCP layer attaches the
-   * request's AbortSignal for READ-ONLY tools only: a read abandoned mid-flight
-   * costs nothing, but a write abandoned mid-bundle would strand committed
-   * applies with no socket left to roll them back on — so writes always run to
-   * completion and report. Both lanes (rest.ts fetch, ws.ts socket) honour it.
+   * Cancellation, for READ-ONLY tools only: it drops the socket (ws.ts) and the
+   * fetch (rest.ts). An apply needs its socket to roll back on, so runApplySpec
+   * takes the signal as its own parameter.
    */
   signal?: AbortSignal
 }

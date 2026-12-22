@@ -22,13 +22,15 @@ import { afterAll, beforeAll, describe, expect, spyOn, test } from 'bun:test'
 import { type GristEnv, getEnv } from '../src/env.js'
 import { rest } from '../src/rest.js'
 import { runApplySpec } from '../src/tools/apply-spec.js'
-import { DocHandle } from '../src/ws.js'
+import { type ApplyResult, DocHandle, WsConnection, withDoc } from '../src/ws.js'
 import {
   addRecords,
   createTable,
   createTestDoc,
   createTestWorkspace,
-  deleteWorkspace
+  deleteWorkspace,
+  intColumns,
+  textColumns
 } from './helpers.js'
 import { ensureGrist } from './preload.js'
 
@@ -55,6 +57,26 @@ const colIdsOf = async (docId: string, tableId: string): Promise<string[]> =>
       [tableId]
     )
   ).map((c) => c.colId)
+
+type Token = { actionNums: number[]; actionHashes: string[] }
+
+/** One access rule on a whole table, as the Grist UI stores it. */
+async function addAccessRule(
+  docId: string,
+  tableId: string,
+  aclFormula: string,
+  permissionsText: string
+): Promise<void> {
+  await rest(env, 'POST', `/docs/${docId}/apply`, [
+    ['AddRecord', '_grist_ACLResources', -1, { tableId, colIds: '*' }],
+    ['AddRecord', '_grist_ACLRules', null, { resource: -1, aclFormula, permissionsText }]
+  ])
+}
+
+const historyOf = (docId: string) => withDoc(env, docId, (doc) => doc.recentHistory())
+
+const undo = (docId: string, undoToken: Token | undefined) =>
+  runApplySpec(env, { docId, mode: 'undo', undoToken })
 
 beforeAll(async () => {
   await ensureGrist()
@@ -292,7 +314,7 @@ describe('mid-spec failure reverts committed operations in one compensating undo
     expect(result.partial).toBe(true) // op 0 had committed — this is the real rollback path
     expect(result.reverted?.attempted).toBe(true)
     expect(result.reverted?.reverted).toBe(true)
-    expect(result.reverted?.note).toMatch(/reverted/)
+    expect(result.reverted?.note).toMatch(/^Grist applied the rollback as action #\d+\./)
     expect(result.message).toMatch(/Operation 1 .* failed/)
 
     // The committed op 0 was rolled back: the table is gone.
@@ -329,7 +351,9 @@ describe('a throw after the last commit keeps the report and the undoToken', () 
       new Error('WebSocket closed before response')
     )
     const undoSpy = spyOn(DocHandle.prototype, 'applyUserActionsById').mockRejectedValue(
-      new Error('WS applyUserActionsById: connection to Grist is closed — retry the tool call')
+      new Error(
+        'WS applyUserActionsById: the connection to Grist closed before this request was sent'
+      )
     )
     let result: Awaited<ReturnType<typeof runApplySpec>>
     try {
@@ -358,13 +382,12 @@ describe('a throw after the last commit keeps the report and the undoToken', () 
     expect(result.message).toMatch(
       /^The spec \(every operation had committed\) failed: WebSocket closed before response\. compensating undo failed/
     )
-    expect(result.message).toMatch(/still on the doc — do NOT re-run the spec/)
+    expect(result.message).toMatch(/still on the doc; do NOT re-run the spec/)
     expect(result.message).not.toMatch(/\.\./)
 
     // Nothing was reverted — and the token is real: it takes the whole spec back.
     expect(await tableIds(docId)).toEqual(['Stranded'])
-    const undone = await runApplySpec(env, { docId, mode: 'undo', undoToken: result.undoToken })
-    expect(undone.success).toBe(true)
+    expect((await undo(docId, result.undoToken)).success).toBe(true)
     expect(await tableIds(docId)).toEqual(['Table1'])
   }, 90_000)
 
@@ -373,13 +396,12 @@ describe('a throw after the last commit keeps the report and the undoToken', () 
     const real = DocHandle.prototype.applyUserActions
     const spy = spyOn(DocHandle.prototype, 'applyUserActions').mockImplementation(function (
       this: DocHandle,
-      actions,
-      options
+      actions
     ) {
       if (actions[0]?.[0] === 'RemoveTable' && actions[0]?.[1] === 'Table1') {
         return Promise.reject(new Error('simulated refusal of RemoveTable Table1'))
       }
-      return real.call(this, actions, options)
+      return real.call(this, actions)
     })
     let result: Awaited<ReturnType<typeof runApplySpec>>
     try {
@@ -397,9 +419,50 @@ describe('a throw after the last commit keeps the report and the undoToken', () 
     expect(result.reverted?.reverted).toBe(true)
     expect(result.undoToken).toBeUndefined()
     expect(result.message).toMatch(
-      /^The spec \(every operation had committed\) failed: simulated refusal of RemoveTable Table1\. reverted 1 committed/
+      /^The spec \(every operation had committed\) failed: simulated refusal of RemoveTable Table1\. Grist applied the rollback as action #\d+\. Access rules can stop part of an undo/
     )
     expect(await tableIds(docId)).toEqual(['Table1'])
+  }, 90_000)
+
+  test('an operation that stopped part-way is not in `applied`; the message says so and the token covers it', async () => {
+    const docId = await createTestDoc(env, wsId, 'DocPartOp')
+    const real = DocHandle.prototype.applyUserActions
+    let sectionCreated = false
+    const applySpy = spyOn(DocHandle.prototype, 'applyUserActions').mockImplementation(function (
+      this: DocHandle,
+      actions
+    ) {
+      if (sectionCreated) return Promise.reject(new Error('simulated refusal'))
+      sectionCreated = actions[0]?.[0] === 'CreateViewSection'
+      return real.call(this, actions)
+    })
+    const undoSpy = spyOn(DocHandle.prototype, 'applyUserActionsById').mockRejectedValue(
+      new Error('simulated refusal')
+    )
+    let result: Awaited<ReturnType<typeof runApplySpec>>
+    try {
+      result = await runApplySpec(env, {
+        docId,
+        operations: [
+          { op: 'add_table', tableId: 'Paged', columns: [{ colId: 'N', type: 'Int' }] },
+          { op: 'create_page', name: 'Half', widgets: [{ tableId: 'Paged' }] }
+        ]
+      })
+    } finally {
+      applySpy.mockRestore()
+      undoSpy.mockRestore()
+    }
+    expect(result.failedOpIndex).toBe(1)
+    expect(result.applied?.map((s) => s.op)).toEqual(['add_table'])
+    expect(result.undoToken?.actionNums).toHaveLength(2)
+    expect(result.message).toMatch(
+      /`applied` may not list every write of an operation that stopped part-way\. Pass the undoToken back with mode:"undo" to revert them all/
+    )
+
+    const pages = () => sql<{ name: string }>(docId, 'SELECT name FROM _grist_Views ORDER BY id')
+    expect((await pages()).length).toBe(3) // Table1's, Paged's own, and the half-made one
+    expect((await undo(docId, result.undoToken)).success).toBe(true)
+    expect(await pages()).toEqual([{ name: 'Table1' }])
   }, 90_000)
 })
 
@@ -410,7 +473,7 @@ describe('mode:"undo"', () => {
     docId = await createTestDoc(env, wsId, 'DocUndo')
   }, 60_000)
 
-  test('one call reverts a whole multi-op spec, and a malformed token is refused', async () => {
+  test('one call reverts a whole multi-op spec as one recorded undo; a doctored or malformed token is refused', async () => {
     const applied = await runApplySpec(env, {
       docId,
       operations: [
@@ -419,72 +482,649 @@ describe('mode:"undo"', () => {
       ]
     })
     expect(applied.success).toBe(true)
-    const token = applied.undoToken as { actionNums: number[]; actionHashes: string[] }
+    const token = applied.undoToken as Token
     // schema batch + data batch + pristine-Table1 drop (fresh doc), oldest-first
     expect(token.actionNums.length).toBe(3)
     expect(applied.message).toContain('stock empty Table1 was removed')
     expect(await tableIds(docId)).toEqual(['Undoable'])
 
-    const undone = await runApplySpec(env, { docId, mode: 'undo', undoToken: token })
-    expect(undone.success).toBe(true)
-    expect(undone.undoResult?.reverted).toBe(true)
-    // The one-call undo reverts the drop with everything else: Table1 is back.
-    expect(await tableIds(docId)).toEqual(['Table1'])
-
-    // The same token AGAIN trips the engine's own assert (the inverse of the Table1 drop:
-    // "Table Table1 already exists"); the tool names the situation instead of leaking it.
-    await expect(runApplySpec(env, { docId, mode: 'undo', undoToken: token })).rejects.toThrow(
-      /Undo was refused, so this call reverted nothing: .*Table Table1 already exists.*already undone/
+    // The applies of one bundle chain through linkId: 0 on the first, the previous actionNum after.
+    const [a, b, c] = token.actionNums as [number, number, number]
+    const chain = (await historyOf(docId)).actions.filter((x) =>
+      token.actionNums.includes(x.actionNum)
     )
+    expect(chain.map((x) => x.linkId)).toEqual([0, a, b])
 
-    // The engine verifies every hash: a doctored token is refused, not partially applied.
-    expect(
-      runApplySpec(env, {
-        docId,
-        mode: 'undo',
-        undoToken: {
-          actionNums: token.actionNums,
-          actionHashes: token.actionHashes.map(() => '0'.repeat(64))
-        }
+    // The engine verifies every hash, and records nothing here, so the real token still works.
+    await expect(
+      undo(docId, {
+        actionNums: token.actionNums,
+        actionHashes: token.actionHashes.map(() => '0'.repeat(64))
       })
     ).rejects.toThrow(/Hash mismatch/)
 
+    const undone = await undo(docId, token)
+    expect(undone.success).toBe(true)
+    expect(undone.undoResult?.reverted).toBe(true)
+    const undoNum = undone.undoResult?.actionNum as number
+    expect(undoNum).toBeGreaterThan(c)
+    expect(undone.message).toContain(
+      `Grist applied the undo of 3 action(s) on ${docId} as action #${undoNum}. Access rules can stop part of an undo`
+    )
+    // The one-call undo reverts the drop with everything else: Table1 is back.
+    expect(await tableIds(docId)).toEqual(['Table1'])
+    // History records it as an undo of the token's first action, and keeps it.
+    expect((await historyOf(docId)).actions.find((x) => x.actionNum === undoNum)).toMatchObject({
+      isUndo: true,
+      otherId: a,
+      linkId: 0
+    })
+
+    // The same token again is refused from history, before the engine sees it.
+    await expect(undo(docId, token)).rejects.toThrow(
+      new RegExp(
+        `^Undo was refused, so this call reverted nothing: action #${undoNum} already records an undo of this token`
+      )
+    )
+
     // Shape errors are refused before the wire.
-    expect(
-      runApplySpec(env, {
-        docId,
-        mode: 'undo',
-        undoToken: { actionNums: [1, 2], actionHashes: ['a'] }
-      })
-    ).rejects.toThrow(/same length and order/)
-    expect(
-      runApplySpec(env, { docId, mode: 'undo', undoToken: { actionNums: [], actionHashes: [] } })
-    ).rejects.toThrow(/empty/)
+    expect(undo(docId, { actionNums: [1, 2], actionHashes: ['a'] })).rejects.toThrow(
+      /same length and order/
+    )
+    expect(undo(docId, { actionNums: [], actionHashes: [] })).rejects.toThrow(/empty/)
   }, 90_000)
 
-  test('a token whose rows are already gone is refused with the reason, not a raw engine assert', async () => {
-    await createTable(env, docId, 'Twice', [{ id: 'N', fields: { type: 'Int', label: 'N' } }])
+  test('a second undo is refused: after a later add takes the row ids, and for an update-only token', async () => {
+    await createTable(env, docId, 'Reuse', intColumns('N'))
+    const added = await runApplySpec(env, {
+      docId,
+      operations: [{ op: 'add_records', tableId: 'Reuse', records: [{ N: 1 }, { N: 2 }] }]
+    })
+    const addIds = (await sql<{ id: number }>(docId, 'SELECT id FROM Reuse')).map((r) => r.id)
+    expect((await undo(docId, added.undoToken)).success).toBe(true)
+    const [unrelated] = await addRecords(env, docId, 'Reuse', [{ N: 99 }])
+    expect(addIds).toContain(unrelated as number) // the engine hands the freed id out again
+
+    await expect(undo(docId, added.undoToken)).rejects.toThrow(
+      /already records an undo of this token/
+    )
+    expect(await sql(docId, 'SELECT id, N FROM Reuse')).toEqual([{ id: unrelated, N: 99 }])
+
+    const updated = await runApplySpec(env, {
+      docId,
+      operations: [
+        {
+          op: 'update_records',
+          tableId: 'Reuse',
+          updates: [{ id: unrelated as number, fields: { N: 5 } }]
+        }
+      ]
+    })
+    expect((await undo(docId, updated.undoToken)).success).toBe(true)
+    await rest(env, 'PATCH', `/docs/${docId}/tables/Reuse/records`, {
+      records: [{ id: unrelated, fields: { N: 7 } }]
+    })
+    await expect(undo(docId, updated.undoToken)).rejects.toThrow(
+      /already records an undo of this token/
+    )
+    expect(await sql(docId, 'SELECT N FROM Reuse')).toEqual([{ N: 7 }])
+  }, 90_000)
+
+  test('an undo the engine refuses names why: a row removed since, a row re-added since', async () => {
+    await createTable(env, docId, 'Changed', intColumns('N'))
+    const [rowA, rowB] = (await addRecords(env, docId, 'Changed', [{ N: 1 }, { N: 2 }])) as [
+      number,
+      number
+    ]
+    const updated = await runApplySpec(env, {
+      docId,
+      operations: [
+        { op: 'update_records', tableId: 'Changed', updates: [{ id: rowA, fields: { N: 10 } }] }
+      ]
+    })
+    await rest(env, 'POST', `/docs/${docId}/apply`, [['RemoveRecord', 'Changed', rowA]])
+    await expect(undo(docId, updated.undoToken)).rejects.toThrow(
+      /^Undo was refused, so this call reverted nothing: .*UpdateRecord for non-existent record.*not recorded against it/
+    )
+
+    const removed = await runApplySpec(env, {
+      docId,
+      operations: [{ op: 'remove_records', tableId: 'Changed', rowIds: [rowB] }]
+    })
+    await rest(env, 'POST', `/docs/${docId}/apply`, [['AddRecord', 'Changed', rowB, { N: 20 }]])
+    await expect(undo(docId, removed.undoToken)).rejects.toThrow(
+      /^Undo was refused, so this call reverted nothing: .*AddRecord for existing record.*not recorded against it/
+    )
+    expect(await sql(docId, 'SELECT id, N FROM Changed')).toEqual([{ id: rowB, N: 20 }])
+  }, 90_000)
+
+  test('a token that is not exactly one apply is refused, and leaves the genuine ones usable once', async () => {
+    await createTable(env, docId, 'Whole', intColumns('K', 'N'))
+    const rowIds = await addRecords(env, docId, 'Whole', [
+      { K: 1, N: 1 },
+      { K: 2, N: 2 },
+      { K: 3, N: 3 }
+    ])
+    const setEach = async (...values: Array<{ K: number; N: number }>) =>
+      (
+        await runApplySpec(env, {
+          docId,
+          operations: values.map(({ K, N }) => ({
+            op: 'update_where',
+            tableId: 'Whole',
+            where: { K },
+            set: { N }
+          }))
+        })
+      ).undoToken as Token
+    const values = async () =>
+      (await sql<{ N: number }>(docId, 'SELECT N FROM Whole ORDER BY id')).map((r) => r.N)
+    const join = (...tokens: Token[]): Token => ({
+      actionNums: tokens.flatMap((t) => t.actionNums),
+      actionHashes: tokens.flatMap((t) => t.actionHashes)
+    })
+    const pick = (t: Token, ...at: number[]): Token => ({
+      actionNums: at.map((i) => t.actionNums[i] as number),
+      actionHashes: at.map((i) => t.actionHashes[i] as string)
+    })
+
+    const earlier = await setEach({ K: 1, N: 10 })
+    const whole = await setEach({ K: 1, N: 11 }, { K: 2, N: 21 }, { K: 3, N: 31 })
+    const later = await setEach({ K: 2, N: 22 })
+    expect(whole.actionNums).toHaveLength(3)
+
+    const doctored: Record<string, Token> = {
+      merged: join(whole, later),
+      'padded in front': join(earlier, whole),
+      reordered: pick(whole, 0, 2, 1),
+      'first action duplicated': pick(whole, 0, 0, 1, 2),
+      'later action duplicated': pick(whole, 0, 1, 1, 2),
+      'head cut': pick(whole, 1, 2),
+      'middle cut': pick(whole, 0, 2),
+      'tail cut': pick(whole, 0, 1)
+    }
+    for (const [how, token] of Object.entries(doctored)) {
+      await expect(undo(docId, token), how).rejects.toThrow(
+        /^Undo was refused, so this call reverted nothing: the token's actions are not exactly those of one apply/
+      )
+    }
+    expect(await values()).toEqual([11, 22, 31])
+
+    // Undoing the merged token used to leave `later` looking unused, so its second undo went over this edit.
+    await rest(env, 'PATCH', `/docs/${docId}/tables/Whole/records`, {
+      records: [{ id: rowIds[2], fields: { N: 99 } }]
+    })
+    expect((await undo(docId, later)).success).toBe(true)
+    expect(await values()).toEqual([11, 21, 99])
+    await expect(undo(docId, later)).rejects.toThrow(/already records an undo of this token/)
+    expect((await undo(docId, whole)).success).toBe(true)
+    expect(await values()).toEqual([10, 2, 3])
+  }, 90_000)
+
+  test('two undos of one token at the same moment: both told to retry, and the retry works', async () => {
+    await createTable(env, docId, 'Raced', intColumns('N'))
+    const overlapErrors = [
+      "Cannot read properties of null (reading 'isDirect')",
+      'Cannot start a bundle while one is already in progress'
+    ]
+    const real = WsConnection.prototype.call
+    let engineErrors: string[] = []
+    const spy = spyOn(WsConnection.prototype, 'call').mockImplementation(async function (
+      this: WsConnection,
+      ...args
+    ) {
+      try {
+        return await real.apply(this, args)
+      } catch (err) {
+        engineErrors.push((err as Error).message)
+        throw err
+      }
+    })
+    try {
+      // Whether the two overlap inside Grist is a matter of milliseconds, so race until they do.
+      for (let attempt = 0; attempt < 30; attempt++) {
+        const added = await runApplySpec(env, {
+          docId,
+          operations: [{ op: 'add_records', tableId: 'Raced', records: [{ N: attempt }] }]
+        })
+        const token = added.undoToken as Token
+        engineErrors = []
+        const outcomes = await Promise.allSettled([undo(docId, token), undo(docId, token)])
+        if (!Bun.deepEquals(engineErrors.sort(), overlapErrors)) continue
+
+        expect((await historyOf(docId)).actions.at(-1)?.actionNum).toBe(token.actionNums[0])
+        for (const outcome of outcomes) {
+          expect(outcome.status === 'rejected' && outcome.reason.message).toBe(
+            'Undo was refused, so this call reverted nothing: another write was in progress on ' +
+              'this document, so Grist did not apply this one. Retry the undo with the same token; on a ' +
+              'document with a volatile formula such as NOW or RAND the retry can be refused as already undone.'
+          )
+        }
+        expect((await undo(docId, token)).success).toBe(true)
+        return
+      }
+      throw new Error('30 pairs of concurrent undos never overlapped inside Grist')
+    } finally {
+      spy.mockRestore()
+    }
+  }, 90_000)
+})
+
+describe('a write Grist stores and then fails, because another undo overlapped it', () => {
+  const rowCount = async (docId: string) =>
+    (await sql<{ n: number }>(docId, 'SELECT count(*) AS n FROM Mine'))[0]?.n as number
+
+  async function docWithTwoTables(name: string): Promise<string> {
+    const docId = await createTestDoc(env, wsId, name)
+    await createTable(env, docId, 'Mine', intColumns('N'))
+    await createTable(env, docId, 'Theirs', intColumns('N'))
+    await addRecords(env, docId, 'Mine', [{ N: 1 }])
+    await addRecords(env, docId, 'Theirs', [{ N: 1 }])
+    return docId
+  }
+
+  /** Another client undoes its own change over and over while the target call of `run` is in flight. */
+  async function overlapped(
+    docId: string,
+    isTarget: (method: string, args: unknown[]) => boolean,
+    run: () => ReturnType<typeof runApplySpec>
+  ) {
+    const other = await WsConnection.connect(env)
+    const { docFD } = (await other.call('openDoc', docId)) as { docFD: number }
+    const theirs = (await other.call('applyUserActions', docFD, [
+      ['UpdateRecord', 'Theirs', 1, { N: 2 }]
+    ])) as ApplyResult
+    const real = WsConnection.prototype.call
+    let targetSeen = false
+    let engineError: string | undefined
+    const spy = spyOn(WsConnection.prototype, 'call').mockImplementation(async function (
+      this: WsConnection,
+      method,
+      ...args
+    ) {
+      const call = real.call(this, method, ...args)
+      if (targetSeen || !isTarget(method, args)) return call
+      targetSeen = true
+      let inFlight = true
+      call
+        .catch((err: Error) => {
+          engineError = err.message
+        })
+        .finally(() => {
+          inFlight = false
+        })
+      const undos: Promise<unknown>[] = []
+      while (inFlight) {
+        const undoOfTheirs = [docFD, [theirs.actionNum], [theirs.actionHash], true]
+        undos.push(real.call(other, 'applyUserActionsById', ...undoOfTheirs).catch(() => undefined))
+        await Bun.sleep(1)
+      }
+      await Promise.all(undos)
+      return call
+    })
+    try {
+      const [outcome] = await Promise.allSettled([run()])
+      return { outcome, engineError }
+    } finally {
+      spy.mockRestore()
+      other.close()
+    }
+  }
+
+  test('an apply: rolled back with the applies before it, though access rules censor the history', async () => {
+    const docId = await docWithTwoTables('DocOverlappedApply')
+    await addAccessRule(docId, 'Theirs', 'rec.N == 12345', '-R')
+    expect((await historyOf(docId)).censored).toBe(true)
+
+    for (let attempt = 0; attempt < 30; attempt++) {
+      const { outcome, engineError } = await overlapped(
+        docId,
+        (method, args) =>
+          method === 'applyUserActions' && JSON.stringify(args).includes('BulkAddRecord'),
+        () =>
+          runApplySpec(env, {
+            docId,
+            operations: [
+              { op: 'update_where', tableId: 'Mine', where: { N: 1 }, set: { N: 2 } },
+              {
+                op: 'add_records',
+                tableId: 'Mine',
+                records: Array.from({ length: 1000 }, () => ({ N: 7 }))
+              }
+            ]
+          })
+      )
+      if (outcome.status === 'rejected') throw outcome.reason
+      const result = outcome.value
+      if (result.success) {
+        const { actionNums, actionHashes } = result.undoToken as Token
+        await withDoc(env, docId, (doc) => doc.applyUserActionsById(actionNums, actionHashes, true))
+        continue
+      }
+      expect(result.failedOpIndex).toBe(1)
+      expect(result.reverted?.reverted).toBe(true)
+      expect(await sql(docId, 'SELECT N FROM Mine')).toEqual([{ N: 1 }])
+      if (engineError !== 'no active bundle') {
+        expect(result.message).toMatch(
+          /^Operation 1 \(add_records\) failed: another write was in progress on this document, so Grist did not apply this one\. Grist applied the rollback/
+        )
+        continue
+      }
+      expect(result.message).toMatch(
+        /^Operation 1 \(add_records\) failed: another undo on this document overlapped this write, so Grist stored it as action #\d+ but returned an error in place of its result\. Grist applied the rollback/
+      )
+      return
+    }
+    throw new Error('Grist never failed a stored apply in 30 overlaps')
+  }, 120_000)
+
+  test('an undo: reported as landed, and the token is spent', async () => {
+    const docId = await docWithTwoTables('DocOverlappedUndo')
+    for (let attempt = 0; attempt < 30; attempt++) {
+      const before = await rowCount(docId)
+      const added = await runApplySpec(env, {
+        docId,
+        operations: [
+          {
+            op: 'add_records',
+            tableId: 'Mine',
+            records: Array.from({ length: 200 }, () => ({ N: 7 }))
+          }
+        ]
+      })
+      const token = added.undoToken as Token
+      const { outcome, engineError } = await overlapped(
+        docId,
+        (method) => method === 'applyUserActionsById',
+        () => undo(docId, token)
+      )
+      const landed = outcome.status === 'fulfilled'
+      expect(await rowCount(docId)).toBe(before + (landed ? 0 : 200))
+      if (engineError !== 'no active bundle' || !landed) continue
+
+      expect(outcome.value.success).toBe(true)
+      const recordedUndo = (await historyOf(docId)).actions.find(
+        (action) => action.isUndo && action.otherId === token.actionNums[0]
+      )
+      expect(outcome.value.undoResult?.actionNum).toBe(recordedUndo?.actionNum as number)
+      await expect(undo(docId, token)).rejects.toThrow(/already records an undo of this token/)
+      return
+    }
+    throw new Error('Grist never failed a stored undo in 30 overlaps')
+  }, 120_000)
+})
+
+describe('an apply that changes nothing', () => {
+  let docId: string
+  let row: number
+
+  beforeAll(async () => {
+    docId = await createTestDoc(env, wsId, 'DocNoOp')
+    await createTable(env, docId, 'Same', [...textColumns('Name'), ...intColumns('N')])
+    row = (await addRecords(env, docId, 'Same', [{ Name: 'ann', N: 1 }]))[0] as number
+  }, 60_000)
+
+  const setN = (N: number) => ({
+    op: 'update_where' as const,
+    tableId: 'Same',
+    where: { Name: 'ann' },
+    set: { N }
+  })
+
+  test('an upsert whose row already matches carries no undoToken and is counted as no change', async () => {
+    const result = await runApplySpec(env, {
+      docId,
+      operations: [
+        {
+          op: 'upsert_records',
+          tableId: 'Same',
+          records: [{ require: { Name: 'ann' }, fields: { N: 1 } }]
+        }
+      ]
+    })
+    expect(result.success).toBe(true)
+    expect(result.applied?.[0]?.modified).toBe(false)
+    expect(result.undoToken).toBeUndefined()
+    expect(result.message).toBe(
+      `Committed 0 operation(s) to ${docId}; 1 op(s) changed nothing (0 rows matched, or ` +
+        'already current). Nothing changed, so there is nothing to undo and no undoToken.'
+    )
+  }, 90_000)
+
+  test('followed by a failure: nothing to roll back, nothing left on the document', async () => {
+    const result = await runApplySpec(env, {
+      docId,
+      operations: [
+        setN(1),
+        { op: 'update_records', tableId: 'Same', updates: [{ id: 99999, fields: { N: 3 } }] }
+      ]
+    })
+    expect(result.success).toBe(false)
+    expect(result.failedOpIndex).toBe(1)
+    expect(result.partial).toBe(false)
+    expect(result.reverted).toEqual({
+      attempted: false,
+      reverted: false,
+      note: 'nothing to undo'
+    })
+    expect(result.undoToken).toBeUndefined()
+    expect(result.message).not.toMatch(/still on the doc/)
+  }, 90_000)
+
+  test('a remove_records of rows already gone, which Grist reports as a change: the messages allow for no change', async () => {
+    const removeGone = { op: 'remove_records' as const, tableId: 'Same', rowIds: [555] }
+    const before = await sql(docId, 'SELECT * FROM Same')
+
+    const alone = await runApplySpec(env, { docId, operations: [removeGone] })
+    expect(alone.message).toMatch(/^Committed 1 operation\(s\)/)
+    const undone = await undo(docId, alone.undoToken)
+    expect(undone.success).toBe(false)
+    expect(undone.message).toMatch(
+      /stored no change, so nothing was reverted \(access rules can stop an undo without an error, and an apply that only removed rows already gone leaves nothing to revert\)/
+    )
+
+    const failed = await runApplySpec(env, {
+      docId,
+      operations: [removeGone, { op: 'create_page', name: 'P', widgets: [{ tableId: 'Nope' }] }]
+    })
+    expect(failed.success).toBe(false)
+    expect(failed.message).toMatch(
+      /only removed rows already gone leaves nothing to revert\)\. Any change the committed applies made is still on the doc; do NOT re-run the spec/
+    )
+    expect(await sql(docId, 'SELECT * FROM Same')).toEqual(before)
+  }, 90_000)
+
+  test('among applies that do: Grist links the next apply to it, so the token keeps it and undoes in one call', async () => {
+    const applied = await runApplySpec(env, {
+      docId,
+      operations: [setN(1), setN(2), setN(2), setN(3), setN(3)]
+    })
+    expect(applied.applied?.map((s) => s.modified)).toEqual([false, true, false, true, false])
+    expect(applied.message).toMatch(/^Committed 2 operation\(s\).*; 3 op\(s\) changed nothing/)
+    const token = applied.undoToken as Token
+    const steps = applied.applied?.map((s) => s.actionNum)
+    expect(token.actionNums).toEqual(steps as number[])
+    const links = (await historyOf(docId)).actions.slice(-5).map((a) => [a.actionNum, a.linkId])
+    expect(links).toEqual(token.actionNums.map((n, i) => [n, token.actionNums[i - 1] ?? 0]))
+
+    expect((await undo(docId, token)).undoResult?.reverted).toBe(true)
+    expect(await sql(docId, 'SELECT id, N FROM Same')).toEqual([{ id: row, N: 1 }])
+  }, 90_000)
+})
+
+describe('a client that stops waiting is not reported as a failed operation', () => {
+  const operations = [
+    { op: 'add_table' as const, tableId: 'Gone', columns: [{ colId: 'N', type: 'Int' as const }] }
+  ]
+
+  test('before the first write: the call stopped before operation 0, nothing written', async () => {
+    const docId = await createTestDoc(env, wsId, 'DocGoneFirst')
+    const result = await runApplySpec(env, { docId, operations }, AbortSignal.abort())
+    expect(result.success).toBe(false)
+    expect(result.failedOpIndex).toBeUndefined()
+    expect(result.applied).toEqual([])
+    expect(result.message).toBe(
+      'The call stopped before operation 0 (add_table) finished: the client stopped waiting for ' +
+        'this call (it cancelled, timed out or disconnected). nothing to undo.'
+    )
+    expect(await tableIds(docId)).toEqual(['Table1'])
+  }, 60_000)
+
+  test('after the last write: the call stopped after its last operation, rolled back', async () => {
+    const docId = await createTestDoc(env, wsId, 'DocGoneLast')
+    const controller = new AbortController()
+    const real = DocHandle.prototype.stopBundle
+    const spy = spyOn(DocHandle.prototype, 'stopBundle').mockImplementation(async function (
+      this: DocHandle
+    ) {
+      await real.call(this)
+      controller.abort()
+    })
+    let result: Awaited<ReturnType<typeof runApplySpec>>
+    try {
+      result = await runApplySpec(env, { docId, operations }, controller.signal)
+    } finally {
+      spy.mockRestore()
+    }
+    expect(result.failedOpIndex).toBeUndefined()
+    expect(result.message).toMatch(
+      /^The call stopped after its last operation: the client stopped waiting .*\. Grist applied the rollback as action #\d+\./
+    )
+    expect(await tableIds(docId)).toEqual(['Table1'])
+  }, 60_000)
+})
+
+describe('mode:"undo" when history cannot show the token is unused', () => {
+  test('a token older than the document’s last 100 actions is refused', async () => {
+    const docId = await createTestDoc(env, wsId, 'DocUndoWindow')
+    await createTable(env, docId, 'Busy', intColumns('N'))
+    const [row] = (await addRecords(env, docId, 'Busy', [{ N: 0 }])) as [number]
     const applied = await runApplySpec(env, {
       docId,
       operations: [
-        { op: 'add_records', tableId: 'Twice', records: [{ N: 1 }, { N: 1 }] },
-        { op: 'update_where', tableId: 'Twice', where: { N: 1 }, set: { N: 2 } }
+        { op: 'update_records', tableId: 'Busy', updates: [{ id: row, fields: { N: 1 } }] }
       ]
     })
-    expect(applied.success).toBe(true)
-    const token = applied.undoToken as { actionNums: number[]; actionHashes: string[] }
-    expect(token.actionNums).toHaveLength(2)
+    const token = applied.undoToken as Token
+    await withDoc(env, docId, async (doc) => {
+      for (let n = 2; n <= 101; n++)
+        await doc.applyUserActions([['UpdateRecord', 'Busy', row, { N: n }]])
+    })
+    const history = await historyOf(docId)
+    expect(history.actions).toHaveLength(100)
+    expect(history.actions[0]?.actionNum).toBeGreaterThan(token.actionNums[0] as number)
 
-    const undone = await runApplySpec(env, { docId, mode: 'undo', undoToken: token })
-    expect(undone.undoResult?.reverted).toBe(true)
-    expect(await sql(docId, 'SELECT id FROM Twice')).toEqual([])
-
-    // The inverse of the update targets rows the first undo already removed.
-    await expect(runApplySpec(env, { docId, mode: 'undo', undoToken: token })).rejects.toThrow(
-      /Undo was refused, so this call reverted nothing: .*non-existent record.*already undone/
+    await expect(undo(docId, token)).rejects.toThrow(
+      `the token's last action (#${token.actionNums[0]}) is older than the document's last 100 actions`
     )
+    expect(await sql(docId, 'SELECT N FROM Busy')).toEqual([{ N: 101 }])
+  }, 90_000)
+
+  test('access rules that depend on row values censor the history, for the owner too: undo is refused, rollback is not affected', async () => {
+    const docId = await createTestDoc(env, wsId, 'DocUndoCensored')
+    await createTable(env, docId, 'Ledger', [...textColumns('Owner'), ...intColumns('N')])
+    const [row] = (await addRecords(env, docId, 'Ledger', [{ Owner: 'x', N: 1 }])) as [number]
+    await addAccessRule(docId, 'Ledger', "rec.Owner == 'nobody'", '-R')
+    expect(await historyOf(docId)).toEqual({ actions: [], censored: true })
+
+    const applied = await runApplySpec(env, {
+      docId,
+      operations: [
+        { op: 'update_records', tableId: 'Ledger', updates: [{ id: row, fields: { N: 2 } }] }
+      ]
+    })
+    await expect(undo(docId, applied.undoToken)).rejects.toThrow(
+      /^Undo was refused, so this call reverted nothing: Grist withholds this document's action history/
+    )
+    expect(await sql(docId, 'SELECT N FROM Ledger')).toEqual([{ N: 2 }])
+
+    // The in-call rollback runs on the same socket and needs no history.
+    const failed = await runApplySpec(env, {
+      docId,
+      operations: [
+        { op: 'add_table', tableId: 'Scratch', columns: [{ colId: 'N', type: 'Int' }] },
+        { op: 'update_records', tableId: 'Ledger', updates: [{ id: 99999, fields: { N: 3 } }] }
+      ]
+    })
+    expect(failed.reverted?.reverted).toBe(true)
+    expect(await tableIds(docId)).not.toContain('Scratch')
   }, 90_000)
 })
+
+describe('an undo or rollback that access rules stop entirely reverts nothing, and says so', () => {
+  let docId: string
+
+  beforeAll(async () => {
+    docId = await createTestDoc(env, wsId, 'DocUndoBlocked')
+    await createTable(env, docId, 'Locked', intColumns('N'))
+    await addAccessRule(docId, 'Locked', 'True', '-D') // nobody, the owner included, may delete
+  }, 60_000)
+
+  test('mode:"undo" of an add: success false, the token spent', async () => {
+    const applied = await runApplySpec(env, {
+      docId,
+      operations: [{ op: 'add_records', tableId: 'Locked', records: [{ N: 1 }] }]
+    })
+    const undone = await undo(docId, applied.undoToken)
+    expect(undone.success).toBe(false)
+    expect(undone.undoResult?.reverted).toBe(false)
+    expect(undone.message).toMatch(
+      /^Grist recorded the undo of 1 action\(s\) on \w+ as action #\d+ but stored no change, so nothing was reverted/
+    )
+    expect(await sql(docId, 'SELECT N FROM Locked')).toEqual([{ N: 1 }])
+    // Grist recorded it as an undo of the token, so a retry is refused with that case named.
+    await expect(undo(docId, applied.undoToken)).rejects.toThrow(
+      /already records an undo of this token \(one that may have reverted nothing/
+    )
+  }, 90_000)
+
+  test('the in-call rollback: reverted false, no undoToken, explicit operations named', async () => {
+    const result = await runApplySpec(env, {
+      docId,
+      operations: [
+        { op: 'add_records', tableId: 'Locked', records: [{ N: 2 }] },
+        { op: 'delete_where', tableId: 'Locked', where: { N: 2 } }
+      ]
+    })
+    expect(result.success).toBe(false)
+    expect(result.failedOpIndex).toBe(1)
+    expect(result.reverted).toEqual({
+      attempted: true,
+      reverted: false,
+      actionNum: expect.any(Number),
+      note: expect.stringMatching(/stored no change/)
+    })
+    expect(result.undoToken).toBeUndefined()
+    expect(result.message).toMatch(/Revert them all with explicit operations/)
+    expect(await sql(docId, 'SELECT N FROM Locked ORDER BY id')).toEqual([{ N: 1 }, { N: 2 }])
+  }, 90_000)
+})
+
+test('a rollback that access rules stop in part does not claim the document is back as it was', async () => {
+  const docId = await createTestDoc(env, wsId, 'DocRollbackPart')
+  await createTable(env, docId, 'NoDelete', intColumns('N'))
+  await createTable(env, docId, 'Free', intColumns('N'))
+  const [row] = (await addRecords(env, docId, 'Free', [{ N: 1 }])) as [number]
+  await addAccessRule(docId, 'NoDelete', 'True', '-D')
+
+  const result = await runApplySpec(env, {
+    docId,
+    operations: [
+      { op: 'add_records', tableId: 'NoDelete', records: [{ N: 7 }] },
+      { op: 'update_where', tableId: 'Free', where: { N: 1 }, set: { N: 2 } },
+      { op: 'update_records', tableId: 'Free', updates: [{ id: 99999, fields: { N: 3 } }] }
+    ]
+  })
+  expect(await sql(docId, 'SELECT id, N FROM Free')).toEqual([{ id: row, N: 1 }])
+  expect(await sql(docId, 'SELECT N FROM NoDelete')).toEqual([{ N: 7 }]) // the part Grist left
+  expect(result.reverted).toEqual({
+    attempted: true,
+    reverted: true,
+    actionNum: expect.any(Number),
+    note: `Grist applied the rollback as action #${result.reverted?.actionNum}. Access rules can stop part of an undo without an error, and Grist reports neither that nor the resulting values, so check the document before re-running`
+  })
+  expect(result.undoToken).toBeUndefined()
+}, 90_000)
 
 describe('mode:"validate" — where-ops on tables the spec itself creates', () => {
   let docId: string
@@ -514,7 +1154,7 @@ describe('mode:"validate" — where-ops on tables the spec itself creates', () =
   test('a where-op on an EXISTING table resolves real rows on the trunk and replays them', async () => {
     // The trunk table exists, so the filter is resolved for real (unlike the
     // spec-created case above) and the matched rows are what the fork replays.
-    await createTable(env, docId, 'Existing', [{ id: 'N', fields: { type: 'Int', label: 'N' } }])
+    await createTable(env, docId, 'Existing', intColumns('N'))
     await addRecords(env, docId, 'Existing', [{ N: 1 }, { N: 1 }, { N: 5 }])
     const result = await runApplySpec(env, {
       docId,

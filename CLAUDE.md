@@ -79,8 +79,20 @@ export const QUERY_TOOL = { name, title, description, annotations, purpose }
 index.ts registers each tool with `toolConfig(meta, input, output)` and wraps the core in
 `call(meta, ctx, run)`, which publishes the report as `structuredContent` + the same JSON as
 text, turns a throw into an `isError` result prefixed by the tool name, and attaches
-`ctx.mcpReq.signal` as `env.signal` for read-only tools only (a cancelled write would strand
-committed applies with no socket to roll them back on).
+`ctx.mcpReq.signal` as `env.signal` for read-only tools only (it drops the socket).
+`runApplySpec(env, params, signal)` takes the signal as its own parameter, and only apply mode
+reads it: an apply the client stops waiting for stops before its next write and is rolled back on
+its still-open socket. Undo mode and `grist_create_document` run to completion. `call()` writes an
+undelivered report or error to stderr. No write has a timeout, so one hung on an unresponsive
+Grist holds the process until a second SIGTERM or a SIGKILL, and either kills a write part-way.
+The undo token is single-use and must be exactly one bundle. `runUndo` checks both in the
+document's last 100 actions and refuses when the token's newest action is older than those or
+access rules hide the history. Not caught: a token cut or merged at a point older than the window
+(refusing it would refuse any token of more than 100 applies at birth), and an undo that lands
+between another undo's history read and its write. Refused though genuine, on a document with a
+volatile formula (`NOW`, `RAND`), because Grist can store its new value as an action even when it
+refuses the write: after a refused undo or rollback that action reads as an undo of the token, and
+after a denied operation whose rollback was refused it links to the token's last action.
 
 Cores are MCP-free (take `GristEnv`, return a plain JSON report) — tests call them
 directly; only index.ts speaks MCP. WS is THE doc lane (one socket per tool call via

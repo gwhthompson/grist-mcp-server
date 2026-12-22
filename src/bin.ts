@@ -37,14 +37,12 @@ const handle = serveStdio(createServer, {
   onerror: (err) => console.error(`${packageJson.name}: ${err.message}`)
 })
 
-// stdio lifecycle (spec): the client closes our stdin to shut us down, then
-// SIGTERM if we linger. Tear down on either and exit explicitly, so a stray
-// handle can never leave a zombie behind.
-const shutdown = () => {
-  handle.close().finally(() => process.exit(0))
+// No process.exit: the transport closes itself at the end of stdin and a signal
+// closes it here; either aborts the calls in flight, and the process exits by
+// itself once an apply has rolled back.
+for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+  process.once(signal, () => void handle.close())
 }
-process.stdin.once('end', shutdown)
-for (const signal of ['SIGINT', 'SIGTERM'] as const) process.once(signal, shutdown)
 
 // stderr only — stdout is the protocol channel.
 console.error(`${packageJson.name} ${packageJson.version} on stdio (${env.baseUrl})`)

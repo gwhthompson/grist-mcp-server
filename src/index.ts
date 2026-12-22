@@ -13,9 +13,8 @@
  *   clients that only read text. The SDK checks the report against the schema
  *   before it leaves — the schema and the report type are the same Zod object,
  *   so a mismatch is a compile error long before it is a runtime one.
- * - Cancellation (`notifications/cancelled`) is honoured for read-only tools
- *   only. A write abandoned mid-bundle would strand committed applies with no
- *   socket left to roll them back on, so writes run to completion and report.
+ * - Cancellation reaches read-only tools as `env.signal` and grist_apply_spec as
+ *   a parameter (env.ts says why).
  * - `instructions` tells the model how the five tools compose; it is sent once,
  *   at initialize (2025-era clients) or server/discover (2026-07-28), and is
  *   the only server-level prose the model sees.
@@ -77,11 +76,11 @@ Rules that save a round-trip:
 - Ids are case-sensitive Grist ids, not labels. A Ref column stores the target's numeric row id; write and filter by that id, never by displayed text.
 - For a risky or large spec, run grist_apply_spec with mode:"validate" first: it replays the spec on a throwaway fork and returns real formula errors with tracebacks without touching the document.
 - No tool deletes a document (that is done in the Grist UI or via the REST API), so do not create scratch documents to experiment in; mode:"validate" is the throwaway lane.
-- Every apply that commits returns an undoToken; pass it back with mode:"undo" to revert the whole spec in one call. A mid-spec failure is rolled back automatically and reported.
+- Every apply that commits returns an undoToken; pass it back with mode:"undo" to revert the whole spec in one call. A token is single-use, and only works while its last action is among the document's last 100 and access rules leave the history readable. A mid-spec failure is rolled back automatically and reported.
 - update_where / delete_where accept dryRun:true to count matches before writing; they refuse to touch more rows than maxRows.
 - Formatting lives in a column's widgetOptions (currency, dates, choice colours, widgets); modify_column MERGES over what is stored (null deletes a key). Conditional formatting is a column's "rules" (cell styles) or set_row_rules (whole rows). grist_get_schema with includeColumns shows what is stored before you change it.
 - Pages: widgets link by index (linkTo) and the link shape is inferred from the two tables (same table → detail card; a Ref either way; a groupBy widget selects its group). groupBy makes a summary widget; columns/sort/filters/chart configure a widget; set_page declares a page's complete widget set.
-- Read-only tool calls can be cancelled; writes always run to completion and report what happened.`
+- An apply that is cancelled or times out is rolled back; an undo and grist_create_document run to completion.`
 
 /**
  * A Grist-green "G" as an inline SVG — the only icon a stdio server can carry
@@ -156,28 +155,32 @@ function describeError(err: unknown): string {
  * `isError` text naming the tool and the failure. A report that says
  * `success: false` (an apply that failed and was rolled back) is also flagged
  * `isError` so the model treats it as one, with the full report still attached.
- * The request signal is attached for read-only tools only (see the header).
  */
 async function call(
   meta: ToolMeta,
   ctx: ServerContext,
   run: (env: GristEnv) => Promise<Record<string, unknown>>
 ): Promise<CallToolResult> {
+  const { signal } = ctx.mcpReq
+  const { readOnlyHint } = meta.annotations
+  const logUndelivered = (outcome: string) => {
+    if (!signal.aborted || readOnlyHint) return
+    process.stderr.write(
+      `${meta.name}: the client stopped waiting before this report was delivered: ${outcome}\n`
+    )
+  }
   try {
-    const env = meta.annotations.readOnlyHint
-      ? { ...getEnv(), signal: ctx.mcpReq.signal }
-      : getEnv()
-    const report = await run(env)
+    const report = await run(readOnlyHint ? { ...getEnv(), signal } : getEnv())
+    logUndelivered(JSON.stringify(report))
     return {
       content: [{ type: 'text', text: JSON.stringify(report, null, 2) }],
       structuredContent: report,
       ...(report.success === false ? { isError: true } : {})
     }
   } catch (err) {
-    return {
-      content: [{ type: 'text', text: `${meta.name} failed: ${describeError(err)}` }],
-      isError: true
-    }
+    const text = `${meta.name} failed: ${describeError(err)}`
+    logUndelivered(text)
+    return { content: [{ type: 'text', text }], isError: true }
   }
 }
 
@@ -227,7 +230,8 @@ export function createServer(): McpServer {
       validatedBy(ApplySpecSchema, ApplySpecValidator),
       ApplySpecOutputSchema
     ),
-    (params, ctx) => call(APPLY_SPEC_TOOL, ctx, (env) => runApplySpec(env, params))
+    (params, ctx) =>
+      call(APPLY_SPEC_TOOL, ctx, (env) => runApplySpec(env, params, ctx.mcpReq.signal))
   )
 
   return server

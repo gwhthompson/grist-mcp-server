@@ -10,11 +10,13 @@
  *    spec rides one bundle, its applies chain into a single undo unit: the
  *    returned undoToken reverts the lot in one call, and a mid-spec failure is
  *    rolled back the same way — one applyUserActionsById(nums, hashes, true)
- *    (probe A3, .claude/research/v6-probe-results.md).
+ *    (probe A3, .claude/research/v6-probe-results.md). So is a call the client
+ *    stops waiting for.
  *  - validate: compile the same operations and replay them on a throwaway fork
  *    (validate.ts) — real engine, real formula errors with Python tracebacks,
  *    and nothing written to the real document.
- *  - undo: one applyUserActionsById from a prior apply's undoToken.
+ *  - undo: one applyUserActionsById from a prior apply's undoToken, once the
+ *    document's recent history shows no undo of that token.
  *
  * Structure worth knowing before editing:
  *
@@ -49,6 +51,8 @@ import { validateActions } from '../validate.js'
 import {
   type ApplyResult,
   type DocHandle,
+  OVERLAPPED,
+  type RecentHistory,
   type TableDataAction,
   type UserAction,
   WsConnection,
@@ -646,7 +650,9 @@ export const ApplySpecSchema = z.strictObject({
     })
     .describe(
       'Returned by a prior apply. Required when mode is undo. Inverse replay of the bundled actions, ' +
-        'not a DB rollback.'
+        'not a DB rollback. Single-use: the undo is refused once history records an undo of the ' +
+        'token, and also when the token’s last action is older than the document’s last 100 or ' +
+        'access rules hide the history, because then that cannot be checked.'
     )
     .optional()
 })
@@ -692,8 +698,8 @@ const AppliedStepSchema = z.object({
   actionHash: z.string().nullable(),
   summary: z.string(),
   // `isModification` from the apply envelope: false ⇒ the engine stored nothing (e.g. an update whose
-  // submitted values already matched). Emitted ONLY when this op was alone in its batch — otherwise
-  // the flag belongs to the batch, not to this op, and reporting it would be a guess.
+  // submitted values already matched). true is emitted ONLY when this op was alone in its batch —
+  // otherwise it belongs to the batch, not to this op, and reporting it would be a guess.
   modified: z.boolean().optional(),
   // Upsert only: input records the engine resolved to NO write (recordIds[i] === []),
   // i.e. multi-match under onMany:none, or onMissing/onMatch:skip. Derived from the
@@ -737,22 +743,30 @@ const FormulaErrorSchema = z.object({
 
 /** The report shape — declared as the tool's outputSchema, so it is also the type the core returns. */
 export const ApplySpecOutputSchema = z.object({
-  success: z.boolean().describe('false when an apply failed mid-spec (see partial/reverted).'),
+  success: z
+    .boolean()
+    .describe(
+      'false when an apply failed mid-spec (see partial/reverted) or an undo reverted nothing.'
+    ),
   mode: z.enum(['apply', 'validate', 'undo']),
   docId: z.string(),
   applied: z
     .array(AppliedStepSchema)
     .optional()
     .describe(
-      'apply mode: one step per operation that ran, in spec order, with engine-resolved ids.'
+      'apply mode: the steps that finished, in the order they committed, with engine-resolved ' +
+        'ids. The operation at failedOpIndex is listed too when its main write committed and a ' +
+        'follow-up write (rules, trigger settings, a reverse column) failed. When it is not listed, ' +
+        'some of its writes may still have committed; the rollback and the undoToken cover those too.'
     ),
   undoToken: z
     .object({ actionNums: z.array(z.number()), actionHashes: z.array(z.string()) })
     .optional()
     .describe(
-      'apply mode: pass back verbatim with mode:"undo" to revert every operation in one call. ' +
-        'Absent when nothing was committed (dry runs and no-ops only). Also returned after a ' +
-        'failed rollback, so the committed part can still be reverted.'
+      'apply mode: pass back verbatim with mode:"undo" to revert every operation in one call; ' +
+        'single-use. Absent when Grist reports no change (dry runs, no matches, values already ' +
+        'current); it reports one for a remove_records of rows already gone, so that gets a token. ' +
+        'Also returned when Grist refused the rollback, so the committed part can still be reverted.'
     ),
   partial: z
     .boolean()
@@ -763,9 +777,18 @@ export const ApplySpecOutputSchema = z.object({
     .optional()
     .describe('apply mode, on failure: the operation that failed.'),
   reverted: z
-    .object({ attempted: z.boolean(), reverted: z.boolean(), note: z.string() })
+    .object({
+      attempted: z.boolean(),
+      reverted: z.boolean(),
+      actionNum: z.number().optional(),
+      note: z.string()
+    })
     .optional()
-    .describe('apply mode, on failure: what the automatic compensating rollback did.'),
+    .describe(
+      'apply mode, on failure: what the automatic compensating rollback did. reverted is true when ' +
+        'Grist applied it and stored a change, as history action actionNum; Grist does not report ' +
+        'the resulting values, and access rules can stop part of a rollback without an error.'
+    ),
   validation: z
     .object({
       ok: z.boolean(),
@@ -782,9 +805,17 @@ export const ApplySpecOutputSchema = z.object({
         'traceback. The real document was not touched.'
     ),
   undoResult: z
-    .object({ reverted: z.boolean(), undoSemantics: z.string(), warning: z.string() })
+    .object({
+      reverted: z.boolean(),
+      actionNum: z.number(),
+      undoSemantics: z.string(),
+      warning: z.string()
+    })
     .optional()
-    .describe('undo mode: confirmation plus the caveats of inverse replay.'),
+    .describe(
+      'undo mode: the history action Grist recorded the undo as; reverted is false when it stored ' +
+        'no change. Plus the caveats of inverse replay.'
+    ),
   atomicityNote: z.string().optional(),
   message: z.string().describe('Human-readable summary of what happened.')
 })
@@ -1297,25 +1328,26 @@ async function wireColumn(
   tableId: string,
   colId: string,
   spec: ColumnDefSpec
-): Promise<AppliedStep[]> {
+): Promise<void> {
   const type = spec.type ?? session.schema.get(tableId)?.get(colId)?.type
-  const steps: AppliedStep[] = []
+  const { applied } = session
   if (spec.description !== undefined && op !== 'modify_column') {
     const before = session.recorded.length
     await applyOrFail(session, opIndex, op, [
       ['ModifyColumn', tableId, colId, { description: spec.description }]
     ])
-    steps.push(wiringStep(session, before, opIndex, op, `Set description on ${tableId}.${colId}`))
+    applied.push(wiringStep(session, before, opIndex, op, `Set description on ${tableId}.${colId}`))
   }
   if (spec.visibleCol !== undefined)
-    steps.push(await wireDisplay(session, opIndex, op, tableId, colId, type ?? '', spec.visibleCol))
+    applied.push(
+      await wireDisplay(session, opIndex, op, tableId, colId, type ?? '', spec.visibleCol)
+    )
   if (spec.rules !== undefined)
-    steps.push(await wireRules(session, opIndex, op, tableId, colId, spec.rules))
+    applied.push(await wireRules(session, opIndex, op, tableId, colId, spec.rules))
   if (spec.recalcWhen !== undefined || spec.recalcDeps !== undefined)
-    steps.push(await wireRecalc(session, opIndex, op, tableId, colId, spec))
+    applied.push(await wireRecalc(session, opIndex, op, tableId, colId, spec))
   if (spec.reverseCol !== undefined)
-    steps.push(await wireReverse(session, opIndex, op, tableId, colId, type, spec.reverseCol))
-  return steps
+    applied.push(await wireReverse(session, opIndex, op, tableId, colId, type, spec.reverseCol))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1368,7 +1400,7 @@ function summarizeUpsert(
 /**
  * Describe one compiled operation from the engine's own answer. `rets` are this op's retValues
  * (compile.ts keeps opIndexes parallel to actions, which is how they are recovered); `solo` says the
- * op was alone in its batch, which is the only case where the batch's isModification describes it.
+ * op was alone in its batch, the only case where a true isModification describes it.
  *
  * biome-ignore lint/complexity/noExcessiveCognitiveComplexity: a flat exhaustive switch over the op
  * union is the intended dispatch; splitting it per-op would scatter one readable table of summaries.
@@ -1380,7 +1412,13 @@ function describeOp(
   rets: unknown[],
   solo: boolean
 ): AppliedStep {
-  const base = { opIndex, op: op.op, actionNum: result.actionNum, actionHash: result.actionHash }
+  const base = {
+    opIndex,
+    op: op.op,
+    actionNum: result.actionNum,
+    actionHash: result.actionHash,
+    ...(result.isModification ? {} : { modified: false })
+  }
   switch (op.op) {
     case 'add_table': {
       // The engine collision-suffixes a duplicate table name (People → People2) and reports the
@@ -1440,16 +1478,15 @@ function describeOp(
       // BulkUpdateRecord returns null per action — the engine reports no count. The only wire signal
       // is isModification: false ⇒ every submitted value already matched. A missing rowId would have
       // hard-errored, so a success here means real rows.
-      return solo && !result.isModification
+      return result.isModification
         ? {
-            ...base,
-            summary: `update_records ${op.tableId}: 0 cells changed — submitted values already current for all ${op.updates.length} row(s)`,
-            modified: false
-          }
-        : {
             ...base,
             summary: `Updated ${op.updates.length} record(s) in ${op.tableId}`,
             ...(solo ? { modified: true } : {})
+          }
+        : {
+            ...base,
+            summary: `update_records ${op.tableId}: 0 cells changed, submitted values already current for all ${op.updates.length} row(s)`
           }
     case 'remove_records':
       // BulkRemoveRecord returns null AND silently tolerates already-absent ids, so the engine does
@@ -1501,6 +1538,7 @@ function pagesSummary(op: PagesSpecOp, result: PagesOpResult): string {
 interface RecordedApply {
   actionNum: number
   actionHash: string
+  isModification: boolean
 }
 
 interface ApplySession {
@@ -1511,6 +1549,7 @@ interface ApplySession {
   apply: (actions: UserAction[]) => Promise<ApplyResult>
   /** Undo entries, oldest-first, across compiled batches AND pages ops. */
   recorded: RecordedApply[]
+  applied: AppliedStep[]
   /** The doc schema, projected forward as the spec's own schema ops are applied. */
   schema: DocSchema
 }
@@ -1538,7 +1577,7 @@ async function applyBatch(
   batch: CompiledBatch,
   ops: PlainSpecOp[],
   indexes: number[]
-): Promise<AppliedStep[]> {
+): Promise<void> {
   const locals = opsInBatch(batch)
   const firstLocal = locals[0] as number
   const result = await applyOrFail(
@@ -1548,19 +1587,21 @@ async function applyBatch(
     batch.actions
   )
 
-  const steps: AppliedStep[] = []
-  for (const local of locals) {
-    const op = ops[local] as PlainSpecOp
-    const opIndex = indexes[local] as number
-    const rets = result.retValues.filter((_, k) => batch.opIndexes[k] === local)
-    steps.push(describeOp(op, opIndex, result, rets, locals.length === 1))
-    // Display, rules, trigger and reverse wiring run AFTER the column exists — every one of
-    // them needs an id the engine only hands out on the write.
+  const perOp = locals.map((local) => ({
+    op: ops[local] as PlainSpecOp,
+    opIndex: indexes[local] as number,
+    rets: result.retValues.filter((_, k) => batch.opIndexes[k] === local)
+  }))
+  for (const { op, opIndex, rets } of perOp) {
+    session.applied.push(describeOp(op, opIndex, result, rets, locals.length === 1))
+  }
+  // Display, rules, trigger and reverse wiring run AFTER the column exists — every one of
+  // them needs an id the engine only hands out on the write.
+  for (const { op, opIndex, rets } of perOp) {
     for (const w of columnWirings(op, rets)) {
-      steps.push(...(await wireColumn(session, opIndex, op.op, w.tableId, w.colId, w.spec)))
+      await wireColumn(session, opIndex, op.op, w.tableId, w.colId, w.spec)
     }
   }
-  return steps
 }
 
 /**
@@ -1572,12 +1613,10 @@ async function runSegment(
   session: ApplySession,
   ops: PlainSpecOp[],
   indexes: number[]
-): Promise<AppliedStep[]> {
+): Promise<void> {
   const batches = compileSegment(ops, indexes, session.schema)
-  const steps: AppliedStep[] = []
-  for (const batch of batches) steps.push(...(await applyBatch(session, batch, ops, indexes)))
+  for (const batch of batches) await applyBatch(session, batch, ops, indexes)
   session.schema = buildDocSchema(await liveMeta(session.doc))
-  return steps
 }
 
 /** set_row_rules — table-scoped, engine-state op (needs the raw section), so it breaks a segment. */
@@ -1696,16 +1735,12 @@ async function runPagesOp(
  * Walk the spec. Compilable ops accumulate into a segment that flushes when a pages or where op
  * needs the engine state they produce — both read the document, so neither can be compiled ahead.
  */
-async function walkSpec(
-  session: ApplySession,
-  operations: SpecOperation[],
-  applied: AppliedStep[]
-): Promise<void> {
+async function walkSpec(session: ApplySession, operations: SpecOperation[]): Promise<void> {
   let pending: PlainSpecOp[] = []
   let indexes: number[] = []
   const flush = async () => {
     if (pending.length === 0) return
-    applied.push(...(await runSegment(session, pending, indexes)))
+    await runSegment(session, pending, indexes)
     pending = []
     indexes = []
   }
@@ -1713,13 +1748,13 @@ async function walkSpec(
   for (const [i, op] of operations.entries()) {
     if (isPagesOp(op)) {
       await flush()
-      applied.push(await runPagesOp(session, op, i))
+      session.applied.push(await runPagesOp(session, op, i))
     } else if (isWhereOp(op)) {
       await flush()
-      applied.push(await runWhereOp(session, op, i))
+      session.applied.push(await runWhereOp(session, op, i))
     } else if (isRowRulesOp(op)) {
       await flush()
-      applied.push(await runRowRulesOp(session, op, i))
+      session.applied.push(await runRowRulesOp(session, op, i))
     } else {
       pending.push(op)
       indexes.push(i)
@@ -1728,31 +1763,45 @@ async function walkSpec(
   await flush()
 }
 
-/** The bundle must be closed on every path; its failure never masks the failure that caused it. */
-async function stopBundleQuietly(doc: DocHandle): Promise<void> {
-  try {
-    await doc.stopBundle()
-  } catch {
-    // the bundle dies with the socket anyway
+type UndoToken = NonNullable<ApplySpecOutput['undoToken']>
+
+/**
+ * What undoes the recorded applies, or undefined when none of them changed anything. Grist numbers
+ * an apply that changes nothing and links the next one to it, so beside a real change it stays in.
+ */
+function undoTokenOf(recorded: RecordedApply[]): UndoToken | undefined {
+  if (!recorded.some((r) => r.isModification)) return undefined
+  return {
+    actionNums: recorded.map((r) => r.actionNum),
+    actionHashes: recorded.map((r) => r.actionHash)
   }
+}
+
+const UNCONFIRMED =
+  'Access rules can stop part of an undo without an error, and Grist reports neither that nor the ' +
+  'resulting values'
+
+function undoOutcome(what: string, { isModification, actionNum }: ApplyResult): string {
+  return isModification
+    ? `Grist applied the ${what} as action #${actionNum}. ${UNCONFIRMED}, so check the document`
+    : `Grist recorded the ${what} as action #${actionNum} but stored no change, so nothing was ` +
+        'reverted (access rules can stop an undo without an error, and an apply that only removed ' +
+        'rows already gone leaves nothing to revert)'
 }
 
 /** One call undoes every recorded apply, as a single new history action (probe A3). */
 async function compensatingRollback(
   doc: DocHandle,
-  recorded: RecordedApply[]
-): Promise<{ attempted: boolean; reverted: boolean; note: string }> {
-  if (recorded.length === 0) return { attempted: false, reverted: false, note: 'nothing to undo' }
+  token: UndoToken | undefined
+): Promise<NonNullable<ApplySpecOutput['reverted']>> {
+  if (!token) return { attempted: false, reverted: false, note: 'nothing to undo' }
   try {
-    await doc.applyUserActionsById(
-      recorded.map((r) => r.actionNum),
-      recorded.map((r) => r.actionHash),
-      true
-    )
+    const undo = await doc.applyUserActionsById(token.actionNums, token.actionHashes, true)
     return {
       attempted: true,
-      reverted: true,
-      note: `reverted ${recorded.length} committed apply(ies) in one action`
+      reverted: undo.isModification,
+      actionNum: undo.actionNum,
+      note: undoOutcome('rollback', undo) + (undo.isModification ? ' before re-running' : '')
     }
   } catch (err) {
     return {
@@ -1763,27 +1812,19 @@ async function compensatingRollback(
   }
 }
 
-/** The undoToken for what the recorder saw, oldest-first. */
-function undoTokenOf(recorded: RecordedApply[]): NonNullable<ApplySpecOutput['undoToken']> {
-  return {
-    actionNums: recorded.map((r) => r.actionNum),
-    actionHashes: recorded.map((r) => r.actionHash)
-  }
-}
-
 /**
  * Assemble the success result. Separates committed changes, dryRun previews (explicitly tagged),
- * genuine 0-match no-ops, and skipped upsert records into an honest message. A spec that committed
- * nothing (all dry runs, 0-row no-ops, a faithful set_page re-declaration) gets NO undoToken and no
+ * genuine 0-match no-ops, and skipped upsert records into an honest message. A spec that changed
+ * nothing (all dry runs, no-ops, a faithful set_page re-declaration) gets NO undoToken and no
  * bundle note: an empty token is a promise of an undo that does not exist.
  */
 function applySuccess(
   docId: string,
   applied: AppliedStep[],
-  recorded: RecordedApply[],
-  note = ''
+  token: UndoToken | undefined,
+  note: string
 ): ApplySpecOutput {
-  const committed = applied.filter((s) => s.actionNum >= 0)
+  const committed = token ? applied.filter((s) => s.actionNum >= 0 && s.modified !== false) : []
   const previewed = applied.filter((s) => s.dryRun === true)
   const noOps = applied.length - committed.length - previewed.length
   const skipped = applied.reduce((n, s) => n + (s.skipped ?? 0), 0)
@@ -1793,81 +1834,105 @@ function applySuccess(
       : '') +
     (noOps > 0 ? `; ${noOps} op(s) changed nothing (0 rows matched, or already current)` : '') +
     (skipped > 0 ? `; ${skipped} upsert record(s) skipped (no write)` : '')
-  const undoHint =
-    recorded.length > 0
-      ? ' Pass the undoToken back with mode:"undo" to revert the whole spec.'
-      : ' Nothing was committed, so there is nothing to undo and no undoToken.'
+  const undoHint = token
+    ? ' Pass the undoToken back with mode:"undo" to revert the whole spec.'
+    : ' Nothing changed, so there is nothing to undo and no undoToken.'
   return {
     success: true,
     mode: 'apply',
     docId,
     applied,
-    ...(recorded.length > 0
-      ? { undoToken: undoTokenOf(recorded), atomicityNote: BUNDLE_NOTE }
-      : {}),
-    message: `Applied ${committed.length} committed change(s) to ${docId}${caveats}.${note}${undoHint}`
+    ...(token ? { undoToken: token, atomicityNote: BUNDLE_NOTE } : {}),
+    message: `Committed ${committed.length} operation(s) to ${docId}${caveats}.${note}${undoHint}`
   }
 }
 
 /**
- * Assemble the failure result, after the compensating rollback has run. `walked` says every
- * operation had committed before the throw (the Table1 drop or the bundle close failed), which
- * the message spells out. Rollback failed with committed applies on the doc: hand back the
- * undoToken so the caller can retry the revert with mode:"undo" — discarding it would strand the
- * partial changes with no path back through the tool, and a re-run would apply them twice.
+ * Assemble the failure result, after the compensating rollback has run. `walked`: every operation
+ * had committed before the throw (the Table1 drop or the bundle close failed). `clientGone`: no
+ * operation failed, the call stopped at a write the client no longer awaited. A refused rollback
+ * hands the undoToken back, the one way left to revert what committed; a rollback Grist recorded
+ * without a change has spent the token.
  */
 function applyFailure(
   docId: string,
   applied: AppliedStep[],
-  recorded: RecordedApply[],
+  token: UndoToken | undefined,
   failure: OpFailure,
   reverted: NonNullable<ApplySpecOutput['reverted']>,
-  walked: boolean
+  { walked, clientGone }: { walked: boolean; clientGone: boolean }
 ): ApplySpecOutput {
-  const where =
-    failure.opIndex >= 0
-      ? `Operation ${failure.opIndex} (${failure.opName})`
-      : `The spec${walked ? ' (every operation had committed)' : ''}`
-  const stranded = recorded.length > 0 && !reverted.reverted
-  const detail = failure.detail.endsWith('.') ? failure.detail : `${failure.detail}.`
+  const named = failure.opIndex >= 0
+  const operation = `${failure.opIndex} (${failure.opName})`
+  const failed = named
+    ? `Operation ${operation}`
+    : `The spec${walked ? ' (every operation had committed)' : ''}`
+  const stopped = named ? `before operation ${operation} finished` : 'after its last operation'
+  const cause = clientGone
+    ? `The call stopped ${stopped}: ${CLIENT_GONE}`
+    : `${failed} failed: ${failure.detail}`
+  const stranded = token !== undefined && !reverted.reverted
+  const retryable = stranded && reverted.actionNum === undefined
+  const remedy = retryable
+    ? 'Pass the undoToken back with mode:"undo" to revert them all'
+    : 'Revert them all with explicit operations (grist_query shows the current values)'
   return {
     success: false,
     mode: 'apply',
     docId,
     applied,
-    partial: recorded.length > 0,
-    ...(failure.opIndex >= 0 ? { failedOpIndex: failure.opIndex } : {}),
-    ...(stranded ? { undoToken: undoTokenOf(recorded) } : {}),
+    partial: token !== undefined,
+    ...(named && !clientGone ? { failedOpIndex: failure.opIndex } : {}),
+    ...(retryable ? { undoToken: token } : {}),
     reverted,
     atomicityNote: BUNDLE_NOTE,
     message:
-      `${where} failed: ${detail} ${reverted.note}.` +
+      `${cause}${cause.endsWith('.') ? '' : '.'} ${reverted.note}.` +
       (stranded
-        ? ' The committed applies are still on the doc — do NOT re-run the spec (it would apply twice); pass the undoToken back with mode:"undo" to revert them, or continue from the current state.'
+        ? ' Any change the committed applies made is still on the doc; do NOT re-run the spec (it would ' +
+          'apply twice). `applied` may not list every write of an operation that stopped part-way. ' +
+          `${remedy}, or continue from the current state.`
         : '')
   }
 }
 
+const CLIENT_GONE =
+  'the client stopped waiting for this call (it cancelled, timed out or disconnected)'
+
 async function runApply(
   env: GristEnv,
   docId: string,
-  operations: SpecOperation[]
+  operations: SpecOperation[],
+  signal: AbortSignal | undefined
 ): Promise<ApplySpecOutput> {
   const conn = await WsConnection.connect(env)
   try {
     const doc = await conn.openDoc(docId)
     const recorded: RecordedApply[] = []
+    const applied: AppliedStep[] = []
+    let clientGone = false
+    const stopIfClientGone = () => {
+      if (!signal?.aborted) return
+      clientGone = true
+      throw new Error(CLIENT_GONE)
+    }
     const session: ApplySession = {
       env,
       docId,
       doc,
       recorded,
+      applied,
       schema: buildDocSchema(doc.meta),
       apply: async (actions) => {
+        stopIfClientGone()
         const result = await doc.applyUserActions(actions)
+        const { actionNum, actionHash, isModification } = result
         // An apply with no hash cannot be undone by id, so it never enters the token.
-        if (result.actionHash !== null) {
-          recorded.push({ actionNum: result.actionNum, actionHash: result.actionHash })
+        if (actionHash !== null) recorded.push({ actionNum, actionHash, isModification })
+        if (result.resultLost) {
+          throw new Error(
+            `another undo on this document overlapped this write, so Grist stored it as action #${actionNum} but returned an error in place of its result`
+          )
         }
         return result
       }
@@ -1881,16 +1946,16 @@ async function runApply(
     const dropTable1 = wantsTable1Drop(operations) && (await pristineTable1(doc))
 
     await doc.startBundle()
-    const applied: AppliedStep[] = []
     let note = ''
     let walked = false
     // Everything that can throw after the first commit lives inside this try — the
     // Table1 drop and stopBundle included. A throw that escaped it (a socket drop
     // at stopBundle is the reachable one) would reach the caller as a bare error,
     // losing the `applied` steps and the undoToken of a spec that has FULLY
-    // committed; a retry would then double-apply it.
+    // committed; a retry would then double-apply it. A client that stopped waiting
+    // takes the same path.
     try {
-      await walkSpec(session, operations, applied)
+      await walkSpec(session, operations)
       walked = true
       // Through the recorder + inside the bundle, so the undoToken reverts it
       // with everything else. Its own apply, never injected into a compiled
@@ -1905,14 +1970,16 @@ async function runApply(
         }
       }
       await doc.stopBundle()
+      stopIfClientGone()
     } catch (err) {
-      await stopBundleQuietly(doc)
+      await doc.stopBundle().catch(() => undefined)
       const failure =
         err instanceof OpFailure ? err : new OpFailure(-1, 'spec', (err as Error).message)
-      const reverted = await compensatingRollback(doc, recorded)
-      return applyFailure(docId, applied, recorded, failure, reverted, walked)
+      const token = undoTokenOf(recorded)
+      const reverted = await compensatingRollback(doc, token)
+      return applyFailure(docId, applied, token, failure, reverted, { walked, clientGone })
     }
-    return applySuccess(docId, applied, recorded, note)
+    return applySuccess(docId, applied, undoTokenOf(recorded), note)
   } finally {
     conn.close()
   }
@@ -2111,50 +2178,114 @@ function validationCaveats(plan: ValidationPlan): string {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /** The engine asserts an inverse action trips when its target is already gone (or already back). */
-const ALREADY_REVERTED_RE = /non-existent record|already exists|doesn't exist|not in table|KeyError/
+const ALREADY_REVERTED_RE =
+  /non-existent record|existing record|already exists|doesn't exist|not in table|KeyError/
+
+const REFUSED = 'Undo was refused, so this call reverted nothing:'
+
+const SECOND_UNDO_HARM =
+  'A second undo of one token writes its old values over any later edit and deletes rows that ' +
+  'have since taken its row ids. If the changes are still on the document, revert them with ' +
+  'explicit operations instead; grist_query shows the current values.'
+
+/** Why recent history does not show the token to be one whole apply that was never undone, or null. */
+function undoRefusal(
+  { actions, censored }: RecentHistory,
+  actionNums: number[],
+  newest: number
+): string | null {
+  if (censored) {
+    return (
+      "Grist withholds this document's action history from this API key's user, because access " +
+      'rules limit what that user can read (any read rule that depends on row values does, for ' +
+      'owners too), so the tool cannot check that this token has not been undone already. ' +
+      SECOND_UNDO_HARM
+    )
+  }
+  if (newest < (actions[0]?.actionNum ?? Number.POSITIVE_INFINITY)) {
+    return (
+      `the token's last action (#${newest}) is older than the document's last 100 actions, the ` +
+      'most Grist reports, so the tool cannot check that this token has not been undone already. ' +
+      SECOND_UNDO_HARM
+    )
+  }
+  const mismatch = actions.find(({ actionNum, linkId }) => {
+    const at = actionNums.lastIndexOf(actionNum)
+    return at < 0 ? linkId === newest : linkId !== (actionNums[at - 1] ?? 0)
+  })
+  if (mismatch) {
+    return (
+      "the token's actions are not exactly those of one apply (the document's history differs at " +
+      `action #${mismatch.actionNum}), so the token was cut, merged, reordered or edited. Pass ` +
+      'back one undoToken per call, exactly as its apply returned it.'
+    )
+  }
+  const priorUndo = actions.find((a) => a.isUndo && actionNums.includes(a.otherId))
+  if (priorUndo) {
+    return (
+      `action #${priorUndo.actionNum} already records an undo of this token (one that may have ` +
+      'reverted nothing: access rules can stop an undo without an error, and when Grist refuses an ' +
+      'undo it can still record the new value of a volatile formula such as NOW or RAND as one). ' +
+      SECOND_UNDO_HARM
+    )
+  }
+  return null
+}
 
 async function runUndo(
   env: GristEnv,
   docId: string,
-  token: { actionNums: number[]; actionHashes: string[] }
+  { actionNums, actionHashes }: UndoToken
 ): Promise<ApplySpecOutput> {
-  if (token.actionNums.length !== token.actionHashes.length) {
+  if (actionNums.length !== actionHashes.length) {
     throw new Error(
-      `undoToken actionNums (${token.actionNums.length}) and actionHashes (${token.actionHashes.length}) must be the same length and order.`
+      `undoToken actionNums (${actionNums.length}) and actionHashes (${actionHashes.length}) must be the same length and order.`
     )
   }
-  if (token.actionNums.length === 0) throw new Error('undoToken is empty — nothing to undo.')
-  try {
-    await withDoc(env, docId, (doc) =>
-      doc.applyUserActionsById(token.actionNums, token.actionHashes, true)
-    )
-  } catch (err) {
-    // A token undone twice, or undone after its rows/tables were removed by hand, hits the
-    // engine's own consistency asserts (live shapes: "docactions.[Bulk]UpdateRecord for
-    // non-existent record #5", "Table Table1 already exists", "KeyError 'U'"). Everything
-    // else — the hash-mismatch refusal above all — propagates as the engine said it.
-    const message = (err as Error).message
-    if (!ALREADY_REVERTED_RE.test(message)) throw err
-    throw new Error(
-      `Undo was refused, so this call reverted nothing: ${message}. Either the token was already ` +
-        'undone, or a row or table it touches changed since the apply, in which case its changes ' +
-        'are still on the document; check with grist_query / grist_get_schema and revert them ' +
-        'with explicit operations.'
-    )
-  }
+  const newest = actionNums.at(-1)
+  if (newest === undefined) throw new Error('undoToken is empty, so there is nothing to undo.')
+  const undo = await withDoc(env, docId, async (doc) => {
+    const refusal = undoRefusal(await doc.recentHistory(), actionNums, newest)
+    if (refusal) throw new Error(`${REFUSED} ${refusal}`)
+    try {
+      return await doc.applyUserActionsById(actionNums, actionHashes, true)
+    } catch (err) {
+      const message = (err as Error).message
+      if (message === OVERLAPPED) {
+        throw new Error(
+          `${REFUSED} ${message}. Retry the undo with the same token; on a document with a ` +
+            'volatile formula such as NOW or RAND the retry can be refused as already undone.'
+        )
+      }
+      if (!ALREADY_REVERTED_RE.test(message)) throw err
+      throw new Error(
+        `${REFUSED} ${message}. Either an earlier undo of this token is not recorded against it ` +
+          '(made by an older version of this server or by another client), or a row or table it ' +
+          'touches changed since the apply, in which case its changes are still on the document; ' +
+          'check with grist_query / grist_get_schema and revert them with explicit operations.'
+      )
+    }
+  })
   return {
-    success: true,
+    success: undo.isModification,
     mode: 'undo',
     docId,
     undoResult: {
-      reverted: true,
+      reverted: undo.isModification,
+      actionNum: undo.actionNum,
       undoSemantics: 'bundled-inverse-replay',
       warning:
-        'Undo replays inverse actions as one history action — it is not a transaction. Rows/columns it ' +
-        'recreated lose any edits made after the original apply, and already-deleted rows are skipped. ' +
-        'Pass actionNums oldest-first, verbatim; the engine verifies every hash.'
+        'Undo replays the inverse of each action as one new history action; it is not a ' +
+        'transaction. Each cell the token wrote goes back to its value before the apply, over any ' +
+        'later edit by anyone; rows the apply added are removed with their later edits, and rows ' +
+        `already removed are skipped. ${UNCONFIRMED}.`
     },
-    message: `Undid ${token.actionNums.length} action(s) on ${docId} in one call.`
+    message:
+      `${undoOutcome(`undo of ${actionNums.length} action(s) on ${docId}`, undo)}. ` +
+      (undo.isModification
+        ? 'The token is now spent.'
+        : 'The token is now spent; check with grist_query, and revert any change still on the ' +
+          'document with explicit operations.')
   }
 }
 
@@ -2183,7 +2314,8 @@ function operationsArray(
 
 export async function runApplySpec(
   env: GristEnv,
-  params: ApplySpecParams
+  params: ApplySpecParams,
+  signal?: AbortSignal
 ): Promise<ApplySpecOutput> {
   const { docId, mode = 'apply', undoToken } = params
   const operations = operationsArray(params.operations)
@@ -2210,7 +2342,7 @@ export async function runApplySpec(
 
   return mode === 'validate'
     ? runValidate(env, docId, operations)
-    : runApply(env, docId, operations)
+    : runApply(env, docId, operations, signal)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2227,8 +2359,9 @@ export const APPLY_SPEC_TOOL = {
     'conditional update/delete, table row rules (set_row_rules), and pages: create_page/set_page/remove_page with ' +
     'grid/card/card_list/form/chart/custom widgets, summary (groupBy) widgets, cursor links, per-widget columns, ' +
     'sort, filters, layout and page position. mode:"validate" dry-runs on a throwaway fork and returns real ' +
-    'formula-error tracebacks without touching the doc. mode:"undo" reverts a prior apply via its undoToken. ' +
-    'Readable Ref displays via visibleCol are wired automatically.',
+    'formula-error tracebacks without touching the doc. mode:"undo" reverts a prior apply via its undoToken, ' +
+    'once. An apply the client cancels, times out on or disconnects from before it reports is rolled back, so ' +
+    'split a load that could outlast the client’s timeout. Readable Ref displays via visibleCol are wired automatically.',
   purpose:
     'The write/validate primitive: declarative spec → bundled applies, engine-validated, reversible',
   annotations: {

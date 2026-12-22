@@ -77,6 +77,10 @@ export function textColumns(...colIds: string[]) {
   return colIds.map((id) => ({ id, fields: { type: 'Text', label: id } }))
 }
 
+export function intColumns(...colIds: string[]) {
+  return colIds.map((id) => ({ id, fields: { type: 'Int', label: id } }))
+}
+
 /** Fixture rows over the REST records endpoint. Returns the new row ids, in order. */
 export async function addRecords(
   env: GristEnv,

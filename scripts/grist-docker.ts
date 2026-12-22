@@ -5,7 +5,7 @@
  * Provides a clean class-based API with proper cleanup handling.
  */
 
-import { execFile, execFileSync, type ExecFileException } from 'node:child_process'
+import { execFile, execFileSync } from 'node:child_process'
 import { promisify } from 'node:util'
 
 const execFileAsync = promisify(execFile)
@@ -210,7 +210,7 @@ export class GristContainer {
       '--name',
       this.name,
       '-p',
-      `0:${CONTAINER_PORT}`,
+      `127.0.0.1:0:${CONTAINER_PORT}`,
       '-e',
       `GRIST_BOOT_KEY=${BOOT_KEY}`,
       // grist-core ≥1.7.14 seeds GRIST_IN_SERVICE=false into install prefs on a fresh

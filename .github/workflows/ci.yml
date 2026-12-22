@@ -435,7 +435,10 @@ jobs:
       - name: Download mcp-publisher
         run: |
           set -euo pipefail
-          curl -fSL "https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_linux_amd64.tar.gz" -o mcp-publisher.tar.gz
+          # Pinned and checked: this binary runs with the job's OIDC identity. To move the pin, take
+          # the version and the asset's sha256 digest from the registry's release page together.
+          curl -fSL "https://github.com/modelcontextprotocol/registry/releases/download/v1.8.41/mcp-publisher_linux_amd64.tar.gz" -o mcp-publisher.tar.gz
+          echo "19c312e8ca959461cdcd66dd64439a0cbfba0ba0ad546faf9ab2b69d66955821  mcp-publisher.tar.gz" | sha256sum -c -
           tar xzf mcp-publisher.tar.gz mcp-publisher
 
       - name: Authenticate with OIDC

@@ -36,8 +36,15 @@ jobs:
 
       - name: Get Grist version to test
         id: grist-version
+        env:
+          REQUESTED: ${{ github.event.inputs.grist_version || 'latest' }}
         run: |
-          VERSION="${{ github.event.inputs.grist_version || 'latest' }}"
+          # Later steps paste this output into shell and script text, so only a plain image tag passes.
+          if [[ ! "$REQUESTED" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+            echo "The Grist image tag may hold only letters, digits, dots, hyphens and underscores." >&2
+            exit 1
+          fi
+          VERSION="$REQUESTED"
           echo "version=$VERSION" >> $GITHUB_OUTPUT
           echo "Testing against gristlabs/grist:$VERSION"
 
@@ -50,6 +57,10 @@ jobs:
           # Run container briefly to get version info
           VERSION=$(docker run --rm gristlabs/grist:${{ steps.grist-version.outputs.version }} \
             node -e "console.log(require('/grist/core/package.json').version)" 2>/dev/null || echo "unknown")
+          # The image wrote this text and later steps paste it into shell and script text.
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$ ]]; then
+            VERSION="unknown"
+          fi
           echo "actual=$VERSION" >> $GITHUB_OUTPUT
           echo "Actual Grist version: $VERSION"
 

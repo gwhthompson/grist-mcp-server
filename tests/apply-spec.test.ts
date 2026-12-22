@@ -21,6 +21,7 @@ import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { type GristEnv, getEnv } from '../src/env.js'
 import { rest } from '../src/rest.js'
 import { type ApplySpecParams, idRanges, runApplySpec } from '../src/tools/apply-spec.js'
+import { runQuery } from '../src/tools/query.js'
 import { type UserAction, withDoc } from '../src/ws.js'
 import {
   addRecords,
@@ -1027,6 +1028,23 @@ describe('what the engine stores matches the spec', () => {
     expect(result.success).toBe(true)
     expect((await columnMeta('Codes')).Code?.type).toBe('Text')
     expect((await records(env, docId, 'Codes'))[0]?.fields.Code).toBe('1001')
+  }, 60_000)
+
+  test('a choice list that starts with the choice "L" reads back as written, and writes back as read', async () => {
+    await createTable(env, docId, 'Shirts', [
+      { id: 'Sizes', fields: { type: 'ChoiceList', widgetOptions: '{"choices":["S","M","L"]}' } }
+    ])
+    const add = (Sizes: string[]) =>
+      apply([{ op: 'add_records', tableId: 'Shirts', records: [{ Sizes }] }])
+    expect((await add(['L', 'M'])).success).toBe(true)
+    const [read] = (await runQuery(env, { docId, tableId: 'Shirts' })).records
+    expect(read?.Sizes).toEqual(['L', 'M'])
+    expect((await add(read?.Sizes as string[])).success).toBe(true)
+    const stored = (await records(env, docId, 'Shirts')).map((r) => r.fields.Sizes)
+    expect(stored).toEqual([
+      ['L', 'L', 'M'],
+      ['L', 'L', 'M']
+    ])
   }, 60_000)
 
   test('two writes to one row apply in spec order, and an upsert may repeat a key', async () => {

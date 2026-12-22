@@ -336,21 +336,25 @@ export function dateFilterValue(colId: string, value: unknown, base: string): un
 }
 
 /**
- * Reject an array Grist would not store as given. On a list column only `["L",…]` is a mistake
- * (double-encoding): every other leading letter is legitimate choice data. On any other column an
- * object-code tuple is a value copied straight out of a read, and any other array an error cell.
+ * Reject an array Grist would not store as given. In a ChoiceList a leading "L" is a mistake
+ * (double-encoding) unless the column declares "L" as a choice; every other leading letter is
+ * legitimate choice data. coerceGuard checks row id lists. On any other column an object-code tuple
+ * is a value copied straight out of a read, and any other array an error cell.
  */
-function assertStorableArray(colId: string, value: unknown, base: string): void {
+function assertStorableArray(colId: string, value: unknown, column: ColumnInfo): void {
   if (!Array.isArray(value)) return
+  const base = baseType(column.type)
   const marker = String(value[0])
   if (LIST_TYPES.has(base)) {
-    if (marker === 'L') {
-      throw new Error(
-        `Column "${colId}" received an already-encoded list ${JSON.stringify(value)}. Pass the ` +
-          'natural form instead — ["a","b"], not ["L","a","b"]; the tool adds the marker.'
-      )
-    }
-    return
+    if (base !== 'ChoiceList' || marker !== 'L') return
+    const { choices } = parseWidgetOptions(column.widgetOptions)
+    if (Array.isArray(choices) && choices.includes('L')) return
+    throw new Error(
+      `Column "${colId}" received ${JSON.stringify(value)}, which reads as an already-encoded list: ` +
+        `it starts with Grist's list marker "L", and "L" is not one of the column's choices. Fix: ` +
+        'pass the natural form without the marker, ["a","b"] and not ["L","a","b"]; or, if "L" is a ' +
+        "real choice, add it to the column's choices first (choices takes the complete list)."
+    )
   }
   if (GRIST_OBJ_CODE.test(marker)) {
     throw new Error(
@@ -433,7 +437,7 @@ function encodeFields(
       )
     }
     const base = baseType(column.type)
-    assertStorableArray(colId, value, base)
+    assertStorableArray(colId, value, column)
     coerceGuard(colId, value, column.type, 'write')
     out[colId] = encodeCell(value, base)
   }

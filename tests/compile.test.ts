@@ -137,6 +137,9 @@ describe('coerce guard — rejects only what Grist stores as silent AltText', ()
     )
     expect(write({ Watchers: [1, '2'] })).toThrow(/array of numeric row ids/)
     expect(write({ Files: ['a.pdf'] })).toThrow(/array of numeric row ids/)
+    const naturalForm = /received \["L",1,2\].*pass an array of numeric row ids \(e\.g\. \[1, 2\]\)/
+    expect(write({ Watchers: ['L', 1, 2] })).toThrow(naturalForm)
+    expect(write({ Files: ['L', 1, 2] })).toThrow(naturalForm)
     expect(encodeWrite({ Watchers: [1, 2] })).toEqual({ Watchers: [['L', 1, 2]] })
   })
 
@@ -174,6 +177,65 @@ describe('coerce guard — rejects only what Grist stores as silent AltText', ()
     expect(write({ Age: ['C'] })).toThrow(/wire sentinel/)
     // A ChoiceList whose choices happen to be single letters is real data, not a sentinel.
     expect(encodeWrite({ Tags: ['E', 'D'] })).toEqual({ Tags: [['L', 'E', 'D']] })
+  })
+
+  describe('a ChoiceList value that starts with "L"', () => {
+    const sizes = (choices?: string[]) =>
+      docSchema({
+        T: {
+          Name: 'Text',
+          Sizes: { type: 'ChoiceList', widgetOptions: choices && JSON.stringify({ choices }) }
+        }
+      })
+    const Sizes = ['L', 'M']
+    const add: Operation = { op: 'add_records', tableId: 'T', records: [{ Sizes }] }
+    const routes: Operation[] = [
+      add,
+      { op: 'update_records', tableId: 'T', updates: [{ id: 1, fields: { Sizes } }] },
+      { op: 'update_where', tableId: 'T', matchedRowIds: [1], set: { Sizes } },
+      { op: 'upsert_records', tableId: 'T', records: [{ require: { Sizes }, fields: {} }] },
+      {
+        op: 'upsert_records',
+        tableId: 'T',
+        records: [{ require: { Name: 'Shirt' }, fields: { Sizes } }]
+      }
+    ]
+
+    test('is stored as given on every write route when "L" is a declared choice', () => {
+      for (const op of routes) {
+        expect(only([op], sizes(['S', 'M', 'L']))).toContainEqual({ Sizes: [['L', 'L', 'M']] })
+      }
+    })
+
+    test('is refused with both ways out when "L" is not declared, or the column has no choices', () => {
+      const refusal =
+        'Column "Sizes" received ["L","M"], which reads as an already-encoded list: it starts with ' +
+        `Grist's list marker "L", and "L" is not one of the column's choices. Fix: pass the natural ` +
+        'form without the marker, ["a","b"] and not ["L","a","b"]; or, if "L" is a real choice, add ' +
+        "it to the column's choices first (choices takes the complete list)."
+      for (const op of routes) {
+        expect(compiler(sizes(['S', 'M']))(op)).toThrow(refusal)
+        expect(compiler(sizes())(op)).toThrow(refusal)
+      }
+    })
+
+    test('follows the choices an earlier op in the same spec leaves on the column', () => {
+      const setChoices = (choices: string[]): Operation => ({
+        op: 'modify_column',
+        tableId: 'T',
+        colId: 'Sizes',
+        changes: { choices }
+      })
+      const newTable: Operation = {
+        op: 'add_table',
+        tableId: 'New',
+        columns: [{ colId: 'Sizes', type: 'ChoiceList', choices: ['L', 'M'] }]
+      }
+      const stored = { Sizes: [['L', 'L', 'M']] }
+      expect(compiler(sizes(['S']))(setChoices(['L', 'M']), add)()[1]).toContainEqual(stored)
+      expect(compiler(sizes())(newTable, { ...add, tableId: 'New' })()[1]).toContainEqual(stored)
+      expect(compiler(sizes(['L', 'M']))(setChoices(['S', 'M']), add)).toThrow(/not one of the/)
+    })
   })
 
   test('an unknown column throws instead of silently writing nowhere', () => {

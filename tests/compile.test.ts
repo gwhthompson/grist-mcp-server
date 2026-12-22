@@ -122,12 +122,18 @@ describe('coerce guard — rejects only what Grist stores as silent AltText', ()
     expect(write({ Done: 'on' })).toThrow(/only true\/false\/yes\/no\/1\/0/)
   })
 
-  test('Ref rejects display strings and non-integers; row ids and "" pass', () => {
-    expect(write({ Owner: 'Alice' })).toThrow(/numeric row id/)
-    expect(write({ Owner: 'Alice' })).toThrow(/upsert_records/)
-    expect(write({ Owner: 1.5 })).toThrow(/numeric row id/)
-    expect(encodeWrite({ Owner: 7 })).toEqual({ Owner: [7] })
-    expect(encodeWrite({ Owner: '' })).toEqual({ Owner: [''] })
+  test('Ref rejects display strings and numbers that are not row ids; row ids and empty values pass', () => {
+    expect(write({ Owner: 2 ** 31 })).toThrow(
+      'Column "Owner" is a reference (Ref:People) but received 2147483648. A Grist reference stores the ' +
+        'numeric row id of the target row, from 1 to 2147483647, or 0 for none. There is NO lookup by ' +
+        'display value on write, and Grist can store anything else as hidden AltText. Fix: pass the ' +
+        "target's numeric row id, or use upsert_records with require:{<keyColumn>: 2147483648} to match " +
+        'by a key column.'
+    )
+    for (const Owner of ['Alice', '1', 1.5, -1, -(2 ** 31) - 1, 2 ** 40, 1e300])
+      expect(write({ Owner })).toThrow(/Column "Owner" is a reference/)
+    for (const Owner of [0, 7, 2 ** 31 - 1, '', true, false, null])
+      expect(encodeWrite({ Owner })).toEqual({ Owner: [Owner] })
   })
 
   test('RefList and Attachments reject a display string, alone or in the list', () => {
@@ -141,6 +147,63 @@ describe('coerce guard — rejects only what Grist stores as silent AltText', ()
     expect(write({ Watchers: ['L', 1, 2] })).toThrow(naturalForm)
     expect(write({ Files: ['L', 1, 2] })).toThrow(naturalForm)
     expect(encodeWrite({ Watchers: [1, 2] })).toEqual({ Watchers: [['L', 1, 2]] })
+  })
+
+  test('RefList and Attachments reject every list Grist does not keep as a list', () => {
+    expect(write({ Watchers: [0, 1] })).toThrow(
+      'Column "Watchers" is a reference list (RefList:People) but received [0,1]. A reference list ' +
+        'stores an array of numeric row ids, each from 1 to 2147483647. There is NO lookup by display ' +
+        'value on write, and Grist refuses a list that holds anything else or turns it into text, in ' +
+        'some cases only once the document is reopened. Fix: pass an array of numeric row ids ' +
+        '(e.g. [1, 2]), or [] for an empty cell.'
+    )
+    const refused = [[0], [1, 0], [''], [1, ''], [-1], [1, 1.5], [1, 2 ** 31], -1, 1.5, 2 ** 31]
+    const kept = [[], [1], [2, 1], [1, 1], [99], [2 ** 31 - 1], 1, 0, '', true, false, null]
+    for (const colId of ['Watchers', 'Files']) {
+      const refusal = new RegExp(`Column "${colId}" is a reference list`)
+      for (const value of refused) expect(write({ [colId]: value })).toThrow(refusal)
+      for (const value of kept) expect(write({ [colId]: value })).not.toThrow()
+    }
+  })
+
+  test('ChoiceList rejects a number or true on its own, and takes a number in a list as its text', () => {
+    expect(write({ Tags: 5 })).toThrow(
+      'Column "Tags" has type ChoiceList but received 5. A ChoiceList stores a list of texts, and Grist ' +
+        'would store this as hidden AltText. Fix: pass an array of texts, ["5"], or [] for an empty cell.'
+    )
+    for (const Tags of [1.5, -5, 2 ** 31, 1e300, true])
+      expect(write({ Tags })).toThrow(/Column "Tags" has type ChoiceList/)
+    for (const Tags of ['VIP', '', '[]', 0, false, null])
+      expect(encodeWrite({ Tags })).toEqual({ Tags: [Tags] })
+    expect(encodeWrite({ Tags: ['VIP', 5, 2 ** 31, 0.00001] })).toEqual({
+      Tags: [['L', 'VIP', '5', '2147483648', '0.00001']]
+    })
+  })
+
+  test('a list column is refused as an upsert key, but for a ChoiceList key that finds its empty cells', () => {
+    const upsertOn = (key: RecordFields) =>
+      compiler(SCHEMA)({
+        op: 'upsert_records',
+        tableId: 'T',
+        records: [{ require: { Name: 'a', ...key }, fields: { Watchers: [1], Tags: ['x'] } }]
+      })
+    const refusal = (received: string, orNull = '') =>
+      `${received} in "require", but it stores a list, and Grist cannot match an upsert on a list. Fix: ` +
+      `put another column in "require"${orNull}, or find the rows with grist_query and write to them ` +
+      'with update_records by row id.'
+    expect(upsertOn({ Watchers: [1, 2] })).toThrow(
+      refusal('Column "Watchers" (RefList:People) received [1,2]')
+    )
+    expect(upsertOn({ Tags: ['VIP'] })).toThrow(
+      refusal('Column "Tags" (ChoiceList) received ["VIP"]', ' (or null here, for empty cells)')
+    )
+    for (const colId of ['Watchers', 'Files'])
+      for (const value of [[], [0, 1], 1, 0, '', 'Alice', null, true])
+        expect(upsertOn({ [colId]: value })).toThrow(/Grist cannot match an upsert on a list/)
+    for (const Tags of [[], 'VIP', '["VIP"]', '5', 5, 1.5, true])
+      expect(upsertOn({ Tags })).toThrow(/Grist cannot match an upsert on a list/)
+    for (const Tags of [null, '', ' ', '[]', false, 0]) expect(upsertOn({ Tags })).not.toThrow()
+    expect(upsertOn({})).not.toThrow()
   })
 
   test('an array for a column that is not a list is refused, in a write and in an upsert key', () => {
@@ -193,7 +256,6 @@ describe('coerce guard — rejects only what Grist stores as silent AltText', ()
       add,
       { op: 'update_records', tableId: 'T', updates: [{ id: 1, fields: { Sizes } }] },
       { op: 'update_where', tableId: 'T', matchedRowIds: [1], set: { Sizes } },
-      { op: 'upsert_records', tableId: 'T', records: [{ require: { Sizes }, fields: {} }] },
       {
         op: 'upsert_records',
         tableId: 'T',
@@ -293,11 +355,10 @@ describe('encodeFilter — only the values a column stores', () => {
       'Column "Watchers" (RefList:People) stores a list, and "where" compares with the stored value ' +
         'without looking inside it, so a write filters this column only by null, for empty cells. ' +
         `It received 1. Fix: ${BY_ROW_ID} For the rows whose list holds one value, use its sql, ` +
-        'which needs full read access to the document: SELECT T.id FROM "T" T WHERE EXISTS (SELECT 1 ' +
-        'FROM json_each(CASE WHEN json_valid(T."Watchers") OR substr(T."Watchers", 6, 6) = ' +
-        "x'75010000004C' THEN T.\"Watchers\" END) WHERE typeof(key) = 'integer' AND value = ?). If " +
-        'the SQL fails with "malformed JSON", the column holds cells from before its type was ' +
-        'changed: find the rows by reading the column with grist_query.'
+        'which needs full read access to the document: SELECT T.id FROM "T" T WHERE (SELECT ' +
+        "max(atom = ?) AND (min(type = 'text') OR min(type = 'integer')) FROM json_each(CASE WHEN " +
+        'json_valid(T."Watchers") AND T."Watchers" LIKE \'[%\' OR substr(T."Watchers", 6, 6) = ' +
+        'x\'75010000004C\' THEN T."Watchers" END)).'
     )
   })
 

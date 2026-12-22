@@ -306,7 +306,6 @@ describe('tools/call rejections (never reach Grist)', () => {
           `${wholeListSql('Contacts', 'Tags')} the lists of exactly those values`
         )
         expect(text).toContain(listMemberSql('Contacts', 'Tags'))
-        expect(text).toContain('If the SQL fails with "malformed JSON"')
         expect(text).toContain('For a range, or to look inside a list cell, use grist_query sql')
       }
       expect(update).toContain('operations.0.where.Tags')

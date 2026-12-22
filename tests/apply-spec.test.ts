@@ -1033,6 +1033,112 @@ describe('what the engine stores matches the spec', () => {
     ])
   }, 60_000)
 
+  test('a reference or reference list reads the same after the document is reopened; one Grist would turn into text is refused and writes nothing', async () => {
+    await createTable(env, docId, 'Readers', textColumns('Name'))
+    await createTable(env, docId, 'Loans', [
+      { id: 'Item', fields: { type: 'Text' } },
+      { id: 'Reader', fields: { type: 'Ref:Readers' } },
+      { id: 'Shared', fields: { type: 'RefList:Readers' } },
+      { id: 'Files', fields: { type: 'Attachments' } }
+    ])
+    const read = async () => (await runQuery(env, { docId, tableId: 'Loans' })).records
+    const kept = [
+      { Reader: 1, list: [2, 1] },
+      { Reader: 0, list: [1, 1] },
+      { Reader: 99, list: [99] },
+      { Reader: 2 ** 31 - 1, list: [] }
+    ]
+    const added = await apply([
+      {
+        op: 'add_records',
+        tableId: 'Loans',
+        records: kept.map(({ Reader, list }) => ({
+          Item: 'kept',
+          Reader,
+          Shared: list,
+          Files: list
+        }))
+      }
+    ])
+    expect(added.success).toBe(true)
+    const written = await read()
+    expect(written.map((row) => [row.Reader, row.Shared, row.Files])).toEqual(
+      kept.map(({ Reader, list }) => [Reader, list, list])
+    )
+
+    const refusedLists = [
+      [0, 1],
+      [1, '']
+    ]
+    const refused = {
+      Reader: [2 ** 31, -(2 ** 31) - 1],
+      Shared: refusedLists,
+      Files: refusedLists
+    }
+    for (const [colId, values] of Object.entries(refused))
+      for (const value of values) {
+        const cell = { [colId]: value }
+        const writes: Operations = [
+          { op: 'add_records', tableId: 'Loans', records: [{ Item: 'new' }, cell] },
+          { op: 'update_records', tableId: 'Loans', updates: [{ id: 1, fields: cell }] },
+          { op: 'update_where', tableId: 'Loans', where: { Item: 'kept' }, set: cell },
+          {
+            op: 'upsert_records',
+            tableId: 'Loans',
+            records: [{ require: { Item: 'kept' }, fields: cell }]
+          }
+        ]
+        for (const write of writes)
+          expect(await apply([write])).toMatchObject({
+            success: false,
+            message: expect.stringContaining(`Column "${colId}" is a reference`)
+          })
+      }
+    await rest(env, 'POST', `/docs/${docId}/force-reload`)
+    expect(await read()).toEqual(written)
+  }, 60_000)
+
+  test('a ChoiceList stores the same list after the document is reopened; a number or true is refused and writes nothing; a null key finds the empty cell', async () => {
+    const tableId = 'Garments'
+    await createTable(env, docId, tableId, [
+      { id: 'Name', fields: { type: 'Text' } },
+      { id: 'Sizes', fields: { type: 'ChoiceList' } }
+    ])
+    const stored = async () =>
+      (await runQuery(env, { docId, sql: 'SELECT id, Name, Sizes FROM Garments ORDER BY id' }))
+        .records
+    const records = [
+      { Name: 'listed', Sizes: ['S', 5, 2 ** 31] },
+      { Name: 'empty', Sizes: 0 }
+    ]
+    expect((await apply([{ op: 'add_records', tableId, records }])).success).toBe(true)
+    const listed = { id: 1, Name: 'listed', Sizes: '["S","5","2147483648"]' }
+    const kept = [listed, { id: 2, Name: 'empty', Sizes: null }]
+    expect(await stored()).toEqual(kept)
+
+    for (const Sizes of [5, true]) {
+      const cell = { Sizes }
+      const writes: Operations = [
+        { op: 'add_records', tableId, records: [{ Name: 'new' }, cell] },
+        { op: 'update_records', tableId, updates: [{ id: 1, fields: cell }] },
+        { op: 'update_where', tableId, where: { Name: 'listed' }, set: cell },
+        { op: 'upsert_records', tableId, records: [{ require: { Name: 'listed' }, fields: cell }] },
+        { op: 'upsert_records', tableId, records: [{ require: cell, fields: { Name: 'new' } }] }
+      ]
+      for (const write of writes)
+        expect(await apply([write])).toMatchObject({
+          success: false,
+          message: expect.stringContaining('Column "Sizes"')
+        })
+    }
+    await rest(env, 'POST', `/docs/${docId}/force-reload`)
+    expect(await stored()).toEqual(kept)
+
+    const byNull = { require: { Sizes: null }, fields: { Name: 'found' } }
+    expect((await apply([{ op: 'upsert_records', tableId, records: [byNull] }])).success).toBe(true)
+    expect(await stored()).toEqual([listed, { id: 2, Name: 'found', Sizes: null }])
+  }, 60_000)
+
   test('two writes to one row apply in spec order, and an upsert may repeat a key', async () => {
     await createTable(env, docId, 'Ordered', textColumns('Name', 'Note'))
     const [rowId, otherId] = await addRecords(env, docId, 'Ordered', [

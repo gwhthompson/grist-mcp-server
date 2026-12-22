@@ -10,13 +10,7 @@
  */
 
 import { z } from 'zod'
-import {
-  EMPTY_LIST,
-  isoToEpochSeconds,
-  LIST_SQL_FAILURE,
-  listMemberSql,
-  wholeListSql
-} from '../compile.js'
+import { EMPTY_LIST, isoToEpochSeconds, listMemberSql, wholeListSql } from '../compile.js'
 import type { GristEnv } from '../env.js'
 import { RestError, rest } from '../rest.js'
 
@@ -39,16 +33,15 @@ const WHERE_SHAPE =
   'the list, is refused. For a range, or to look inside a list cell, use grist_query sql, which ' +
   'needs full read access to the document, then filter by {"id": [1, 2]}. In a column of type ' +
   `ChoiceList, RefList or Attachments, ${LIST_MEMBER_SQL} finds the lists holding one value, and ` +
-  `${wholeListSql('Contacts', 'Tags')} the lists of exactly those values in that order. ` +
-  LIST_SQL_FAILURE
+  `${wholeListSql('Contacts', 'Tags')} the lists of exactly those values in that order.`
 
 const WHERE_EXCEPTIONS =
   'A value a read shows may still not find its cell, which can store something else: a Date with a ' +
-  'time, NaN (shown as null), an empty list from before its column changed type, a time finer than a ' +
-  'millisecond (NOW() gives one; the read cuts it), an error, or a record, date or list a formula ' +
-  'returns in a column of type Any. In an on-demand table null finds nothing. So update_where and ' +
-  'delete_where refuse any filter but `id` on a column of type Any, plain text and numbers ' +
-  'included, and in an on-demand table.'
+  'time, NaN or infinity (shown as null), a ChoiceList left empty by a formula, a change of type or ' +
+  'the text "[]", a time finer than a millisecond (NOW() gives one; the read cuts it), an error, or a ' +
+  'record, date or list a formula returns in a column of type Any. In an on-demand table null finds ' +
+  'nothing. So update_where and delete_where refuse any filter but `id` on a column of type Any, ' +
+  'plain text and numbers included, and in an on-demand table.'
 
 const LOCAL_TIME =
   'A date or time without Z or an offset is UTC to a filter on a DateTime column, though a write takes ' +
@@ -319,9 +312,9 @@ async function runRecordsLane(
         `"01/31/2026") or datetime ("2026-01-31T09:30:00Z") string or the epoch-seconds number. ` +
         `${LOCAL_TIME} ` +
         'An empty Ref holds 0 and an empty Text "" or null; null finds an empty ChoiceList, RefList or ' +
-        "Attachments cell, but can miss one from before the column's type was changed, and finds " +
-        'nothing in an on-demand table. `where` cannot look inside a list: to find one choice or reference there use ' +
-        `sql, which needs full read access to the document, e.g. ${LIST_MEMBER_SQL}. ${LIST_SQL_FAILURE} ` +
+        'Attachments cell, but can miss a ChoiceList left empty by a formula, a change of type or the ' +
+        'text "[]", and finds nothing in an on-demand table. `where` cannot look inside a list: to ' +
+        `find one choice or reference there use sql, which needs full read access to the document, e.g. ${LIST_MEMBER_SQL}. ` +
         'Check ids and types with grist_get_schema.'
       : undefined
 
@@ -369,6 +362,14 @@ function sqlRefusal(err: unknown): string | null {
       'GRIST_SQL_TIMEOUT_MSEC (one second by default), set by the Grist operator; a call cannot ' +
       'raise it. Narrow the statement with WHERE, aggregate instead of returning rows, or page ' +
       'the table through the records lane (tableId with limit and offset).'
+    )
+  }
+  if (refusal.endsWith('malformed JSON')) {
+    return (
+      `Grist refused the SQL: ${refusal}. A JSON function was given a value that is not JSON text. ` +
+      "In a ChoiceList, RefList or Attachments column that can be a list stored in Grist's binary " +
+      'form, which SQL cannot read: read the column with tableId and columns, and write to the rows ' +
+      'you find there by row id.'
     )
   }
   return (

@@ -380,12 +380,14 @@ describe('a filter that cannot match stops the spec before a later operation rel
 
 describe('the SQL a refusal gives', () => {
   test(
-    'finds the rows by one member and by the whole list, whatever text the column also holds',
+    'finds the rows a read shows as a list with one member or as the whole list, whatever else the column holds',
     async () => {
       const choices = [['VIP', 'x'], ['x', 'VIP'], ['VIP']]
       const rowIds = [[1, 2], [2, 1], [1]]
-      const colIds = ['Tags', 'Type', 'Value', 'Key', 'Refs']
-      const listsOf = (colId: string) => (colId === 'Refs' ? rowIds : choices)
+      const types = { Tags: 'ChoiceList', Type: 'ChoiceList', Atom: 'ChoiceList' }
+      const refTypes = { Refs: 'RefList:People', Files: 'Attachments' }
+      const colIds = [...Object.keys(types), ...Object.keys(refTypes)]
+      const listsOf = (colId: string) => (colId in refTypes ? rowIds : choices)
       const texts = [
         'free, text',
         '[broken',
@@ -394,16 +396,30 @@ describe('the SQL a refusal gives', () => {
         'true',
         '{"a":1}',
         '{"a":"VIP"}',
-        '"VIP"'
+        '"VIP"',
+        ' ["VIP","x"]',
+        ' [1,2]',
+        '[ 1 , 2 ]',
+        '[1,1]',
+        '[]',
+        '[1,"x"]',
+        '[1,null]',
+        '[1,false]',
+        '[1,[2]]',
+        '[1.0]',
+        '[1,1.5]',
+        '[["VIP"]]',
+        '["Ann"]'
       ]
+      const errorBlob = ['E', 'ValueError']
       await raw([
         [
           'AddTable',
           'Lists',
-          colIds.map((id) => column(id, id === 'Refs' ? 'RefList:People' : 'ChoiceList'))
+          Object.entries({ ...types, ...refTypes }).map(([id, type]) => column(id, type))
         ]
       ])
-      for (const cell of [0, 1, 2, ...texts, null]) {
+      for (const cell of [0, 1, 2, ...texts, errorBlob, null]) {
         const stored = (colId: string) =>
           typeof cell === 'number' ? ['L', ...(listsOf(colId)[cell] ?? [])] : cell
         await raw(
@@ -411,13 +427,31 @@ describe('the SQL a refusal gives', () => {
           true
         )
       }
+      const { records: rows } = await query('Lists')
       for (const colId of colIds) {
         const [members = []] = listsOf(colId)
+        const [member = ''] = members
+        const shownAs = (matches: (list: unknown[]) => boolean) =>
+          rows.flatMap(({ id, [colId]: cell }) =>
+            Array.isArray(cell) && matches(cell) ? [id] : []
+          )
         const refused = await apply([preview('Lists', { [colId]: members })])
-        const given = /to the document: (.*\?\))\./.exec(refused.message)?.[1] ?? ''
+        const given = /to the document: (SELECT .*)\. /.exec(refused.message)?.[1] ?? ''
         expect(given).toBe(listMemberSql('Lists', colId))
-        expect(await sql(given, ...members.slice(0, 1))).toEqual([1, 2, 3])
-        expect(await sql(wholeListSql('Lists', colId), ...members)).toEqual([1])
+        const holders = shownAs((list) => list.includes(member))
+        expect(holders.slice(0, 3)).toEqual([1, 2, 3])
+        expect(await sql(given, member)).toEqual(holders)
+        expect(await sql(wholeListSql('Lists', colId), ...members)).toEqual(
+          shownAs((list) => JSON.stringify(list) === JSON.stringify(members))
+        )
+        expect(await sql(wholeListSql('Lists', colId), 1, 'x')).toEqual([])
+      }
+      for (const colId of Object.keys(refTypes)) {
+        const allTextsShownAsText = rows.filter((row) => row[colId] === '["Ann"]')
+        expect(allTextsShownAsText).toHaveLength(1)
+        expect(await sql(listMemberSql('Lists', colId), 'Ann')).toEqual(
+          allTextsShownAsText.map((row) => row.id)
+        )
       }
       expect(await sql(listMemberSql('Every', 'Attachments'), 1)).toEqual([1, 2])
       const failsInRow2 =
@@ -429,7 +463,31 @@ describe('the SQL a refusal gives', () => {
   )
 
   test(
-    'fails on a list a retype left as a blob, and reading the column finds every row',
+    'takes [0,1] for a list, because a formula list and a text cell store it alike',
+    async () => {
+      await raw([
+        [
+          'AddTable',
+          'Pairs',
+          [
+            column('Owner', 'Ref:People'),
+            column('Reviewer', 'Ref:People'),
+            column('Both', 'RefList:People', '[$Owner, $Reviewer]'),
+            column('Typed', 'RefList:People')
+          ]
+        ]
+      ])
+      await raw([['AddRecord', 'Pairs', null, { Owner: 0, Reviewer: 1, Typed: '[0,1]' }]], true)
+      const [row] = (await query('Pairs')).records
+      expect(row).toMatchObject({ Both: [0, 1], Typed: '[0,1]' })
+      for (const colId of ['Both', 'Typed'])
+        expect(await sql(listMemberSql('Pairs', colId), 1)).toEqual([1])
+    },
+    TIMEOUT
+  )
+
+  test(
+    'fails on a list a retype or an undone removal left as a blob, and says to read the column, which finds every row',
     async () => {
       const retype = (colId: string, type: string) => ({
         op: 'modify_column' as const,
@@ -445,6 +503,7 @@ describe('the SQL a refusal gives', () => {
             { colId: 'Owners', type: 'Ref:People' },
             { colId: 'Tags', type: 'Text' },
             { colId: 'Tier', type: 'Choice' },
+            { colId: 'Labels', type: 'ChoiceList' },
             { colId: 'Keep', type: 'Bool' }
           ]
         },
@@ -452,9 +511,9 @@ describe('the SQL a refusal gives', () => {
           op: 'add_records',
           tableId: 'Owned',
           records: [
-            { Owners: 1, Tags: '["VIP"]', Tier: '["VIP"]' },
-            { Owners: 1, Tags: '["VIP"]', Tier: '["VIP"]' },
-            { Owners: 2, Tags: '["new"]', Tier: '["new"]' }
+            { Owners: 1, Tags: '["VIP"]', Tier: '["VIP"]', Labels: ['VIP'] },
+            { Owners: 1, Tags: '["VIP"]', Tier: '["VIP"]', Labels: ['VIP', 'new'] },
+            { Owners: 2, Tags: '["new"]', Tier: '["new"]', Labels: ['new'] }
           ]
         },
         retype('Owners', 'RefList:People'),
@@ -469,18 +528,23 @@ describe('the SQL a refusal gives', () => {
         }
       ])
       expect(built.success).toBe(true)
+      const { undoToken } = await apply([
+        { op: 'remove_column', tableId: 'Owned', colId: 'Labels' }
+      ])
+      await runApplySpec(env, { docId, mode: 'undo', undoToken })
+      const explained =
+        /malformed JSON\. .* a list stored in Grist's binary form, which SQL cannot read: read the column/
       const { records: rows } = await query('Owned')
       for (const [colId, member, other] of [
         ['Owners', 1, 2],
         ['Tags', 'VIP', 'new'],
-        ['Tier', 'VIP', 'new']
+        ['Tier', 'VIP', 'new'],
+        ['Labels', 'VIP', 'new']
       ] as const) {
         const holders = rows.filter((row) => (row[colId] as unknown[]).includes(member))
         expect(holders.map((row) => row.id)).toEqual([1, 2])
-        await expect(sql(listMemberSql('Owned', colId), member)).rejects.toThrow('malformed JSON')
-        await expect(sql(wholeListSql('Owned', colId), member, other)).rejects.toThrow(
-          'malformed JSON'
-        )
+        await expect(sql(listMemberSql('Owned', colId), member)).rejects.toThrow(explained)
+        await expect(sql(wholeListSql('Owned', colId), member, other)).rejects.toThrow(explained)
       }
       expect((await markThenDeleteTheRest('Owned', { id: [1, 2] })).rowsLeft).toEqual([1, 2])
     },
@@ -618,7 +682,8 @@ describe('the exceptions the descriptions name', () => {
         [
           column('Day', 'Date'),
           column('Tags', 'Text'),
-          column('Ratio', 'Numeric', "float('nan') if $id == 2 else None")
+          column('Ratio', 'Numeric', "[None, float('nan'), float('inf')][$id - 1]"),
+          column('Open', 'ChoiceList', "None if $id == 1 else (t for t in $Tags if t != 'done')")
         ]
       ]
     ])
@@ -627,12 +692,19 @@ describe('the exceptions the descriptions name', () => {
       { Day: JAN_31_0930, Tags: '[]' }
     ])
     await raw([['ModifyColumn', 'Alike', 'Tags', { type: 'ChoiceList' }]])
-    const shown = { Day: '2026-01-31', Tags: [], Ratio: null }
+    await raw([['AddRecord', 'Alike', null, { Day: JAN_31_0930, Tags: '[]' }]], true)
+    const shown = { Day: '2026-01-31', Tags: [], Ratio: null, Open: [] }
     expect((await query('Alike')).records).toEqual([
       { id: 1, ...shown },
-      { id: 2, ...shown }
+      { id: 2, ...shown },
+      { id: 3, ...shown }
     ])
-    for (const where of [{ Day: '2026-01-31' }, { Tags: null }, { Ratio: null }] as Where[])
+    for (const where of [
+      { Day: '2026-01-31' },
+      { Tags: null },
+      { Ratio: null },
+      { Open: null }
+    ] as Where[])
       expect((await query('Alike', where)).records.map((row) => row.id)).toEqual([1])
   })
 

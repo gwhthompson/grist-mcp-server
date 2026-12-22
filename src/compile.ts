@@ -219,37 +219,61 @@ function rejectBool(colId: string, value: unknown): void {
   }
 }
 
-const isNotRowId = (value: unknown): boolean =>
-  (typeof value === 'string' && value !== '') ||
-  (typeof value === 'number' && !Number.isInteger(value))
-
 function rejectRef(colId: string, value: unknown, columnType: string): void {
-  if (isNotRowId(value)) {
+  if (value && value !== true && !isRowId(value)) {
     throw new Error(
       `Column "${colId}" is a reference (${columnType}) but received ${JSON.stringify(value)}. A Grist ` +
-        'reference stores the numeric row id of the target row. There is NO lookup by display value on ' +
-        "write, so this would be stored as hidden AltText. Fix: pass the target's numeric row id, or " +
+        'reference stores the numeric row id of the target row, from 1 to 2147483647, or 0 for none. ' +
+        'There is NO lookup by display value on write, and Grist can store anything else as hidden ' +
+        "AltText. Fix: pass the target's numeric row id, or " +
         `use upsert_records with require:{<keyColumn>: ${JSON.stringify(value)}} to match by a key column.`
     )
   }
 }
 
+/** Grist stores true as row 1 and, outside a list, 0, "" and false as the empty list. */
 function rejectRefList(colId: string, value: unknown, columnType: string): void {
-  const items: unknown[] = Array.isArray(value) ? value : [value]
-  if (items.some(isNotRowId)) {
+  const items: unknown[] = Array.isArray(value) ? value : [value].filter(Boolean)
+  if (items.some((item) => item !== true && !isRowId(item))) {
     throw new Error(
       `Column "${colId}" is a reference list (${columnType}) but received ` +
-        `${JSON.stringify(value)}. A reference list stores an array of numeric row ids. There is NO ` +
-        'lookup by display value on write, so this would be stored as hidden AltText. Fix: pass an ' +
-        'array of numeric row ids (e.g. [1, 2]).'
+        `${JSON.stringify(value)}. A reference list stores an array of numeric row ids, each from 1 to ` +
+        '2147483647. There is NO lookup by display value on write, and Grist refuses a list that holds ' +
+        'anything else or turns it into text, in some cases only once the document is reopened. Fix: ' +
+        'pass an array of numeric row ids (e.g. [1, 2]), or [] for an empty cell.'
     )
   }
+}
+
+/** Grist stores 0 and false as an empty cell, and reads a text as the choices it spells. */
+function rejectChoiceList(colId: string, value: unknown): void {
+  if (!value || typeof value === 'string' || Array.isArray(value)) return
+  throw new Error(
+    `Column "${colId}" has type ChoiceList but received ${JSON.stringify(value)}. A ChoiceList stores a ` +
+      'list of texts, and Grist would store this as hidden AltText. Fix: pass an array of texts, ' +
+      `["${value}"], or [] for an empty cell.`
+  )
+}
+
+/** Grist can read a ChoiceList text of only these characters as an empty cell, which an upsert can match. */
+const EMPTY_LIST_TEXT_RE = /^[\s,"[\]]*$/
+
+function rejectListKey(colId: string, value: unknown, columnType: string): void {
+  const base = baseType(columnType)
+  const isEmpty = !value || (typeof value === 'string' && EMPTY_LIST_TEXT_RE.test(value))
+  if (!LIST_TYPES.has(base) || (base === 'ChoiceList' && isEmpty)) return
+  throw new Error(
+    `Column "${colId}" (${columnType}) received ${JSON.stringify(value)} in "require", but it stores a ` +
+      'list, and Grist cannot match an upsert on a list. Fix: put another column in "require"' +
+      `${base === 'ChoiceList' ? ' (or null here, for empty cells)' : ''}, or find the rows with ` +
+      'grist_query and write to them with update_records by row id.'
+  )
 }
 
 /**
  * Throw if `value` would be silently mishandled in a `columnType` column. Statically-decidable
  * cases only: no-op for null/undefined and for types with no zero-false-positive rule (Text,
- * Choice, Any, ChoiceList), which are left to the engine.
+ * Choice, Any), which are left to the engine.
  */
 function coerceGuard(colId: string, value: unknown, columnType: string): void {
   if (value === null || value === undefined) return
@@ -258,6 +282,7 @@ function coerceGuard(colId: string, value: unknown, columnType: string): void {
   else if (base === 'Bool') rejectBool(colId, value)
   else if (base === 'Ref') rejectRef(colId, value, columnType)
   else if (base === 'RefList' || base === 'Attachments') rejectRefList(colId, value, columnType)
+  else if (base === 'ChoiceList') rejectChoiceList(colId, value)
   else if (DATE_TYPES.has(base)) rejectUnrealDate(colId, value, base)
 }
 
@@ -355,7 +380,9 @@ function encodeDate(value: string, type: string): CellValue {
 function encodeCell(value: unknown, type: string): CellValue {
   const base = baseType(type)
   if (value === null || value === undefined) return null
-  if (LIST_TYPES.has(base) && Array.isArray(value)) return ['L', ...value]
+  if (LIST_TYPES.has(base) && Array.isArray(value)) {
+    return ['L', ...(base === 'ChoiceList' ? value.map(String) : value)]
+  }
   if (typeof value === 'string' && DATE_TYPES.has(base)) return encodeDate(value, type)
   return value as CellValue
 }
@@ -400,7 +427,7 @@ function columnOf(cols: TableColumns, colId: string, tableId: string): ColumnInf
  * Validate + wire-encode every field of one record against its column's type. `role` is what the
  * values are for: a 'write' into a formula column is refused up front (the engine's own refusal is
  * the raw `Can't save value to formula column X`), while upsert's 'match' keys only select rows,
- * which the engine allows on any column (useractions.py `require_add_keys`, v1.7.17). An EMPTY
+ * which the engine allows on one (useractions.py `require_add_keys`, v1.7.17). An EMPTY
  * formula column (isFormula, formula "") accepts data — the engine converts it — so it passes.
  */
 function encodeFields(
@@ -419,6 +446,7 @@ function encodeFields(
           'or first modify_column with isFormula:false to turn it into a data column.'
       )
     }
+    if (role === 'match') rejectListKey(colId, value, column.type)
     assertStorableArray(colId, value, column)
     coerceGuard(colId, value, column.type)
     out[colId] = encodeCell(value, column.type)
@@ -428,6 +456,7 @@ function encodeFields(
 
 const isInt = (value: unknown): value is number =>
   typeof value === 'number' && Number.isInteger(value) && value >= INT32_MIN && value < INT32_MAX
+const isRowId = (value: unknown): boolean => isInt(value) && value >= 1
 const isNumberOrNull = (value: unknown): boolean => value === null || typeof value === 'number'
 
 interface StoredKind {
@@ -452,7 +481,7 @@ const NUMBER_KIND: StoredKind = {
 const STORED_KINDS: Readonly<Record<string, StoredKind>> = {
   Id: {
     stores: 'a row id, 1 or higher',
-    accepts: (value) => isInt(value) && value >= 1,
+    accepts: isRowId,
     fix: 'the row ids grist_query returns'
   },
   Text: TEXT_KIND,
@@ -500,22 +529,22 @@ const BY_ROW_ID =
   'list the rows with grist_query, then use update_records or remove_records by row id, or filter ' +
   'by {"id": [1, 2]}'
 
-/** The hex matches the "L" marker of a list that a retype left as a binary blob, so the SQL fails on it and does not skip it. */
-const listCellSql = (colId: string): string =>
-  `CASE WHEN json_valid(T."${colId}") OR substr(T."${colId}", 6, 6) = x'75010000004C' THEN T."${colId}" END`
+/**
+ * The text ["Ann"] or [0,1] in a RefList or Attachments cell counts as a list too. The hex matches a list
+ * stored as a binary blob, so the SQL fails on it and does not skip it.
+ */
+const listRowsSql = (tableId: string, colId: string, test: string): string =>
+  `SELECT T.id FROM "${tableId}" T WHERE (SELECT ${test} AND (min(type = 'text') OR ` +
+  `min(type = 'integer')) FROM json_each(CASE WHEN json_valid(T."${colId}") AND T."${colId}" LIKE '[%' ` +
+  `OR substr(T."${colId}", 6, 6) = x'75010000004C' THEN T."${colId}" END))`
 
-/** The rows whose list cell holds one value. Only a JSON array has integer keys, so text such as 1 or {"a":1} is passed over. */
+/** The rows whose list cell holds one value. */
 export const listMemberSql = (tableId: string, colId: string): string =>
-  `SELECT T.id FROM "${tableId}" T WHERE EXISTS (SELECT 1 FROM json_each(${listCellSql(colId)}) ` +
-  "WHERE typeof(key) = 'integer' AND value = ?)"
+  listRowsSql(tableId, colId, 'max(atom = ?)')
 
 /** The rows whose list cell holds exactly two values, in that order. */
 export const wholeListSql = (tableId: string, colId: string): string =>
-  `SELECT T.id FROM "${tableId}" T WHERE json(${listCellSql(colId)}) = json_array(?, ?)`
-
-export const LIST_SQL_FAILURE =
-  'If the SQL fails with "malformed JSON", the column holds cells from before its type was changed: ' +
-  'find the rows by reading the column with grist_query.'
+  listRowsSql(tableId, colId, 'json_group_array(atom) = json_array(?, ?)')
 
 /** What an empty list cell normally holds: null, or [] where a formula finds nothing. */
 export const EMPTY_LIST: readonly unknown[] = [null, []]
@@ -532,7 +561,7 @@ function listFilterValues(
       'looking inside it, so a write filters this column only by null, for empty cells. It received ' +
       `${JSON.stringify(given.find((value) => value !== null) ?? [])}. Fix: ${BY_ROW_ID}. For the ` +
       'rows whose list holds one value, use its sql, which needs full read access to the document: ' +
-      `${listMemberSql(tableId, colId)}. ${LIST_SQL_FAILURE}`
+      `${listMemberSql(tableId, colId)}.`
   )
 }
 

@@ -14,6 +14,7 @@ import { describe, expect, test } from 'bun:test'
 import {
   assertRectangular,
   type ColumnInfo,
+  type ColumnSpec,
   compileOps,
   type DocSchema,
   encodeFilter,
@@ -22,16 +23,26 @@ import {
   projectSchema,
   type RecordFields
 } from '../src/compile.js'
+import { ApplySpecValidator } from '../src/tools/apply-spec.js'
 import type { UserAction } from '../src/ws.js'
 
-/** Fixture schema: `{T: {Col: 'Type'}}`, or `{T: {Col: {type, widgetOptions, isFormula, formula}}}` for a fuller column. */
-function docSchema(tables: Record<string, Record<string, string | ColumnInfo>>): DocSchema {
+/**
+ * Fixture schema: `{T: {Col: 'Type'}}`, or `{T: {Col: {type, widgetOptions, isFormula, formula}}}` for a
+ * fuller column. `summaryOf` names the source table of each summary table.
+ */
+function docSchema(
+  tables: Record<string, Record<string, string | ColumnInfo>>,
+  summaryOf: Record<string, string> = {}
+): DocSchema {
   return new Map(
     Object.entries(tables).map(([id, cols]) => [
       id,
-      new Map(
-        Object.entries(cols).map(([colId, c]) => [colId, typeof c === 'string' ? { type: c } : c])
-      )
+      {
+        columns: new Map(
+          Object.entries(cols).map(([colId, c]) => [colId, typeof c === 'string' ? { type: c } : c])
+        ),
+        summaryOf: summaryOf[id]
+      }
     ])
   )
 }
@@ -60,6 +71,13 @@ function only(ops: Operation[], schema: DocSchema = SCHEMA): UserAction {
   }
   return actions[0] as UserAction
 }
+
+/** A spec as a function to expect on: `compiler(schema)(...ops)` compiles when called. */
+const compiler =
+  (schema: DocSchema) =>
+  (...ops: Operation[]) =>
+  () =>
+    compileOps(ops, schema).flatMap((b) => b.actions)
 
 /** The column map of a one-record add_records — the write path's encode output. */
 function encodeWrite(fields: RecordFields): Record<string, unknown> {
@@ -193,7 +211,7 @@ describe('record grouping (#17) — no fabricated nulls', () => {
     )
     const actions = batches[0]?.actions ?? []
     expect(actions).toHaveLength(2)
-    // Deterministic signature-sorted order: "Email:Name" before "Name:Email".
+    // Spec order: one action per run of consecutive records with the same columns.
     expect(actions[0]).toEqual([
       'BulkAddOrUpdateRecord',
       'People',
@@ -244,7 +262,7 @@ describe('record grouping (#17) — no fabricated nulls', () => {
     expect(action[3]).toEqual({ Name: ['Alice', 'Bob'], Email: ['a@x.com', 'b@x.com'] })
   })
 
-  test('a heterogeneous update splits into groups that carry their own rowIds', () => {
+  test('a heterogeneous update splits into groups that carry their own rowIds, in spec order', () => {
     const batches = compileOps(
       [
         {
@@ -259,9 +277,78 @@ describe('record grouping (#17) — no fabricated nulls', () => {
       SCHEMA
     )
     expect(batches[0]?.actions).toEqual([
-      ['BulkUpdateRecord', 'T', [2], { Age: [30] }],
-      ['BulkUpdateRecord', 'T', [1], { Name: ['AliceUpd'] }]
+      ['BulkUpdateRecord', 'T', [1], { Name: ['AliceUpd'] }],
+      ['BulkUpdateRecord', 'T', [2], { Age: [30] }]
     ])
+  })
+
+  test('two updates to one row: the last write is the one stored, in one action when both name the same columns', () => {
+    const updates = (...rows: Array<[number, RecordFields]>): Operation => ({
+      op: 'update_records',
+      tableId: 'T',
+      updates: rows.map(([id, fields]) => ({ id, fields }))
+    })
+    // Different shapes: two actions, never re-sorted by column set.
+    expect(
+      compiler(SCHEMA)(updates([1, { Name: 'first', Age: 1 }], [1, { Name: 'last' }]))()
+    ).toEqual([
+      ['BulkUpdateRecord', 'T', [1], { Name: ['first'], Age: [1] }],
+      ['BulkUpdateRecord', 'T', [1], { Name: ['last'] }]
+    ])
+    // Same shape: one action naming the row once. Grist drops a value equal to the one stored
+    // before the action, and a second action would recompute row 2's trigger columns.
+    expect(
+      only([updates([1, { Name: 'Closed' }], [2, { Name: 'Closed' }], [1, { Name: 'Open' }])])
+    ).toEqual(['BulkUpdateRecord', 'T', [1, 2], { Name: ['Open', 'Closed'] }])
+  })
+
+  test('records group only while CONSECUTIVE records name the same columns; a column left out is never null-filled', () => {
+    // A filled null would store blank where the record alone stores the type default, and would
+    // suppress a trigger formula (both probed on 1.7.20).
+    const actions = compiler(SCHEMA)({
+      op: 'add_records',
+      tableId: 'T',
+      records: [{ Name: 'a' }, { Name: 'b', Age: 1 }, { Age: 2, Name: 'c' }, { Name: 'd' }]
+    })
+    expect(actions()).toEqual([
+      ['BulkAddRecord', 'T', [null], { Name: ['a'] }],
+      ['BulkAddRecord', 'T', [null, null], { Name: ['b', 'c'], Age: [1, 2] }],
+      ['BulkAddRecord', 'T', [null], { Name: ['d'] }]
+    ])
+  })
+
+  test('an upsert that repeats a key starts a new action (require values must be unique)', () => {
+    const actions = compiler(SCHEMA)({
+      op: 'upsert_records',
+      tableId: 'People',
+      records: [
+        { require: { Email: 'a@x.com' }, fields: { Name: 'first' } },
+        { require: { Email: 'b@x.com' }, fields: { Name: 'other' } },
+        { require: { Email: 'a@x.com' }, fields: { Name: 'last' } }
+      ]
+    })
+    expect(actions().map((a) => [a[2], a[3]])).toEqual([
+      [{ Email: ['a@x.com', 'b@x.com'] }, { Name: ['first', 'other'] }],
+      [{ Email: ['a@x.com'] }, { Name: ['last'] }]
+    ])
+  })
+
+  test('a key repeated as text is a repeat too: 1001 and "1001", true and "true"', () => {
+    const requires = (...keys: RecordFields[]) =>
+      compiler(SCHEMA)({
+        op: 'upsert_records',
+        tableId: 'T',
+        records: keys.map((require) => ({ require, fields: { Note: 'x' } }))
+      })().map((a) => a[2])
+    expect(requires({ Name: 1001 }, { Name: '1001' })).toEqual([
+      { Name: [1001] },
+      { Name: ['1001'] }
+    ])
+    expect(requires({ Done: true }, { Done: 'true' })).toEqual([
+      { Done: [true] },
+      { Done: ['true'] }
+    ])
+    expect(requires({ Name: 1001 }, { Name: '1002' })).toEqual([{ Name: [1001, '1002'] }])
   })
 
   test('same-shape updates coalesce into one BulkUpdateRecord', () => {
@@ -365,7 +452,7 @@ describe('golden emits — schema ops', () => {
       'AddColumn',
       'People',
       'Upper',
-      { formula: '$Name.upper()', isFormula: true }
+      { type: 'Any', formula: '$Name.upper()', isFormula: true }
     ])
 
     // Explicit isFormula:false (a trigger/default formula) is respected, and keeps the Text default.
@@ -478,22 +565,6 @@ describe('golden emits — schema ops', () => {
 })
 
 describe('golden emits — data ops', () => {
-  test('add_records unions column keys and null-fills (legal only for new rows)', () => {
-    const action = only([
-      {
-        op: 'add_records',
-        tableId: 'T',
-        records: [{ Name: 'a', Age: 1 }, { Name: 'b' }]
-      }
-    ])
-    expect(action).toEqual([
-      'BulkAddRecord',
-      'T',
-      [null, null],
-      { Name: ['a', 'b'], Age: [1, null] }
-    ])
-  })
-
   test('remove_records emits the rowIds verbatim', () => {
     expect(only([{ op: 'remove_records', tableId: 'T', rowIds: [1, 2] }])).toEqual([
       'BulkRemoveRecord',
@@ -708,7 +779,7 @@ describe('schema projection', () => {
       schema
     )
     expect([...schema.keys()]).toEqual(['People'])
-    expect([...(schema.get('People') ?? new Map()).keys()]).toEqual(['Name'])
+    expect([...(schema.get('People')?.columns.keys() ?? [])]).toEqual(['Name'])
   })
 })
 
@@ -942,7 +1013,7 @@ describe('modify_column widgetOptions MERGE over the stored options (clobber fix
       },
       { op: 'rename_column', tableId: 'T', colId: 'Amount', newColId: 'Total' }
     ])
-    expect(carried.get('T')?.get('Total')).toEqual({
+    expect(carried.get('T')?.columns.get('Total')).toEqual({
       type: 'Numeric',
       widgetOptions: '{"numMode":"currency","currency":"GBP","decimals":0}'
     })
@@ -1036,6 +1107,101 @@ describe('collision refusal — the engine suffixes a taken id and reports succe
     expect(rename('NAME')).not.toThrow()
   })
 
+  const compile = compiler(
+    docSchema(
+      {
+        People: { Name: 'Text', Team: 'Text', Pay: 'Numeric' },
+        People_summary_Team: { Team: 'Text', group: 'Any', count: 'Int', Avg: 'Any', Pay: 'Any' },
+        Orders: { Item: 'Text', Lead: 'Ref:People' }
+      },
+      { People_summary_Team: 'People' }
+    )
+  )
+
+  test('a source column id that one of its summary tables holds is refused (Grist stores count2)', () => {
+    const add = (tableId: string, colId: string) =>
+      compile({ op: 'add_column', tableId, column: { colId, type: 'Int' } })
+    const rename = (colId: string, newColId: string) =>
+      compile({ op: 'rename_column', tableId: 'People', colId, newColId })
+
+    expect(add('People', 'count')).toThrow(
+      /^operation 0 \(add_column\): Column "count" cannot be used in table "People": its summary table "People_summary_Team" has a column "count".*would store it as "count2".*rename_column "count" on "People_summary_Team" first/
+    )
+    expect(add('People', 'AVG')).toThrow(/has a column "Avg".*in any letter case/)
+    expect(add('People', 'group')).toThrow(/Fix: choose a different id\.$/)
+    expect(rename('Name', 'Count')).toThrow(/has a column "count".*rename_column would store it/)
+
+    // The summary's Pay is this column's own SUM: Grist renames the two together.
+    expect(rename('Pay', 'PAY')).not.toThrow()
+    expect(add('People', 'Free')).not.toThrow()
+    expect(add('Orders', 'count')).not.toThrow()
+    // A column the spec adds to the summary table is taken for the ops after it.
+    const mean: Operation = {
+      op: 'add_column',
+      tableId: 'People_summary_Team',
+      column: { colId: 'Mean', formula: 'AVERAGE($group.Pay)' }
+    }
+    const source: Operation = {
+      op: 'add_column',
+      tableId: 'People',
+      column: { colId: 'Mean', type: 'Int' }
+    }
+    expect(compile(mean, source)).toThrow(/^operation 1 .*has a column "Mean"/)
+  })
+
+  test('a reverseCol id the referenced table or its summary table holds is refused (Grist stores Name2)', () => {
+    const add = (colId: string, reverseCol: string): Operation => ({
+      op: 'add_column',
+      tableId: 'Orders',
+      column: { colId, type: 'Ref:People', reverseCol }
+    })
+    expect(compile(add('Who', 'name'))).toThrow(
+      /^operation 0 \(add_column\): Column "Who" sets reverseCol "name", but table "People" has a column "Name".*any letter case.*as "name2".*Fix: choose a different reverseCol/
+    )
+    expect(compile(add('Who', 'Count'))).toThrow(
+      /Column "Count" cannot be used in table "People": its summary table "People_summary_Team" has a column "count".*reverseCol would store it as "Count2"/
+    )
+    // On modify the stored type names the referenced table.
+    expect(
+      compile({
+        op: 'modify_column',
+        tableId: 'Orders',
+        colId: 'Lead',
+        changes: { reverseCol: 'Team' }
+      })
+    ).toThrow(/Column "Lead" sets reverseCol "Team", but table "People" has a column "Team"/)
+
+    const table = (...columns: ColumnSpec[]): Operation => ({
+      op: 'add_table',
+      tableId: 'Emp',
+      columns
+    })
+    expect(compile(table({ colId: 'Boss', type: 'Ref:Emp', reverseCol: 'Boss' }))).toThrow(
+      /table "Emp" has a column "Boss"/
+    )
+    expect(
+      compile(
+        table(
+          { colId: 'A', type: 'Ref:People', reverseCol: 'Staff' },
+          { colId: 'B', type: 'Ref:People', reverseCol: 'staff' }
+        )
+      )
+    ).toThrow(/Column "B" sets reverseCol "staff", but table "People" has a column "Staff"/)
+
+    expect(compile(add('Who', 'Orders'), add('Helper', 'Helps'))).not.toThrow()
+    expect(compile(table({ colId: 'Boss', type: 'Ref:Emp', reverseCol: 'Reports' }))).not.toThrow()
+  })
+
+  test('rename_table and rename_column to the id already held keep the table (Grist does nothing)', () => {
+    expect(
+      compile(
+        { op: 'rename_table', tableId: 'People', newTableId: 'People' },
+        { op: 'rename_column', tableId: 'People', colId: 'Name', newColId: 'Name' },
+        { op: 'add_records', tableId: 'People', records: [{ Name: 'z' }] }
+      )
+    ).not.toThrow()
+  })
+
   test('an id freed earlier in the spec (remove / rename) can be re-created', () => {
     const recreated: Operation[] = [
       { op: 'remove_table', tableId: 'People' },
@@ -1124,6 +1290,73 @@ describe('encodeFilter — Date/DateTime compare against the STORED epoch second
 
   test('the WRITE path is untouched — the engine’s own parser saves date strings', () => {
     expect(encodeWrite({ Due: '2026-01-31' })).toEqual({ Due: ['2026-01-31'] })
+  })
+})
+
+describe('a column with no type yet is written in one action (Grist types it from the first)', () => {
+  const empty: ColumnInfo = { type: 'Any', isFormula: true, formula: '' }
+  const compile = compiler(docSchema({ Table1: { A: empty, B: empty, Name: 'Text' } }))
+  const add = (...records: RecordFields[]): Operation => ({
+    op: 'add_records',
+    tableId: 'Table1',
+    records
+  })
+  const REFUSED =
+    /Column "Table1\.A" has no type yet, and these records reach it in \d separate writes, because they name different columns\. .*modify_column, e\.g\. changes:\{type:"Text"\} on "A", or give every record the same columns\.$/
+
+  test('add and update records that would write it across actions are refused', () => {
+    expect(compile(add({ A: '1001' }, { A: 'N/A', B: 'x' }, { A: 'AB-7' }))).toThrow(REFUSED)
+    expect(
+      compile({
+        op: 'update_records',
+        tableId: 'Table1',
+        updates: [
+          { id: 1, fields: { A: '1001' } },
+          { id: 1, fields: { A: 'N/A', B: 'x' } }
+        ]
+      })
+    ).toThrow(REFUSED)
+  })
+
+  test('for an upsert the only way out offered is a type: Grist writes new and matched rows apart', () => {
+    expect(
+      compile({
+        op: 'upsert_records',
+        tableId: 'Table1',
+        records: [
+          { require: { A: '1' }, fields: { Name: 'x' } },
+          { require: { A: 'N/A' }, fields: { Name: 'y', B: 'z' } }
+        ]
+      })
+    ).toThrow(
+      /in 2 separate writes, because they name different columns or repeat a key\. .*Fix: give it a type first with modify_column, e\.g\. changes:\{type:"Text"\} on "A"\.$/
+    )
+  })
+
+  test('one action with a value, or a column the mixed records leave out or blank, passes', () => {
+    expect(compile(add({ A: '1001' }, { A: 'N/A' }))()).toHaveLength(1)
+    expect(compile(add({ Name: 'a' }, { Name: 'b', A: '1001' }, { Name: 'c' }))()).toHaveLength(3)
+    expect(compile(add({ A: '' }, { A: '1001', B: 'x' }, { A: null }))()).toHaveLength(3)
+  })
+
+  test('it has a type once an earlier op gave it one or wrote a value to it', () => {
+    const mixed = add({ A: '1001' }, { A: 'N/A', B: 'x' })
+    const typed: Operation = {
+      op: 'modify_column',
+      tableId: 'Table1',
+      colId: 'A',
+      changes: { type: 'Text' }
+    }
+    expect(compile(typed, mixed)).not.toThrow()
+    expect(compile(add({ A: 'x' }), mixed)).not.toThrow()
+    expect(compile(add({ A: '' }), mixed)).toThrow(REFUSED)
+  })
+
+  test('an Any data column is never typed from its values, so mixed records pass', () => {
+    const data = docSchema({ T: { A: { type: 'Any', isFormula: false, formula: '' }, B: 'Text' } })
+    expect(
+      compiler(data)({ op: 'add_records', tableId: 'T', records: [{ A: 1 }, { A: 'x', B: 'y' }] })
+    ).not.toThrow()
   })
 })
 
@@ -1262,5 +1495,226 @@ describe('the "Known columns" hint lists only columns a caller may name', () => 
         schema
       )
     ).toThrow(/Available columns: Email\./)
+  })
+})
+
+describe('ids and types the engine would rewrite or store broken: input schema', () => {
+  /** The validator's messages for a spec, [] when it parses. */
+  const issues = (operations: unknown[]) => {
+    const parsed = ApplySpecValidator.safeParse({ docId: 'aaaaaaaaaaaaaaaaaaaaaa', operations })
+    return parsed.success ? [] : parsed.error.issues.map((i) => i.message)
+  }
+  const column = (column: Record<string, unknown>) => [{ op: 'add_column', tableId: 'T', column }]
+
+  test('a leading underscore is refused on table and column ids (the engine strips it)', () => {
+    const underscore = /strips a leading underscore/
+    expect(issues([{ op: 'add_table', tableId: '_T', columns: [{ colId: 'A' }] }])).toEqual([
+      expect.stringMatching(underscore)
+    ])
+    expect(issues(column({ colId: '_x' }))).toEqual([expect.stringMatching(underscore)])
+    expect(issues([{ op: 'rename_column', tableId: 'T', colId: 'A', newColId: '_B' }])).toEqual([
+      expect.stringMatching(underscore)
+    ])
+    expect(issues([{ op: 'add_table', tableId: 'T_1', columns: [{ colId: 'a_1' }] }])).toEqual([])
+  })
+
+  test('colId "id" is reserved in any letter case (the engine stores it as id2)', () => {
+    for (const colId of ['id', 'ID', 'Id']) {
+      expect(issues(column({ colId }))).toEqual([
+        expect.stringMatching(/cannot be "id" in any letter case.*"id2"/)
+      ])
+    }
+    expect(issues(column({ colId: 'Ident' }))).toEqual([])
+  })
+
+  test('colId "manualSort" is reserved: Grist keeps the row order under it', () => {
+    const reserved = [expect.stringMatching(/cannot be "manualSort".*"manualSort2".*row order/)]
+    expect(issues(column({ colId: 'manualSort' }))).toEqual(reserved)
+    expect(issues([{ op: 'add_table', tableId: 'T', columns: [{ colId: 'manualsort' }] }])).toEqual(
+      reserved
+    )
+    expect(
+      issues([{ op: 'rename_column', tableId: 'T', colId: 'A', newColId: 'manualSort' }])
+    ).toEqual(reserved)
+    // As a record key it stays open: writing it is how rows are reordered.
+    expect(
+      issues([
+        { op: 'update_records', tableId: 'T', updates: [{ id: 1, fields: { manualSort: 5 } }] }
+      ])
+    ).toEqual([])
+  })
+
+  test('the BASE type must be a Grist column type; zone and target suffixes pass', () => {
+    expect(issues(column({ colId: 'X', type: 'Bogus' }))).toEqual([
+      expect.stringMatching(/Unknown column type/)
+    ])
+    expect(
+      issues([{ op: 'modify_column', tableId: 'T', colId: 'X', changes: { type: 'Integer' } }])
+    ).toEqual([expect.stringMatching(/Unknown column type/)])
+    for (const type of ['DateTime:UTC', 'Ref:People', 'RefList:People', 'Attachments', 'Any']) {
+      expect(issues(column({ colId: 'X', type }))).toEqual([])
+    }
+  })
+})
+
+describe('a Ref target must exist at the op that types the column', () => {
+  const MISSING =
+    /references table "\w+", which does not exist at this point in the spec\. Create it with an earlier add_table op/
+
+  test('every typed column is checked, not only one with visibleCol', () => {
+    const refused = compiler(SCHEMA)
+    expect(
+      refused({ op: 'add_column', tableId: 'T', column: { colId: 'X', type: 'Ref:Nope' } })
+    ).toThrow(MISSING)
+    expect(
+      refused({
+        op: 'add_table',
+        tableId: 'Orders',
+        columns: [{ colId: 'C', type: 'RefList:Nope' }]
+      })
+    ).toThrow(MISSING)
+    expect(
+      refused({ op: 'modify_column', tableId: 'T', colId: 'Name', changes: { type: 'Ref:Nope' } })
+    ).toThrow(MISSING)
+    expect(
+      refused({ op: 'add_column', tableId: 'T', column: { colId: 'X', type: 'Ref' } })
+    ).toThrow(/type "Ref" names no referenced table\. Write it as Ref:TableId/)
+  })
+
+  test('a Ref to a table the spec creates LATER is refused; both tables first, then add_column', () => {
+    const later: Operation[] = [
+      {
+        op: 'add_table',
+        tableId: 'Orders',
+        columns: [{ colId: 'Customer', type: 'Ref:Customers' }]
+      },
+      { op: 'add_table', tableId: 'Customers', columns: [{ colId: 'Name', type: 'Text' }] }
+    ]
+    expect(() => compileOps(later, docSchema({}))).toThrow(
+      /^operation 0 \(add_table\):.*"Customers", which does not exist.*add both tables first/
+    )
+    const mutual: Operation[] = [
+      { op: 'add_table', tableId: 'Orders', columns: [{ colId: 'Qty', type: 'Int' }] },
+      { op: 'add_table', tableId: 'Customers', columns: [{ colId: 'Name', type: 'Text' }] },
+      {
+        op: 'add_column',
+        tableId: 'Orders',
+        column: { colId: 'Customer', type: 'Ref:Customers' }
+      },
+      {
+        op: 'add_column',
+        tableId: 'Customers',
+        column: { colId: 'Orders', type: 'RefList:Orders' }
+      }
+    ]
+    expect(() => compileOps(mutual, docSchema({}))).not.toThrow()
+  })
+
+  test('a change that does not set the type leaves a stored reference alone', () => {
+    const broken = docSchema({ T: { Owner: 'Ref:Gone' } })
+    const op: Operation = {
+      op: 'modify_column',
+      tableId: 'T',
+      colId: 'Owner',
+      changes: { label: 'Who' }
+    }
+    expect(only([op], broken)[0]).toBe('ModifyColumn')
+  })
+})
+
+describe('label, untyped add_column, trigger formula', () => {
+  test('a label change keeps the column id: untieColIdFromLabel rides with it', () => {
+    expect(
+      only([{ op: 'modify_column', tableId: 'T', colId: 'Name', changes: { label: 'Full Name' } }])
+    ).toEqual(['ModifyColumn', 'T', 'Name', { label: 'Full Name', untieColIdFromLabel: true }])
+    // On add the colId is sent explicitly, so a label there needs no untie.
+    expect(
+      only([{ op: 'add_column', tableId: 'T', column: { colId: 'Nick', label: 'Nick Name' } }])
+    ).toEqual(['AddColumn', 'T', 'Nick', { label: 'Nick Name', type: 'Text' }])
+  })
+
+  test('add_column with no type is Text, as add_table makes it, and the projection says so', () => {
+    const op: Operation = { op: 'add_column', tableId: 'T', column: { colId: 'Code' } }
+    expect(only([op])).toEqual(['AddColumn', 'T', 'Code', { type: 'Text' }])
+    // AddColumn's own default is an empty formula column; the type is what the action sent.
+    expect(projectSchema(SCHEMA, [op]).get('T')?.columns.get('Code')).toEqual({
+      type: 'Text',
+      isFormula: true,
+      formula: ''
+    })
+  })
+
+  test('a formula on a trigger-formula column keeps it a data column, in emit and projection', () => {
+    const deals = docSchema({
+      Deals: {
+        Stamp: { type: 'Text', isFormula: false, formula: '"auto"' },
+        Plain: { type: 'Text', isFormula: false, formula: '' }
+      }
+    })
+    const retrigger: Operation = {
+      op: 'modify_column',
+      tableId: 'Deals',
+      colId: 'Stamp',
+      changes: { formula: '"auto2"' }
+    }
+    expect(only([retrigger], deals)).toEqual([
+      'ModifyColumn',
+      'Deals',
+      'Stamp',
+      { formula: '"auto2"', isFormula: false }
+    ])
+    expect(projectSchema(deals, [retrigger]).get('Deals')?.columns.get('Stamp')).toEqual({
+      type: 'Text',
+      isFormula: false,
+      formula: '"auto2"'
+    })
+    // Still a data column, so a later write into it in the same spec is accepted.
+    const write: Operation = { op: 'add_records', tableId: 'Deals', records: [{ Stamp: 'x' }] }
+    expect(() => compileOps([retrigger, write], deals)).not.toThrow()
+    // A data column with no formula still becomes a formula column (the DSL's promise).
+    const toFormula: Operation = {
+      op: 'modify_column',
+      tableId: 'Deals',
+      colId: 'Plain',
+      changes: { formula: '1' }
+    }
+    expect(only([toFormula], deals)).toEqual([
+      'ModifyColumn',
+      'Deals',
+      'Plain',
+      { formula: '1', isFormula: true }
+    ])
+  })
+})
+
+describe('the projection copies the emitted action; rename_table retypes references', () => {
+  test('an added column is projected from what AddTable stores', () => {
+    const carried = projectSchema(docSchema({}), [
+      {
+        op: 'add_table',
+        tableId: 'Calc',
+        columns: [
+          { colId: 'Amount', type: 'Numeric' },
+          { colId: 'Double', formula: '$Amount * 2' },
+          { colId: 'Stamp', formula: 'NOW()', isFormula: false }
+        ]
+      }
+    ])
+    expect(Object.fromEntries(carried.get('Calc')?.columns ?? [])).toEqual({
+      Amount: { type: 'Numeric', isFormula: false, formula: '' },
+      Double: { type: 'Any', isFormula: true, formula: '$Amount * 2' },
+      Stamp: { type: 'Text', isFormula: false, formula: 'NOW()' }
+    })
+  })
+
+  test('rename_table then an op on a Ref column pointing at it compiles against the new id', () => {
+    const ops: Operation[] = [
+      { op: 'rename_table', tableId: 'People', newTableId: 'Humans' },
+      { op: 'modify_column', tableId: 'T', colId: 'Owner', changes: { visibleCol: 'Email' } }
+    ]
+    expect(() => compileOps(ops, SCHEMA)).not.toThrow()
+    const carried = projectSchema(SCHEMA, ops.slice(0, 1))
+    expect(carried.get('T')?.columns.get('Owner')?.type).toBe('Ref:Humans')
+    expect(carried.get('T')?.columns.get('Watchers')?.type).toBe('RefList:Humans')
   })
 })

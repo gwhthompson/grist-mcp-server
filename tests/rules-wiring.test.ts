@@ -459,3 +459,118 @@ describe('trigger formulas, reverse columns, descriptions, display re-pointing',
     expect(display?.fields.formula).toBe('$Region.Code')
   }, 60_000)
 })
+
+describe('an op with settings wired after its write is its own segment', () => {
+  test('a later description wins, and a described column or table can be renamed in the same spec', async () => {
+    const r = await apply([
+      {
+        op: 'add_column',
+        tableId: 'Orders',
+        column: { colId: 'Tip', type: 'Text', description: 'first' }
+      },
+      {
+        op: 'modify_column',
+        tableId: 'Orders',
+        colId: 'Tip',
+        changes: { description: 'second' }
+      },
+      {
+        op: 'add_column',
+        tableId: 'Orders',
+        column: { colId: 'Draft', type: 'Text', description: 'kept' }
+      },
+      { op: 'rename_column', tableId: 'Orders', colId: 'Draft', newColId: 'Final' },
+      {
+        op: 'add_table',
+        tableId: 'Notes',
+        columns: [{ colId: 'Body', type: 'Text', description: 'body' }]
+      },
+      { op: 'rename_table', tableId: 'Notes', newTableId: 'Remarks' }
+    ])
+    expect(r.message).toMatch(/^Committed/)
+    expect((await column('Orders', 'Tip')).fields.description).toBe('second')
+    expect((await column('Orders', 'Final')).fields.description).toBe('kept')
+    expect((await column('Remarks', 'Body')).fields.description).toBe('body')
+  }, 60_000)
+
+  test('trigger settings are stored before a later op renames the column or its dependency', async () => {
+    const r = await apply([
+      { op: 'add_column', tableId: 'Orders', column: { colId: 'Qty', type: 'Int' } },
+      {
+        op: 'add_column',
+        tableId: 'Orders',
+        column: { colId: 'Copy', formula: '$Qty', isFormula: false, recalcDeps: ['Qty'] }
+      },
+      { op: 'rename_column', tableId: 'Orders', colId: 'Qty', newColId: 'Quantity' },
+      {
+        op: 'add_column',
+        tableId: 'Orders',
+        column: { colId: 'Seen', formula: 'NOW()', isFormula: false, recalcWhen: 'manual' }
+      },
+      { op: 'rename_column', tableId: 'Orders', colId: 'Seen', newColId: 'Checked' }
+    ])
+    expect(r.message).toMatch(/^Committed/)
+    const quantity = await column('Orders', 'Quantity')
+    const copy = await column('Orders', 'Copy')
+    expect(refList(copy.fields.recalcDeps)).toEqual([quantity.id])
+    expect(copy.fields.formula).toBe('$Quantity')
+    expect((await column('Orders', 'Checked')).fields.recalcWhen).toBe(2)
+  }, 60_000)
+
+  test('rules, a record op, then widgetOptions on the same column keeps the rule styles', async () => {
+    const r = await apply([
+      { op: 'add_column', tableId: 'Orders', column: { colId: 'Flag', type: 'Text' } },
+      {
+        op: 'modify_column',
+        tableId: 'Orders',
+        colId: 'Flag',
+        changes: { rules: [{ formula: '$Flag == "late"', style: { fillColor: '#FFE7B1' } }] }
+      },
+      { op: 'add_records', tableId: 'Orders', records: [{ Flag: 'late' }] },
+      {
+        op: 'modify_column',
+        tableId: 'Orders',
+        colId: 'Flag',
+        changes: { widgetOptions: { alignment: 'center' } }
+      }
+    ])
+    expect(r.message).toMatch(/^Committed 4 operation\(s\) to \S+\. Pass/)
+    const flag = await column('Orders', 'Flag')
+    expect(refList(flag.fields.rules)).toHaveLength(1)
+    expect(options(flag)).toEqual({ rulesOptions: [{ fillColor: '#FFE7B1' }], alignment: 'center' })
+  }, 60_000)
+
+  test('the next ops can change and fill a reverse column, though only its wiring creates it', async () => {
+    const r = await apply([
+      {
+        op: 'add_column',
+        tableId: 'Orders',
+        column: { colId: 'Depot', type: 'Ref:Regions', reverseCol: 'DepotOrders' }
+      },
+      {
+        op: 'modify_column',
+        tableId: 'Regions',
+        colId: 'DepotOrders',
+        changes: { label: 'Orders of the depot' }
+      },
+      { op: 'add_records', tableId: 'Regions', records: [{ Name: 'East', DepotOrders: [] }] }
+    ])
+    expect(r.message).toMatch(/^Committed/)
+    expect((await column('Regions', 'DepotOrders')).fields).toMatchObject({
+      type: 'RefList:Orders',
+      label: 'Orders of the depot'
+    })
+  }, 60_000)
+
+  test('a retype to Ref, then visibleCol in a later op, wires the display', async () => {
+    const r = await apply([
+      { op: 'add_column', tableId: 'Orders', column: { colId: 'Rep', type: 'Text' } },
+      { op: 'modify_column', tableId: 'Orders', colId: 'Rep', changes: { type: 'Ref:Regions' } },
+      { op: 'modify_column', tableId: 'Orders', colId: 'Rep', changes: { visibleCol: 'Name' } }
+    ])
+    expect(r.success).toBe(true)
+    const rep = await column('Orders', 'Rep')
+    expect(rep.fields.type).toBe('Ref:Regions')
+    expect(rep.fields.visibleCol).toBe((await column('Regions', 'Name')).id)
+  }, 60_000)
+})

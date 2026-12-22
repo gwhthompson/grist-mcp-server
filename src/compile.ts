@@ -12,9 +12,10 @@
  *   of the Operation that emitted `actions[k]`. That single fact serves both
  *   error attribution AND retValue mapping — `retValues[k]` belongs to op
  *   `opIndexes[k]`, which is how the caller recovers AddTable's resolved
- *   table_id, AddColumn's colRef, and the per-group upsert counts. One op may
- *   emit several actions (grouped update/upsert) and an op that resolves to no
- *   rows emits NONE, so an op index can appear many times or not at all.
+ *   table_id, AddColumn's colRef, the per-group upsert counts and the added row
+ *   ids. One op may emit several actions (records grouped by column set, in
+ *   spec order) and an op that resolves to no rows emits NONE, so an op index
+ *   can appear many times or not at all.
  *
  * - Batches alternate by kind. `BulkAddOrUpdateRecord` cannot share an apply
  *   with schema actions, so consecutive same-kind ops merge and a kind change
@@ -139,8 +140,13 @@ export interface ColumnInfo {
 }
 /** colId → ColumnInfo, for one table. */
 export type TableColumns = ReadonlyMap<string, ColumnInfo>
-/** tableId → its columns. Built by the caller from the openDoc meta tables. */
-export type DocSchema = ReadonlyMap<string, TableColumns>
+export interface TableInfo {
+  columns: TableColumns
+  /** On a summary table: the id of the table it summarises. */
+  summaryOf?: string
+}
+/** tableId → its table. Built by the caller from the openDoc meta tables. */
+export type DocSchema = ReadonlyMap<string, TableInfo>
 
 export interface CompiledBatch {
   kind: 'schema' | 'data'
@@ -358,10 +364,11 @@ function encodeCell(value: unknown, base: string): CellValue {
 // Schema lookup
 // ─────────────────────────────────────────────────────────────────────────────
 
-type WorkingSchema = Map<string, Map<string, ColumnInfo>>
+/** A DocSchema its owner may still change. */
+export type WorkingSchema = Map<string, TableInfo & { columns: Map<string, ColumnInfo> }>
 
 function tableColumns(schema: DocSchema, tableId: string): TableColumns {
-  const cols = schema.get(tableId)
+  const cols = schema.get(tableId)?.columns
   if (cols === undefined) {
     throw new Error(
       `Table "${tableId}" does not exist in this document. Known tables: ` +
@@ -449,7 +456,7 @@ export function encodeFilter(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Record grouping (#17) — a heterogeneous bulk action blanks real data
+// Record grouping (#17): a column a record does not name stays out of its action
 // ─────────────────────────────────────────────────────────────────────────────
 
 /**
@@ -474,17 +481,16 @@ export function assertRectangular(
 }
 
 /**
- * Transpose records into Grist's parallel-array form over `keys`. Callers bucket by key-signature
- * first, so every record carries every `k`; a record MISSING `k` is the blanking hazard itself, so
- * this throws rather than fabricate a null for it (an explicit `{k: null}` is a real value).
+ * Transpose records of one column set into Grist's parallel-array form. A record MISSING a key is
+ * the blanking hazard itself, so this throws rather than fabricate a null for it (an explicit
+ * `{k: null}` is a real value).
  */
 function transpose(
   records: Array<Record<string, CellValue>>,
-  keys: string[],
   where: string
 ): Record<string, CellValue[]> {
   const out: Record<string, CellValue[]> = {}
-  for (const key of keys) {
+  for (const key of Object.keys(records[0] ?? {})) {
     out[key] = records.map((record) => {
       if (!(key in record)) {
         throw new Error(
@@ -499,87 +505,35 @@ function transpose(
   return out
 }
 
-/** Deterministic, signature-sorted group order (stable across runs with the same input). */
-function ordered<T>(buckets: Map<string, T>): T[] {
-  return [...buckets.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([, b]) => b)
-}
-
-interface UpsertGroup {
-  require: Record<string, CellValue[]>
-  fields: Record<string, CellValue[]>
-}
+const columnSet = (fields: Record<string, CellValue>): string =>
+  Object.keys(fields).sort().join(',')
 
 /**
- * Group upsert records sharing the same `(require-keys : fields-keys)` signature. A single unioned
- * BulkAddOrUpdateRecord injects null into every column a row did not name and the engine writes
- * that null — silently blanking real data (grist-core TableOperationsImpl.upsert; verified live).
+ * Split records into runs of CONSECUTIVE records with the same `shape`, one action per run. Filling
+ * an unnamed column with null instead would blank it and suppress its trigger formula; spec order
+ * makes the last write to a row win and keeps added row ids in input order. A `repeatKey` seen
+ * earlier in the run starts a new one: an upsert's require values must be unique within one action.
  */
-function groupUpsert(
-  records: Array<{ require: Record<string, CellValue>; fields: Record<string, CellValue> }>,
-  where: string
-): UpsertGroup[] {
-  const buckets = new Map<
-    string,
-    {
-      requireKeys: string[]
-      fieldsKeys: string[]
-      members: Array<{ require: Record<string, CellValue>; fields: Record<string, CellValue> }>
-    }
-  >()
+function consecutiveRuns<T>(
+  records: T[],
+  shape: (record: T) => string,
+  repeatKey?: (record: T) => string
+): T[][] {
+  const runs: T[][] = []
+  let runShape: string | undefined
+  let keys = new Set<string>()
   for (const record of records) {
-    const requireKeys = Object.keys(record.require).sort()
-    const fieldsKeys = Object.keys(record.fields).sort()
-    const key = `${requireKeys.join(',')}:${fieldsKeys.join(',')}`
-    let bucket = buckets.get(key)
-    if (!bucket) {
-      bucket = { requireKeys, fieldsKeys, members: [] }
-      buckets.set(key, bucket)
+    const recordShape = shape(record)
+    const key = repeatKey?.(record)
+    if (recordShape !== runShape || (key !== undefined && keys.has(key))) {
+      runs.push([])
+      runShape = recordShape
+      keys = new Set()
     }
-    bucket.members.push(record)
+    runs.at(-1)?.push(record)
+    if (key !== undefined) keys.add(key)
   }
-  return ordered(buckets).map((b) => ({
-    require: transpose(
-      b.members.map((m) => m.require),
-      b.requireKeys,
-      where
-    ),
-    fields: transpose(
-      b.members.map((m) => m.fields),
-      b.fieldsKeys,
-      where
-    )
-  }))
-}
-
-interface UpdateGroup {
-  rowIds: number[]
-  fields: Record<string, CellValue[]>
-}
-
-/** Group updates by fields-key signature, for the same reason `groupUpsert` exists. */
-function groupUpdate(
-  updates: Array<{ rowId: number; fields: Record<string, CellValue> }>,
-  where: string
-): UpdateGroup[] {
-  const buckets = new Map<
-    string,
-    { fieldsKeys: string[]; members: Array<Record<string, CellValue>>; rowIds: number[] }
-  >()
-  for (const update of updates) {
-    const fieldsKeys = Object.keys(update.fields).sort()
-    const key = fieldsKeys.join(',')
-    let bucket = buckets.get(key)
-    if (!bucket) {
-      bucket = { fieldsKeys, members: [], rowIds: [] }
-      buckets.set(key, bucket)
-    }
-    bucket.members.push(update.fields)
-    bucket.rowIds.push(update.rowId)
-  }
-  return ordered(buckets).map((b) => ({
-    rowIds: b.rowIds,
-    fields: transpose(b.members, b.fieldsKeys, where)
-  }))
+  return runs
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -669,38 +623,55 @@ function assertWidgetOptionValues(options: Record<string, unknown>, colId: strin
 }
 
 /**
- * visibleCol only means anything on a reference column, and it must NAME an existing column of the
- * referenced table — checked here, against the projected schema, so a typo fails compile in BOTH
- * apply and validate mode instead of passing validate and then failing apply mid-spec (the display
- * wiring itself runs only on the apply path).
+ * A Ref/RefList type must name a table that exists at this point in the spec, and visibleCol a
+ * column of that table: the engine stores `Ref:Nope` and reports success, and a Ref AddTable makes
+ * before its target table stays broken after the table arrives.
  */
-function assertVisibleColType(spec: Partial<ColumnSpec>, colId: string, schema: DocSchema): void {
-  if (spec.visibleCol === undefined) return
-  if (spec.type === undefined) {
+function assertColumnType(
+  spec: Partial<ColumnSpec>,
+  storedType: string | undefined,
+  colId: string,
+  schema: DocSchema
+): void {
+  const { visibleCol } = spec
+  if (spec.type === undefined && visibleCol === undefined) return
+  // On modify the stored type stands in for an omitted one, so visibleCol alone can re-point a display.
+  const type = spec.type ?? storedType
+  if (type === undefined) {
     throw new Error(
-      `Column "${colId}" sets visibleCol "${spec.visibleCol}" but no type. visibleCol names a ` +
+      `Column "${colId}" sets visibleCol "${visibleCol}" but no type. visibleCol names a ` +
         'column of the REFERENCED table, so the column must be a reference — add ' +
         'type:"Ref:TargetTable" (or "RefList:TargetTable").'
     )
   }
-  const target = REF_TYPE_RE.exec(spec.type)?.[1]
-  if (target === undefined) {
+  const base = baseType(type)
+  if (base !== 'Ref' && base !== 'RefList') {
+    if (visibleCol === undefined) return
     throw new Error(
-      `Column "${colId}" sets visibleCol "${spec.visibleCol}" but its type is "${spec.type}". ` +
+      `Column "${colId}" sets visibleCol "${visibleCol}" but its type is "${type}". ` +
         'visibleCol applies only to Ref:TableId / RefList:TableId columns.'
     )
   }
-  const targetCols = schema.get(target)
-  if (targetCols === undefined) {
+  const target = REF_TYPE_RE.exec(type)?.[1]
+  if (target === undefined) {
     throw new Error(
-      `Column "${colId}": type "${spec.type}" references table "${target}", which does not ` +
-        'exist at this point in the spec. Create it with an earlier add_table op, or fix the type.'
+      `Column "${colId}": type "${type}" names no referenced table. Write it as ${base}:TableId, ` +
+        `e.g. "${base}:People".`
     )
   }
-  if (!targetCols.has(spec.visibleCol)) {
+  const targetCols = schema.get(target)?.columns
+  if (targetCols === undefined) {
+    throw new Error(
+      `Column "${colId}": type "${type}" references table "${target}", which does not exist at ` +
+        'this point in the spec. Create it with an earlier add_table op, or fix the type. For two ' +
+        'tables that reference each other, add both tables first, then add each reference column ' +
+        'with add_column.'
+    )
+  }
+  if (visibleCol !== undefined && !targetCols.has(visibleCol)) {
     const available = [...targetCols.keys()].filter(isUserColumn)
     throw new Error(
-      `Column "${colId}": visibleCol "${spec.visibleCol}" is not a column of "${target}". ` +
+      `Column "${colId}": visibleCol "${visibleCol}" is not a column of "${target}". ` +
         `Available columns: ${available.join(', ')}.`
     )
   }
@@ -709,10 +680,10 @@ function assertVisibleColType(spec: Partial<ColumnSpec>, colId: string, schema: 
 /**
  * The colInfo payload shared by AddColumn and ModifyColumn (AddTable adds `id` + a type default).
  *
- * The DSL promises "a formula's presence implies a formula column unless isFormula:false" — that
- * implication is enforced HERE, because the engine does not make it: AddTable/AddColumn with a bare
- * `formula` and no isFormula mint a DATA column whose formula runs once as a default, silently
- * stringifying results into the (defaulted-Text) column and hiding formula errors from validate.
+ * The DSL promises that a formula makes a formula column unless isFormula:false, and leaves a
+ * trigger-formula column a data column. The engine makes neither promise: AddTable/AddColumn with a
+ * bare `formula` mint a DATA column whose formula runs once as a default, silently stringifying
+ * results into the (defaulted-Text) column and hiding formula errors from validate.
  */
 function colInfo(
   spec: Partial<ColumnSpec>,
@@ -721,15 +692,14 @@ function colInfo(
   /** modify_column only: the column as it stands, so widgetOptions merge over what is stored. */
   current?: ColumnInfo
 ): Record<string, unknown> {
-  // On modify the stored type stands in for an omitted one, so visibleCol alone can re-point a display.
-  assertVisibleColType({ ...spec, type: spec.type ?? current?.type }, colId, schema)
+  assertColumnType(spec, current?.type, colId, schema)
   const info: Record<string, unknown> = {}
   if (spec.type !== undefined) info.type = spec.type
   if (spec.label !== undefined) info.label = spec.label
   if (spec.description !== undefined) info.description = spec.description
   if (spec.formula !== undefined) info.formula = spec.formula
   if (spec.isFormula !== undefined) info.isFormula = spec.isFormula
-  else if (spec.formula) info.isFormula = true
+  else if (spec.formula) info.isFormula = !(current?.formula && current.isFormula === false)
   // A change of base type (Numeric → Text) makes the stored options meaningless, so it starts
   // clean — exactly what the Grist UI does. Same type (or no type) merges. The one key that
   // survives the reset is rulesOptions: the conditional-formatting STYLES, index-aligned with the
@@ -780,6 +750,18 @@ function isSchemaOp(op: Operation): op is SchemaOperation {
   return SCHEMA_OPS.has(op.op)
 }
 
+/**
+ * The AddTable / AddColumn payload. The type default is the DSL's own: a formula result forced into
+ * Text would store stringified numbers, and the engine's AddColumn default, an Any column, would
+ * become Numeric when "1001" is the first value written.
+ */
+function addedColInfo(c: ColumnSpec, schema: DocSchema): Record<string, unknown> {
+  return {
+    ...colInfo(c, c.colId, schema),
+    type: c.type ?? (c.formula && c.isFormula !== false ? 'Any' : 'Text')
+  }
+}
+
 function emitSchema(op: SchemaOperation, schema: DocSchema, current?: ColumnInfo): UserAction[] {
   switch (op.op) {
     case 'add_table': {
@@ -789,14 +771,8 @@ function emitSchema(op: SchemaOperation, schema: DocSchema, current?: ColumnInfo
             'columns:[{colId:"Name", type:"Text"}]. Do not include manualSort — Grist adds it.'
         )
       }
-      // Grist's AddTable takes `id`, not `colId`. Unspecified type defaults to Text for a data
-      // column but Any for a formula column (the DSL's documented promise) — a formula result
-      // forced into Text would store stringified numbers.
-      const columns = op.columns.map((c) => ({
-        id: c.colId,
-        ...colInfo(c, c.colId, schema),
-        type: c.type ?? (c.formula && c.isFormula !== false ? 'Any' : 'Text')
-      }))
+      // Grist's AddTable takes `id`, not `colId`.
+      const columns = op.columns.map((c) => ({ id: c.colId, ...addedColInfo(c, schema) }))
       return [['AddTable', op.tableId, columns]]
     }
     case 'rename_table':
@@ -804,9 +780,7 @@ function emitSchema(op: SchemaOperation, schema: DocSchema, current?: ColumnInfo
     case 'remove_table':
       return [['RemoveTable', op.tableId]]
     case 'add_column':
-      return [
-        ['AddColumn', op.tableId, op.column.colId, colInfo(op.column, op.column.colId, schema)]
-      ]
+      return [['AddColumn', op.tableId, op.column.colId, addedColInfo(op.column, schema)]]
     case 'modify_column': {
       if (op.changes.colId !== undefined && op.changes.colId !== op.colId) {
         throw new Error(
@@ -814,9 +788,10 @@ function emitSchema(op: SchemaOperation, schema: DocSchema, current?: ColumnInfo
             `"${op.changes.colId}" — use a rename_column op for that.`
         )
       }
-      return [
-        ['ModifyColumn', op.tableId, op.colId, colInfo(op.changes, op.colId, schema, current)]
-      ]
+      const info = colInfo(op.changes, op.colId, schema, current)
+      // A label change alone would also rename the column id to match it; this keeps the id.
+      if (op.changes.label !== undefined) info.untieColIdFromLabel = true
+      return [['ModifyColumn', op.tableId, op.colId, info]]
     }
     case 'rename_column':
       return [['RenameColumn', op.tableId, op.colId, op.newColId]]
@@ -825,19 +800,10 @@ function emitSchema(op: SchemaOperation, schema: DocSchema, current?: ColumnInfo
   }
 }
 
-function emitAddRecords(op: Extract<Operation, { op: 'add_records' }>, cols: TableColumns) {
-  const encoded = op.records.map((r) => encodeFields(r, cols, op.tableId))
-  // Union the keys across ALL records — null-fill is correct here and ONLY here: these are new
-  // rows, so a column a record never named should be empty.
-  const columns: Record<string, CellValue[]> = {}
-  for (const colId of new Set(encoded.flatMap((r) => Object.keys(r)))) {
-    columns[colId] = encoded.map((r) => r[colId] ?? null)
-  }
-  assertRectangular(columns, encoded.length, `add_records ${op.tableId}`)
-  return ['BulkAddRecord', op.tableId, encoded.map(() => null), columns] satisfies UserAction
-}
-
-function emitUpsert(op: Extract<Operation, { op: 'upsert_records' }>, cols: TableColumns) {
+function emitUpsert(
+  op: Extract<Operation, { op: 'upsert_records' }>,
+  cols: TableColumns
+): UserAction[] {
   if (op.records.some((r) => Object.keys(r.require).length === 0)) {
     throw new Error(
       `upsert_records on "${op.tableId}": every record needs a non-empty "require" — the key ` +
@@ -849,16 +815,34 @@ function emitUpsert(op: Extract<Operation, { op: 'upsert_records' }>, cols: Tabl
     update: (op.onMatch ?? 'update') === 'update',
     on_many: op.onMany ?? 'none'
   }
-  const groups = groupUpsert(
-    op.records.map((r) => ({
-      require: encodeFields(r.require, cols, op.tableId, 'match'),
-      fields: encodeFields(r.fields, cols, op.tableId)
-    })),
-    `upsert_records ${op.tableId}`
+  const where = `upsert_records ${op.tableId}`
+  const encoded = op.records.map((r) => ({
+    require: encodeFields(r.require, cols, op.tableId, 'match'),
+    fields: encodeFields(r.fields, cols, op.tableId)
+  }))
+  const runs = consecutiveRuns(
+    encoded,
+    (r) => `${columnSet(r.require)}:${columnSet(r.fields)}`,
+    (r) =>
+      JSON.stringify(
+        Object.keys(r.require)
+          .sort()
+          .map((k) => String(r.require[k]))
+      )
   )
-  return groups.map(
-    (g) => ['BulkAddOrUpdateRecord', op.tableId, g.require, g.fields, options] satisfies UserAction
-  )
+  return runs.map((run) => [
+    'BulkAddOrUpdateRecord',
+    op.tableId,
+    transpose(
+      run.map((r) => r.require),
+      where
+    ),
+    transpose(
+      run.map((r) => r.fields),
+      where
+    ),
+    options
+  ])
 }
 
 function emitData(op: DataOperation, schema: DocSchema): UserAction[] {
@@ -872,20 +856,33 @@ function emitData(op: DataOperation, schema: DocSchema): UserAction[] {
 
   const cols = tableColumns(schema, op.tableId)
   switch (op.op) {
-    case 'add_records':
-      return op.records.length > 0 ? [emitAddRecords(op, cols)] : []
+    case 'add_records': {
+      const encoded = op.records.map((r) => encodeFields(r, cols, op.tableId))
+      return consecutiveRuns(encoded, columnSet).map((run) => [
+        'BulkAddRecord',
+        op.tableId,
+        run.map(() => null),
+        transpose(run, `add_records ${op.tableId}`)
+      ])
+    }
     case 'update_records': {
-      const groups = groupUpdate(
-        op.updates.map((u) => ({
-          rowId: u.id,
-          fields: encodeFields(u.fields, cols, op.tableId)
-        })),
-        `update_records ${op.tableId}`
+      const encoded = op.updates.map(
+        (u) => [u.id, encodeFields(u.fields, cols, op.tableId)] as const
       )
-      return groups.map((g) => ['BulkUpdateRecord', op.tableId, g.rowIds, g.fields])
+      return consecutiveRuns(encoded, ([, fields]) => columnSet(fields)).map((run) => {
+        // A row goes once per action, with its last write: Grist drops a value equal to the one
+        // stored before the action, and a second action would recompute this one's trigger columns.
+        const rows = new Map(run)
+        return [
+          'BulkUpdateRecord',
+          op.tableId,
+          [...rows.keys()],
+          transpose([...rows.values()], `update_records ${op.tableId}`)
+        ]
+      })
     }
     case 'upsert_records':
-      return op.records.length > 0 ? emitUpsert(op, cols) : []
+      return emitUpsert(op, cols)
     case 'update_where': {
       // Encode BEFORE the empty-match return: a mistyped `set` is wrong whether or not
       // any row matched today, and validate mode leans on this check for tables the
@@ -907,31 +904,23 @@ function emitData(op: DataOperation, schema: DocSchema): UserAction[] {
 // Schema projection + batching
 // ─────────────────────────────────────────────────────────────────────────────
 
-/**
- * The compiler's view of a column this spec creates: the DSL's type default (Text for data, Any
- * for a formula column) and its formula-ness, so a later write into it in the same spec is judged
- * exactly as a write into a live column would be.
- */
-function projectedColumn(c: ColumnSpec): ColumnInfo {
-  return {
-    type: c.type ?? (c.formula && c.isFormula !== false ? 'Any' : 'Text'),
-    isFormula: c.isFormula ?? Boolean(c.formula),
-    formula: c.formula ?? ''
-  }
-}
-
 /** The one line of the collision refusals that is the same whichever id collided. */
 const RETRY_HINT =
   'Fix: if this spec is a retry, the previous apply already succeeded — continue from the ' +
   'current state or revert it with its undoToken; otherwise '
 
 /**
- * The existing id `wanted` would collide with, or undefined. The engine's uniqueness test is
- * CASE-INSENSITIVE (identifiers.py uppercases the avoid set), so "name" collides with "Name".
+ * The existing id `wanted` would collide with, or undefined; a rename leaves out `renamedFrom`, the
+ * id it gives up. The engine's uniqueness test is CASE-INSENSITIVE (identifiers.py uppercases the
+ * avoid set), so "name" collides with "Name".
  */
-function collidingId(existing: Iterable<string>, wanted: string): string | undefined {
+function collidingId(
+  existing: Iterable<string>,
+  wanted: string,
+  renamedFrom?: string
+): string | undefined {
   const upper = wanted.toUpperCase()
-  for (const id of existing) if (id.toUpperCase() === upper) return id
+  for (const id of existing) if (id !== renamedFrom && id.toUpperCase() === upper) return id
   return undefined
 }
 
@@ -975,14 +964,38 @@ function projectAddTable(schema: WorkingSchema, op: Extract<Operation, { op: 'ad
           `spec would still target "${twice}". Fix: give each column a distinct colId.`
       )
     }
-    cols.set(c.colId, projectedColumn(c))
+    // What AddTable stores for a field its action leaves out; projectEmitted overlays the rest.
+    cols.set(c.colId, { type: 'Text', isFormula: false, formula: '' })
   }
-  schema.set(op.tableId, cols)
+  schema.set(op.tableId, { columns: cols })
+}
+
+/** Grist also keeps a table's column ids distinct from those of its summary tables. */
+function assertFreeOnSummaries(
+  schema: WorkingSchema,
+  opName: 'add_column' | 'rename_column' | 'reverseCol',
+  tableId: string,
+  wanted: string,
+  renamedFrom?: string
+): void {
+  for (const [summaryId, { summaryOf, columns }] of schema) {
+    if (summaryOf !== tableId) continue
+    const taken = collidingId(columns.keys(), wanted, renamedFrom)
+    if (taken === undefined) continue
+    throw new Error(
+      `Column "${wanted}" cannot be used in table "${tableId}": its summary table "${summaryId}" ` +
+        `has a column "${taken}", and Grist keeps the two tables' column ids apart in any letter ` +
+        `case. ${opName} would store it as "${wanted}2", where later operations in this spec would ` +
+        'not find it. Fix: choose a different id' +
+        // Every summary formula reads $group, so that column stays.
+        (taken === 'group' ? '.' : `, or rename_column "${taken}" on "${summaryId}" first.`)
+    )
+  }
 }
 
 /** Same refusal for a column id; see projectAddTable. */
 function projectAddColumn(schema: WorkingSchema, op: Extract<Operation, { op: 'add_column' }>) {
-  const cols = schema.get(op.tableId)
+  const cols = schema.get(op.tableId)?.columns
   if (!cols) return
   const { colId } = op.column
   const existing = collidingId(cols.keys(), colId)
@@ -993,64 +1006,53 @@ function projectAddColumn(schema: WorkingSchema, op: Extract<Operation, { op: 'a
         'change the existing column, rename_column it first, or choose a different colId.'
     )
   }
-  cols.set(colId, projectedColumn(op.column))
+  assertFreeOnSummaries(schema, op.op, op.tableId, colId)
+  // AddColumn's own default is an empty formula column; projectEmitted overlays what it sends.
+  cols.set(colId, { type: 'Any', isFormula: true, formula: '' })
 }
 
-/** Mirror what colInfo emits: an explicit isFormula wins, else a non-empty formula implies one. */
-function projectModifyColumn(
-  schema: WorkingSchema,
-  op: Extract<Operation, { op: 'modify_column' }>
-) {
-  const cols = schema.get(op.tableId)
-  const info = cols?.get(op.colId)
-  if (!cols || !info) return
-  const next: ColumnInfo = { ...info }
-  if (op.changes.type !== undefined) next.type = op.changes.type
-  if (op.changes.formula !== undefined) next.formula = op.changes.formula
-  if (op.changes.isFormula !== undefined) next.isFormula = op.changes.isFormula
-  else if (op.changes.formula) next.isFormula = true
-  cols.set(op.colId, next)
+/** Same refusal for a rename; the engine also retypes every reference to the renamed table. */
+function projectRenameTable(schema: WorkingSchema, op: Extract<Operation, { op: 'rename_table' }>) {
+  const taken = collidingId(schema.keys(), op.newTableId, op.tableId)
+  if (taken !== undefined) {
+    throw new Error(
+      `Table "${op.newTableId}" already exists in this document` +
+        `${suffixedInstead('rename_table', op.newTableId, taken)}Fix: choose a different ` +
+        'newTableId, or rename_table / remove_table the existing table first.'
+    )
+  }
+  const renamed = schema.get(op.tableId) ?? { columns: new Map() }
+  schema.delete(op.tableId)
+  schema.set(op.newTableId, renamed)
+  for (const { columns: cols } of schema.values()) {
+    for (const [colId, info] of cols) {
+      if (REF_TYPE_RE.exec(info.type)?.[1] === op.tableId) {
+        cols.set(colId, { ...info, type: `${baseType(info.type)}:${op.newTableId}` })
+      }
+    }
+  }
 }
 
-/** Apply a schema op to the working schema so later ops in the same spec see its effect. */
+/** Apply a schema op's ids to the working schema; projectEmitted carries the column settings. */
 function project(schema: WorkingSchema, op: SchemaOperation): void {
   switch (op.op) {
     case 'add_table':
       projectAddTable(schema, op)
       return
-    case 'rename_table': {
-      const taken = collidingId(
-        [...schema.keys()].filter((id) => id !== op.tableId),
-        op.newTableId
-      )
-      if (taken !== undefined) {
-        throw new Error(
-          `Table "${op.newTableId}" already exists in this document` +
-            `${suffixedInstead('rename_table', op.newTableId, taken)}Fix: choose a different ` +
-            'newTableId, or rename_table / remove_table the existing table first.'
-        )
-      }
-      schema.set(op.newTableId, schema.get(op.tableId) ?? new Map())
-      schema.delete(op.tableId)
+    case 'rename_table':
+      projectRenameTable(schema, op)
       return
-    }
     case 'remove_table':
       schema.delete(op.tableId)
       return
     case 'add_column':
       projectAddColumn(schema, op)
       return
-    case 'modify_column':
-      projectModifyColumn(schema, op)
-      return
     case 'rename_column': {
-      const cols = schema.get(op.tableId)
+      const cols = schema.get(op.tableId)?.columns
       const info = cols?.get(op.colId)
       if (cols !== undefined && info !== undefined) {
-        const taken = collidingId(
-          [...cols.keys()].filter((id) => id !== op.colId),
-          op.newColId
-        )
+        const taken = collidingId(cols.keys(), op.newColId, op.colId)
         if (taken !== undefined) {
           throw new Error(
             `Column "${op.newColId}" already exists in table "${op.tableId}"` +
@@ -1058,39 +1060,66 @@ function project(schema: WorkingSchema, op: SchemaOperation): void {
               'newColId, or rename_column / remove_column the existing column first.'
           )
         }
+        assertFreeOnSummaries(schema, op.op, op.tableId, op.newColId, op.colId)
         cols.delete(op.colId)
         cols.set(op.newColId, info)
       }
       return
     }
     case 'remove_column':
-      schema.get(op.tableId)?.delete(op.colId)
+      schema.get(op.tableId)?.columns.delete(op.colId)
       return
   }
 }
 
 /**
- * Carry the widgetOptions the emitted actions wrote into the working schema, so a later
- * modify_column in the same spec merges over THIS spec's options, not the doc's stale ones.
- * Read off the wire form rather than the op, so projection and emission can never disagree.
+ * Carry the column settings the emitted action stores into the working schema, so later ops are
+ * judged against, and merge over, what the engine will hold. Read off the wire form rather than the
+ * op, so projection and emission can never disagree.
  */
-function projectOptions(schema: WorkingSchema, op: SchemaOperation, actions: UserAction[]): void {
-  const cols = schema.get(op.op === 'rename_table' ? op.newTableId : op.tableId)
-  if (!cols) return
-  const setOptions = (colId: string, info: unknown) => {
-    const options = (info as { widgetOptions?: unknown } | undefined)?.widgetOptions
-    const current = cols.get(colId)
-    if (current && typeof options === 'string')
-      cols.set(colId, { ...current, widgetOptions: options })
+function projectEmitted(schema: WorkingSchema, op: SchemaOperation, [action]: UserAction[]): void {
+  const cols = schema.get(op.tableId)?.columns
+  if (!action || !cols) return
+  const store = (colId: string, sent: Partial<ColumnInfo>) => {
+    const before = cols.get(colId)
+    if (!before) return
+    const { type, isFormula, formula, widgetOptions } = { ...before, ...sent }
+    cols.set(colId, { type, isFormula, formula, widgetOptions })
   }
-  const [action] = actions
-  if (!action) return
   if (op.op === 'add_table') {
-    for (const c of action[2] as Array<{ id: string }>) setOptions(c.id, c)
-  } else if (op.op === 'add_column') {
-    setOptions(op.column.colId, action[3])
-  } else if (op.op === 'modify_column') {
-    setOptions(op.colId, action[3])
+    for (const c of action[2] as Array<Partial<ColumnInfo> & { id: string }>) store(c.id, c)
+  } else if (op.op === 'add_column' || op.op === 'modify_column') {
+    store(action[2] as string, action[3] as Partial<ColumnInfo>)
+  }
+}
+
+/** The reverse column an op asks for: a new column in the referenced table, under the same refusals. */
+function projectReverseColumns(schema: WorkingSchema, op: SchemaOperation): void {
+  const specs =
+    op.op === 'add_table'
+      ? op.columns
+      : op.op === 'add_column'
+        ? [op.column]
+        : op.op === 'modify_column'
+          ? [{ ...op.changes, colId: op.colId }]
+          : []
+  for (const { colId, reverseCol } of specs) {
+    const type = schema.get(op.tableId)?.columns.get(colId)?.type ?? ''
+    const target = REF_TYPE_RE.exec(type)?.[1] ?? ''
+    const cols = schema.get(target)?.columns
+    if (reverseCol === undefined || cols === undefined) continue
+    const taken = collidingId(cols.keys(), reverseCol)
+    if (taken !== undefined) {
+      throw new Error(
+        `Column "${colId}" sets reverseCol "${reverseCol}", but table "${target}" has a column ` +
+          `"${taken}" at this point in the spec, and ids collide in any letter case. Grist would ` +
+          `store the reverse column as "${reverseCol}2", where later operations in this spec would ` +
+          `not find it. Fix: choose a different reverseCol, or leave it out if "${taken}" is ` +
+          `already the reverse of "${colId}".`
+      )
+    }
+    assertFreeOnSummaries(schema, 'reverseCol', target, reverseCol)
+    cols.set(reverseCol, { type: `RefList:${op.tableId}`, isFormula: false, formula: '' })
   }
 }
 
@@ -1099,15 +1128,54 @@ function projectOp(working: WorkingSchema, op: SchemaOperation): UserAction[] {
   // Project BEFORE emitting so intra-op references resolve — a self-referential add_table
   // (Manager Ref:Employees inside Employees, visibleCol Name) must see its own table. The
   // pre-projection column is what modify_column merges its widgetOptions over.
-  const current = op.op === 'modify_column' ? working.get(op.tableId)?.get(op.colId) : undefined
+  const current =
+    op.op === 'modify_column' ? working.get(op.tableId)?.columns.get(op.colId) : undefined
   project(working, op)
   const actions = emitSchema(op, working, current)
-  projectOptions(working, op, actions)
+  projectEmitted(working, op, actions)
+  projectReverseColumns(working, op)
   return actions
 }
 
+/**
+ * A column with no type and no values yet (Any, an empty formula) takes its type from the first
+ * action that writes a value to it, so a record op may write it in one action only: split over
+ * two, "1001" then "N/A" stores text in a Numeric column. After that write it is a data column.
+ */
+function settleUntypedColumns(
+  schema: WorkingSchema,
+  { op, tableId }: DataOperation,
+  actions: UserAction[]
+): void {
+  const isUpsert = op === 'upsert_records'
+  // The third item of an upsert is its key columns; of the other record actions, their row ids.
+  const written = actions.map(([, , keys, fields]) =>
+    Object.entries<CellValue[]>({ ...(isUpsert && (keys as object)), ...(fields as object) })
+  )
+  const cols = schema.get(tableId)?.columns
+  for (const [colId, info] of cols ?? []) {
+    if (info.type !== 'Any' || info.isFormula !== true || info.formula) continue
+    const writes = written.filter((columns) =>
+      columns.some(([id, values]) => id === colId && values.some((v) => (v ?? '') !== ''))
+    ).length
+    if (writes > 1) {
+      // Grist writes an upsert's new and matched rows apart, so one shape does not help there.
+      throw new Error(
+        `Column "${tableId}.${colId}" has no type yet, and these records reach it in ${writes} separate ` +
+          `writes, because they name different columns${isUpsert ? ' or repeat a key' : ''}. Grist would ` +
+          'type the column from the first write alone and store later values that do not fit as hidden ' +
+          `AltText. Fix: give it a type first with modify_column, e.g. changes:{type:"Text"} on "${colId}"` +
+          (isUpsert ? '.' : ', or give every record the same columns.')
+      )
+    }
+    if (writes === 1) cols?.set(colId, { ...info, isFormula: false })
+  }
+}
+
 function cloneSchema(schema: DocSchema): WorkingSchema {
-  return new Map([...schema].map(([tableId, cols]) => [tableId, new Map(cols)]))
+  return new Map(
+    [...schema].map(([tableId, table]) => [tableId, { ...table, columns: new Map(table.columns) }])
+  )
 }
 
 /**
@@ -1158,7 +1226,11 @@ export function compileOps(ops: Operation[], schema: DocSchema): CompiledBatch[]
     let actions: UserAction[]
     try {
       // Compile is all-or-nothing, so mutating `working` ahead of a throw discards with the rest.
-      actions = schemaOp ? projectOp(working, op) : emitData(op, working)
+      if (schemaOp) actions = projectOp(working, op)
+      else {
+        actions = emitData(op, working)
+        settleUntypedColumns(working, op, actions)
+      }
     } catch (err) {
       throw new CompileError(index, op.op, (err as Error).message, err)
     }

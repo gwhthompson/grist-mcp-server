@@ -135,6 +135,27 @@ describe('tools/list', () => {
     expect(wire).not.toContain('"rowId"') // the per-cell shape is gone
   })
 
+  test('grist_apply_spec advertises the row ids an add_records step returns', () => {
+    const schema = tools.find((t) => t.name === 'grist_apply_spec')?.outputSchema as
+      | {
+          properties?: {
+            applied?: { items?: { properties?: Record<string, Record<string, unknown>> } }
+          }
+        }
+      | undefined
+    const step = schema?.properties?.applied?.items?.properties
+    expect(step?.rowIds).toMatchObject({
+      type: 'array',
+      items: { type: 'number' },
+      description: expect.stringContaining('add_records only')
+    })
+    expect(step?.rowIdRanges).toMatchObject({
+      type: 'array',
+      items: { type: 'array', items: { type: 'number' }, minItems: 2, maxItems: 2 },
+      description: expect.stringContaining('[first, last]')
+    })
+  })
+
   test('grist_query advertises exactly its two lanes in `via`', () => {
     const schema = tools.find((t) => t.name === 'grist_query')?.outputSchema as
       | { properties?: { via?: { enum?: string[] } } }

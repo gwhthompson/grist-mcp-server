@@ -26,7 +26,9 @@
  * - The spec is walked in SEGMENTS. A pages op or a where-op ends the pending
  *   segment, because both need the engine state the preceding ops produce: pages
  *   ops read live meta tables, where-ops resolve their row ids through a filtered
- *   read. `projectSchema` carries schema effects across the boundary.
+ *   read. So does an op with effects compile.ts cannot project (a wired column, a
+ *   table or column renamed or removed). The next segment compiles against the
+ *   schema re-read from the engine; validate mode carries it with `projectSchema`.
  * - REST appears here exactly once, for that filtered read — the only piece of
  *   this tool the Comm socket cannot carry.
  * - Every engine write goes through the session recorder, which is what makes
@@ -35,14 +37,15 @@
 
 import { z } from 'zod'
 import {
-  type ColumnInfo,
+  baseType,
   type CompiledBatch,
   CompileError,
   type Operation as CompileOp,
   compileOps,
   type DocSchema,
   encodeFilter,
-  projectSchema
+  projectSchema,
+  type WorkingSchema
 } from '../compile.js'
 import type { GristEnv } from '../env.js'
 import { rest } from '../rest.js'
@@ -80,9 +83,25 @@ const PYTHON_KEYWORDS = new Set(
   ).split(' ')
 )
 
+/** The column types the Grist UI offers (UserType.ts); the rest of the engine's types are internal. */
+const GRIST_TYPES = new Set([
+  'Any',
+  'Text',
+  'Numeric',
+  'Int',
+  'Bool',
+  'Date',
+  'DateTime',
+  'Choice',
+  'ChoiceList',
+  'Ref',
+  'RefList',
+  'Attachments'
+])
+
 const DOC_ID_RE = /^[1-9A-HJ-NP-Za-km-z]{22}$/
-const TABLE_ID_RE = /^[A-Z_][A-Za-z0-9_]*$/
-const COL_ID_RE = /^[A-Za-z_][A-Za-z0-9_]*$/
+const TABLE_ID_RE = /^[A-Z][A-Za-z0-9_]*$/
+const COL_ID_RE = /^[A-Za-z][A-Za-z0-9_]*$/
 
 const DocId = z
   .string()
@@ -94,13 +113,14 @@ const DocId = z
 const TableId = z
   .string()
   .describe(
-    'Grist table ID: Python identifier starting with uppercase letter or underscore (1-64 chars). ' +
+    'Grist table ID: Python identifier starting with an uppercase letter (1-64 chars). ' +
       'Cannot be a Python keyword.'
   )
   .refine((v) => v.length > 0 && v.length <= 64, { error: 'Table ID must be 1-64 characters' })
   .refine((v) => TABLE_ID_RE.test(v), {
     error:
-      'Table ID must start with uppercase letter or underscore, followed by letters, numbers, or underscores'
+      'Table ID must start with an uppercase letter, followed by letters, numbers, or underscores. ' +
+      'Grist strips a leading underscore, so later operations would not find the table under the id given.'
   })
   .refine((v) => !PYTHON_KEYWORDS.has(v), {
     error: 'Table ID cannot be a Python keyword (Grist uses Python for formulas)'
@@ -109,15 +129,31 @@ const TableId = z
 const ColId = z
   .string()
   .describe(
-    'Grist column ID: Python identifier, 1-64 chars. Cannot be a Python keyword or start with gristHelper_.'
+    'Grist column ID: Python identifier starting with a letter, 1-64 chars. Cannot be a Python ' +
+      'keyword, "id", "manualSort", or start with gristHelper_.'
   )
   .refine((v) => v.length > 0 && v.length <= 64, { error: 'Column ID must be 1-64 characters' })
-  .refine((v) => COL_ID_RE.test(v), { error: 'Column ID must be a valid Python identifier' })
+  .refine((v) => COL_ID_RE.test(v), {
+    error:
+      'Column ID must start with a letter, followed by letters, numbers, or underscores. Grist ' +
+      'strips a leading underscore, so later operations would not find the column under the id given.'
+  })
   .refine((v) => !PYTHON_KEYWORDS.has(v), {
     error: 'Column ID cannot be a Python keyword (Grist uses Python for formulas)'
   })
   .refine((v) => !v.startsWith('gristHelper_'), {
     error: 'Column ID cannot start with gristHelper_ (reserved prefix)'
+  })
+  .refine((v) => v.toLowerCase() !== 'id', {
+    error:
+      'Column ID cannot be "id" in any letter case: every Grist table already has the row id "id", ' +
+      'so Grist would store the column as "id2" and later operations would not find it. Choose another id.'
+  })
+  .refine((v) => v.toLowerCase() !== 'manualsort', {
+    error:
+      'Column ID cannot be "manualSort" in any letter case: Grist keeps the row order in a hidden ' +
+      'column of that id, so it would store yours as "manualSort2" and later operations would ' +
+      'write into the row order. Choose another id.'
   })
 
 const Cell = z.union([
@@ -166,17 +202,31 @@ const ColumnDef = z.strictObject({
     .string()
     .describe(
       'Grist type: Text, Numeric, Int, Bool, Date, DateTime, Choice, ChoiceList, ' +
-        'Ref:TableId, RefList:TableId, Attachments. Omit → Text (or Any for a formula). ' +
-        'Required when you also set visibleCol or choices.'
+        'Ref:TableId, RefList:TableId, Attachments, Any. Omitted, it is Text (or Any for a formula). ' +
+        'Required on a new column that sets visibleCol or choices. The table a Ref/RefList names must ' +
+        'already exist (or be created by an earlier add_table op); for two tables that reference ' +
+        'each other, add both tables first, then add each reference column with add_column.'
+    )
+    .refine((v) => GRIST_TYPES.has(baseType(v)), {
+      error:
+        'Unknown column type. Use one of Text, Numeric, Int, Bool, Date, DateTime (optionally with ' +
+        'a zone, e.g. DateTime:UTC), Choice, ChoiceList, Ref:TableId, RefList:TableId, Attachments, Any.'
+    })
+    .optional(),
+  label: z
+    .string()
+    .describe(
+      'Column header text. Changing it with modify_column keeps the column id, and the column is ' +
+        'then no longer tied to its label (Grist would otherwise rename the id to match).'
     )
     .optional(),
-  label: z.string().optional(),
   description: z.string().describe('Column description (the header tooltip).').optional(),
   formula: z
     .string()
     .describe(
-      'Python formula. Its presence implies a formula column unless isFormula:false, which makes ' +
-        'a DATA column whose formula runs as a default/trigger (see recalcWhen / recalcDeps).'
+      'Python formula. It makes a formula column unless isFormula:false, which makes a DATA column ' +
+        'whose formula runs as a default/trigger (see recalcWhen / recalcDeps). A formula set by ' +
+        'modify_column on such a DATA column leaves it one; pass isFormula:true to convert it.'
     )
     .optional(),
   isFormula: z.boolean().optional(),
@@ -414,7 +464,7 @@ const operation = z.union([
     tableId: TableId,
     colId: ColId,
     changes: ColumnDef.partial().describe(
-      'Fields to change. Include type if changing widgetOptions/visibleCol/choices.'
+      'Fields to change; the rest stay as they are. type is needed only to change the type.'
     )
   }),
   z.strictObject({
@@ -440,7 +490,15 @@ const operation = z.union([
   z.strictObject({
     op: z.literal('add_records'),
     tableId: TableId,
-    records: z.array(RecordFields).describe('At least one record; column-named natural values.')
+    records: z
+      .array(RecordFields)
+      .describe(
+        'At least one record; column-named natural values. A column a record leaves out takes ' +
+          'its type default (0 for Numeric and Int, "" for Text, false for Bool, empty otherwise) ' +
+          'or its trigger formula. Records naming different columns are applied shape by shape ' +
+          'and load slower, so give every record of a bulk load the same columns. The step ' +
+          'reports the new row ids in record order: rowIds up to 1,000 records, rowIdRanges above.'
+      )
   }),
   z.strictObject({
     op: z.literal('update_records'),
@@ -705,6 +763,20 @@ const AppliedStepSchema = z.object({
   // i.e. multi-match under onMany:none, or onMissing/onMatch:skip. Derived from the
   // retValue, not a guess — 0 is omitted.
   skipped: z.number().optional(),
+  rowIds: z
+    .array(z.number())
+    .optional()
+    .describe(
+      'add_records only: the ids of the new rows, in the order of its records. Above 1,000 records ' +
+        'rowIdRanges takes its place.'
+    ),
+  rowIdRanges: z
+    .array(z.array(z.number()).length(2))
+    .optional()
+    .describe(
+      'add_records of more than 1,000 records: the ids of the new rows as [first, last] pairs, both ' +
+        'included, in the order of its records. [[5, 2004]] is 2,000 rows, record 0 being row 5.'
+    ),
   // Conditional ops (update_where/delete_where) only: how many rows the filter matched.
   // Always present for those ops (incl. dryRun previews and 0-match); the defining metric.
   matched: z.number().optional(),
@@ -775,7 +847,10 @@ export const ApplySpecOutputSchema = z.object({
   failedOpIndex: z
     .number()
     .optional()
-    .describe('apply mode, on failure: the operation that failed.'),
+    .describe(
+      'apply mode, on failure: the operation that failed. Absent when the failing engine call ' +
+        'carried several operations; the message then names their range.'
+    ),
   reverted: z
     .object({
       attempted: z.boolean(),
@@ -857,12 +932,16 @@ function isRowRulesOp(op: SpecOperation): op is RowRulesSpecOp {
   return op.op === 'set_row_rules'
 }
 
-/** A failure attributed to one operation — the only throw shape the spec walk produces. */
+/**
+ * A failure attributed to one operation, or to the range `opIndex`..`lastOpIndex` of operations
+ * that shared the failing engine call. It is the only throw shape the spec walk produces.
+ */
 class OpFailure extends Error {
   constructor(
     readonly opIndex: number,
     readonly opName: string,
-    readonly detail: string
+    readonly detail: string,
+    readonly lastOpIndex = opIndex
   ) {
     super(`operation ${opIndex} (${opName}): ${detail}`)
     this.name = 'OpFailure'
@@ -889,7 +968,7 @@ function tableIdsByRef(tables: TableDataAction): Map<number, string> {
 }
 
 /**
- * tableId → colId → type, built from the `_grist_Tables` / `_grist_Tables_column` snapshot openDoc
+ * tableId → its columns, built from the `_grist_Tables` / `_grist_Tables_column` snapshot openDoc
  * hands back for free. This is compile.ts's whole view of the document.
  */
 function buildDocSchema(meta: Record<string, TableDataAction>): DocSchema {
@@ -902,8 +981,12 @@ function buildDocSchema(meta: Record<string, TableDataAction>): DocSchema {
     )
   }
   const tableIdByRef = tableIdsByRef(tables)
-  const schema = new Map<string, Map<string, ColumnInfo>>()
-  for (const tableId of tableIdByRef.values()) schema.set(tableId, new Map())
+  const schema: WorkingSchema = new Map()
+  const summarySources = metaColumn(tables, 'summarySourceTable')
+  for (const [ref, tableId] of tableIdByRef) {
+    const sourceRef = summarySources[tables[2].indexOf(ref)] as number
+    schema.set(tableId, { columns: new Map(), summaryOf: tableIdByRef.get(sourceRef) })
+  }
 
   const parentIds = metaColumn(columns, 'parentId')
   const colIds = metaColumn(columns, 'colId')
@@ -917,7 +1000,7 @@ function buildDocSchema(meta: Record<string, TableDataAction>): DocSchema {
     if (tableId === undefined || typeof colId !== 'string') continue
     const stored = widgetOptions[i]
     const formula = formulas[i]
-    schema.get(tableId)?.set(colId, {
+    schema.get(tableId)?.columns.set(colId, {
       type: typeof types[i] === 'string' ? (types[i] as string) : 'Any',
       // What the write guard in compile.ts reads: a formula column refuses data writes.
       isFormula: isFormulas[i] === true,
@@ -1329,7 +1412,7 @@ async function wireColumn(
   colId: string,
   spec: ColumnDefSpec
 ): Promise<void> {
-  const type = spec.type ?? session.schema.get(tableId)?.get(colId)?.type
+  const type = spec.type ?? session.schema.get(tableId)?.columns.get(colId)?.type
   const { applied } = session
   if (spec.description !== undefined && op !== 'modify_column') {
     const before = session.recorded.length
@@ -1358,6 +1441,20 @@ interface UpsertRetVal {
   addRecordIds?: unknown[]
   updateRecordIds?: unknown[]
   recordIds?: unknown[]
+}
+
+/** Above this an add_records step gives ranges, so the report does not grow with the load. */
+const MAX_LISTED_ROW_IDS = 1000
+
+/** The ids in the same order, each stretch of consecutive ids as one [first, last] pair. */
+export function idRanges(ids: number[]): number[][] {
+  const ranges: Array<[number, number]> = []
+  for (const id of ids) {
+    const open = ranges.at(-1)
+    if (open !== undefined && id === open[1] + 1) open[1] = id
+    else ranges.push([id, id])
+  }
+  return ranges
 }
 
 const isUpsertRetVal = (v: unknown): v is UpsertRetVal =>
@@ -1398,9 +1495,10 @@ function summarizeUpsert(
 }
 
 /**
- * Describe one compiled operation from the engine's own answer. `rets` are this op's retValues
- * (compile.ts keeps opIndexes parallel to actions, which is how they are recovered); `solo` says the
- * op was alone in its batch, the only case where a true isModification describes it.
+ * Describe one compiled operation from the engine's own answer. `sent` is the op's first action and
+ * `rets` are its retValues (compile.ts keeps opIndexes parallel to actions, which is how both are
+ * recovered); `solo` says the op was alone in its batch, the only case where a true isModification
+ * describes it.
  *
  * biome-ignore lint/complexity/noExcessiveCognitiveComplexity: a flat exhaustive switch over the op
  * union is the intended dispatch; splitting it per-op would scatter one readable table of summaries.
@@ -1408,6 +1506,7 @@ function summarizeUpsert(
 function describeOp(
   op: PlainSpecOp,
   opIndex: number,
+  sent: UserAction,
   result: ApplyResult,
   rets: unknown[],
   solo: boolean
@@ -1457,8 +1556,20 @@ function describeOp(
         ...(renamed ? { resolvedColId: resolved } : {})
       }
     }
-    case 'modify_column':
-      return { ...base, summary: `Modified column ${op.tableId}.${op.colId}` }
+    case 'modify_column': {
+      const keptAsData =
+        op.changes.isFormula === undefined &&
+        (sent[3] as { isFormula?: boolean }).isFormula === false
+      return {
+        ...base,
+        summary:
+          `Modified column ${op.tableId}.${op.colId}` +
+          (keptAsData
+            ? '. It stays a data column: the formula fills new and triggered cells and the stored ' +
+              'values are kept. Pass isFormula:true to convert it to a formula column.'
+            : '')
+      }
+    }
     case 'rename_column': {
       const resolved = typeof rets[0] === 'string' ? rets[0] : op.newColId
       const renamed = resolved !== op.newColId
@@ -1472,8 +1583,15 @@ function describeOp(
     }
     case 'remove_column':
       return { ...base, summary: `Removed column ${op.tableId}.${op.colId}` }
-    case 'add_records':
-      return { ...base, summary: `Added ${op.records.length} record(s) to ${op.tableId}` }
+    case 'add_records': {
+      // One BulkAddRecord per run of records, in record order, each returning its new row ids.
+      const rowIds = (rets as number[][]).flat()
+      return {
+        ...base,
+        summary: `Added ${op.records.length} record(s) to ${op.tableId}`,
+        ...(rowIds.length > MAX_LISTED_ROW_IDS ? { rowIdRanges: idRanges(rowIds) } : { rowIds })
+      }
+    }
     case 'update_records':
       // BulkUpdateRecord returns null per action — the engine reports no count. The only wire signal
       // is isModification: false ⇒ every submitted value already matched. A missing rowId would have
@@ -1550,20 +1668,30 @@ interface ApplySession {
   /** Undo entries, oldest-first, across compiled batches AND pages ops. */
   recorded: RecordedApply[]
   applied: AppliedStep[]
-  /** The doc schema, projected forward as the spec's own schema ops are applied. */
+  /** The doc schema, re-read from the engine as the walk goes. */
   schema: DocSchema
 }
+
+/** What Grist's bare "require values must be unique" means once compile has split the plain repeats. */
+const REPEATED_KEY =
+  'two upsert_records records have the same require key once Grist reads the values (5 and "5.0", ' +
+  'true and 1, or a date and its epoch seconds are each one key), and one engine call cannot match ' +
+  'a key twice ("require values must be unique"). Fix: write the key in the same form in both ' +
+  'records, which then apply in order, or merge them into one record.'
 
 async function applyOrFail(
   session: ApplySession,
   opIndex: number,
   op: string,
-  actions: UserAction[]
+  actions: UserAction[],
+  lastOpIndex = opIndex
 ): Promise<ApplyResult> {
   try {
     return await session.apply(actions)
   } catch (err) {
-    throw new OpFailure(opIndex, op, (err as Error).message)
+    const { message } = err as Error
+    const detail = message.includes('require values must be unique') ? REPEATED_KEY : message
+    throw new OpFailure(opIndex, op, detail, lastOpIndex)
   }
 }
 
@@ -1579,25 +1707,24 @@ async function applyBatch(
   indexes: number[]
 ): Promise<void> {
   const locals = opsInBatch(batch)
-  const firstLocal = locals[0] as number
+  // Grist answers a failed call with one error and no action index, so a failure of a call that
+  // carried several ops is reported against their whole range.
   const result = await applyOrFail(
     session,
-    indexes[firstLocal] as number,
-    ops[firstLocal]?.op ?? 'operation',
-    batch.actions
+    indexes[locals[0] as number] as number,
+    [...new Set(locals.map((local) => ops[local]?.op))].join(', '),
+    batch.actions,
+    indexes[locals.at(-1) as number]
   )
 
-  const perOp = locals.map((local) => ({
-    op: ops[local] as PlainSpecOp,
-    opIndex: indexes[local] as number,
-    rets: result.retValues.filter((_, k) => batch.opIndexes[k] === local)
-  }))
-  for (const { op, opIndex, rets } of perOp) {
-    session.applied.push(describeOp(op, opIndex, result, rets, locals.length === 1))
-  }
-  // Display, rules, trigger and reverse wiring run AFTER the column exists — every one of
-  // them needs an id the engine only hands out on the write.
-  for (const { op, opIndex, rets } of perOp) {
+  for (const local of locals) {
+    const op = ops[local] as PlainSpecOp
+    const opIndex = indexes[local] as number
+    const rets = result.retValues.filter((_, k) => batch.opIndexes[k] === local)
+    const sent = batch.actions[batch.opIndexes.indexOf(local)] as UserAction
+    session.applied.push(describeOp(op, opIndex, sent, result, rets, locals.length === 1))
+    // Display, rules, trigger and reverse wiring run AFTER the column exists — every one of
+    // them needs an id the engine only hands out on the write.
     for (const w of columnWirings(op, rets)) {
       await wireColumn(session, opIndex, op.op, w.tableId, w.colId, w.spec)
     }
@@ -1731,9 +1858,19 @@ async function runPagesOp(
   }
 }
 
+/** Ops the engine carries into other tables: summary tables follow their source, references are retyped. */
+const REACHES_OTHER_TABLES = new Set<SpecOperation['op']>([
+  'rename_table',
+  'remove_table',
+  'rename_column',
+  'remove_column'
+])
+
 /**
  * Walk the spec. Compilable ops accumulate into a segment that flushes when a pages or where op
- * needs the engine state they produce — both read the document, so neither can be compiled ahead.
+ * needs the engine state they produce (both read the document, so neither can be compiled ahead),
+ * after an op that reaches other tables, and around an op with post-write wiring, which names
+ * columns by id and stores what later ops change or compile against.
  */
 async function walkSpec(session: ApplySession, operations: SpecOperation[]): Promise<void> {
   let pending: PlainSpecOp[] = []
@@ -1749,15 +1886,22 @@ async function walkSpec(session: ApplySession, operations: SpecOperation[]): Pro
     if (isPagesOp(op)) {
       await flush()
       session.applied.push(await runPagesOp(session, op, i))
+      // A groupBy widget may have minted a summary table that later ops in the spec name.
+      session.schema = buildDocSchema(await liveMeta(session.doc))
     } else if (isWhereOp(op)) {
       await flush()
       session.applied.push(await runWhereOp(session, op, i))
+      // `set` gives a column with no type yet its type.
+      session.schema = buildDocSchema(await liveMeta(session.doc))
     } else if (isRowRulesOp(op)) {
       await flush()
       session.applied.push(await runRowRulesOp(session, op, i))
     } else {
+      const ownSegment = columnWirings(op, []).length > 0
+      if (ownSegment) await flush()
       pending.push(op)
       indexes.push(i)
+      if (ownSegment || REACHES_OTHER_TABLES.has(op.op)) await flush()
     }
   }
   await flush()
@@ -1824,14 +1968,15 @@ function applySuccess(
   token: UndoToken | undefined,
   note: string
 ): ApplySpecOutput {
-  const committed = token ? applied.filter((s) => s.actionNum >= 0 && s.modified !== false) : []
-  const previewed = applied.filter((s) => s.dryRun === true)
-  const noOps = applied.length - committed.length - previewed.length
+  const opCount = (steps: AppliedStep[]) => new Set(steps.map((s) => s.opIndex)).size
+  const committed = token
+    ? opCount(applied.filter((s) => s.actionNum >= 0 && s.modified !== false))
+    : 0
+  const previewed = opCount(applied.filter((s) => s.dryRun === true))
+  const noOps = opCount(applied) - committed - previewed
   const skipped = applied.reduce((n, s) => n + (s.skipped ?? 0), 0)
   const caveats =
-    (previewed.length > 0
-      ? `; ${previewed.length} op(s) previewed (dry run, nothing written)`
-      : '') +
+    (previewed > 0 ? `; ${previewed} op(s) previewed (dry run, nothing written)` : '') +
     (noOps > 0 ? `; ${noOps} op(s) changed nothing (0 rows matched, or already current)` : '') +
     (skipped > 0 ? `; ${skipped} upsert record(s) skipped (no write)` : '')
   const undoHint = token
@@ -1843,7 +1988,7 @@ function applySuccess(
     docId,
     applied,
     ...(token ? { undoToken: token, atomicityNote: BUNDLE_NOTE } : {}),
-    message: `Committed ${committed.length} operation(s) to ${docId}${caveats}.${note}${undoHint}`
+    message: `Committed ${committed} operation(s) to ${docId}${caveats}.${note}${undoHint}`
   }
 }
 
@@ -1863,14 +2008,22 @@ function applyFailure(
   { walked, clientGone }: { walked: boolean; clientGone: boolean }
 ): ApplySpecOutput {
   const named = failure.opIndex >= 0
-  const operation = `${failure.opIndex} (${failure.opName})`
+  const exact = failure.lastOpIndex === failure.opIndex
+  const operation = exact
+    ? ` ${failure.opIndex} (${failure.opName})`
+    : `s ${failure.opIndex} to ${failure.lastOpIndex} ` +
+      `(${failure.lastOpIndex - failure.opIndex + 1} operations: ${failure.opName}), applied ` +
+      'together in one engine call,'
   const failed = named
-    ? `Operation ${operation}`
+    ? `Operation${operation}`
     : `The spec${walked ? ' (every operation had committed)' : ''}`
-  const stopped = named ? `before operation ${operation} finished` : 'after its last operation'
+  const stopped = named ? `before operation${operation} finished` : 'after its last operation'
+  const detail =
+    (failure.detail.endsWith('.') ? failure.detail : `${failure.detail}.`) +
+    (exact ? '' : ' Grist reports one error for the whole call, not which of them caused it.')
   const cause = clientGone
-    ? `The call stopped ${stopped}: ${CLIENT_GONE}`
-    : `${failed} failed: ${failure.detail}`
+    ? `The call stopped ${stopped}: ${CLIENT_GONE}.`
+    : `${failed} failed: ${detail}`
   const stranded = token !== undefined && !reverted.reverted
   const retryable = stranded && reverted.actionNum === undefined
   const remedy = retryable
@@ -1882,12 +2035,12 @@ function applyFailure(
     docId,
     applied,
     partial: token !== undefined,
-    ...(named && !clientGone ? { failedOpIndex: failure.opIndex } : {}),
+    ...(named && exact && !clientGone ? { failedOpIndex: failure.opIndex } : {}),
     ...(retryable ? { undoToken: token } : {}),
     reverted,
     atomicityNote: BUNDLE_NOTE,
     message:
-      `${cause}${cause.endsWith('.') ? '' : '.'} ${reverted.note}.` +
+      `${cause} ${reverted.note}.` +
       (stranded
         ? ' Any change the committed applies made is still on the doc; do NOT re-run the spec (it would ' +
           'apply twice). `applied` may not list every write of an operation that stopped part-way. ' +

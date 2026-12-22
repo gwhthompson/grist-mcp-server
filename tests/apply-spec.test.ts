@@ -20,7 +20,8 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { type GristEnv, getEnv } from '../src/env.js'
 import { rest } from '../src/rest.js'
-import { type ApplySpecParams, runApplySpec } from '../src/tools/apply-spec.js'
+import { type ApplySpecParams, idRanges, runApplySpec } from '../src/tools/apply-spec.js'
+import { type UserAction, withDoc } from '../src/ws.js'
 import {
   addRecords,
   createTable,
@@ -35,6 +36,8 @@ import { ensureGrist } from './preload.js'
 let env: GristEnv
 let wsId: number
 let docId: string
+
+type Operations = Exclude<ApplySpecParams['operations'], string | undefined>
 
 const apply = (operations: ApplySpecParams['operations']) =>
   runApplySpec(env, { docId, operations })
@@ -784,4 +787,579 @@ describe('review locks — maxRows cap, stringified operations', () => {
       /JSON operations array/
     )
   })
+})
+
+/** The stored meta of a table's columns, by column id, over the REST columns endpoint. */
+async function columnMeta(
+  tableId: string,
+  doc = docId
+): Promise<Record<string, Record<string, unknown>>> {
+  const { columns } = await rest<{
+    columns: Array<{ id: string; fields: Record<string, unknown> }>
+  }>(env, 'GET', `/docs/${doc}/tables/${tableId}/columns`)
+  return Object.fromEntries(columns.map((c) => [c.id, c.fields]))
+}
+
+describe('engine facts the compiler relies on (probed on 1.7.20)', () => {
+  test('AddColumn and RenameColumn strip a leading underscore; "id" and "manualSort" are stored with a 2', async () => {
+    await createTable(env, docId, 'EngineIds', textColumns('Name'))
+    await withDoc(env, docId, async (doc) => {
+      const { retValues } = await doc.applyUserActions([
+        ['AddColumn', 'EngineIds', '_lead', {}],
+        ['AddColumn', 'EngineIds', 'id', {}],
+        ['RenameColumn', 'EngineIds', 'Name', '_name'],
+        ['AddTable', 'EngineSort', [{ id: 'manualSort', type: 'Text' }]]
+      ])
+      expect(retValues).toEqual([
+        expect.objectContaining({ colId: 'lead' }),
+        expect.objectContaining({ colId: 'id2' }),
+        'name',
+        expect.objectContaining({ columns: ['manualSort2'] })
+      ])
+    })
+  }, 60_000)
+
+  test('a Ref column AddTable makes before its target table exists stays broken after it arrives', async () => {
+    await withDoc(env, docId, async (doc) => {
+      await doc.applyUserActions([
+        ['AddTable', 'EarlyRef', [{ id: 'Target', type: 'Ref:LateTarget', isFormula: false }]],
+        ['AddTable', 'LateTarget', [{ id: 'N', type: 'Text', isFormula: false }]],
+        ['AddRecord', 'LateTarget', null, { N: 'x' }]
+      ])
+      expect(
+        doc.applyUserActions([['AddRecord', 'EarlyRef', null, { Target: 1 }]])
+      ).rejects.toThrow(/AttributeError.*table_id/)
+    })
+  }, 60_000)
+
+  test('BulkAddRecord returns its row ids; an omitted column takes its trigger formula or type default, an explicit null neither', async () => {
+    await createTable(env, docId, 'EngineDefaults', [
+      { id: 'Name', fields: { type: 'Text' } },
+      { id: 'Num', fields: { type: 'Numeric' } },
+      { id: 'Stamp', fields: { type: 'Text', isFormula: false, formula: '"auto"' } }
+    ])
+    await withDoc(env, docId, async (doc) => {
+      const { retValues } = await doc.applyUserActions([
+        ['BulkAddRecord', 'EngineDefaults', [null, null], { Name: ['a', 'b'] }],
+        ['BulkAddRecord', 'EngineDefaults', [null], { Name: ['c'], Num: [null], Stamp: [null] }]
+      ])
+      expect(retValues).toEqual([[1, 2], [3]])
+    })
+    const rows = await records(env, docId, 'EngineDefaults')
+    expect(rows.map((r) => [r.fields.Num, r.fields.Stamp])).toEqual([
+      [0, 'auto'],
+      [0, 'auto'],
+      [null, null]
+    ])
+  }, 60_000)
+
+  test('BulkUpdateRecord drops a value equal to the one stored before it, so a repeated row loses its last write', async () => {
+    await createTable(env, docId, 'EngineTrim', textColumns('Status'))
+    await addRecords(env, docId, 'EngineTrim', [{ Status: 'Open' }, { Status: 'Open' }])
+    await withDoc(env, docId, (doc) =>
+      doc.applyUserActions([
+        ['BulkUpdateRecord', 'EngineTrim', [1, 2, 1], { Status: ['Closed', 'Closed', 'Open'] }]
+      ])
+    )
+    expect((await records(env, docId, 'EngineTrim')).map((r) => r.fields.Status)).toEqual([
+      'Closed',
+      'Closed'
+    ])
+  }, 60_000)
+
+  test('a value given to a trigger column outlasts its recalculation only in the last action of a call', async () => {
+    await createTable(env, docId, 'EngineTrigger', [{ id: 'Qty', fields: { type: 'Int' } }])
+    await addRecords(env, docId, 'EngineTrigger', [{ Qty: 1 }])
+    await apply([
+      {
+        op: 'add_column',
+        tableId: 'EngineTrigger',
+        column: { colId: 'By', formula: '"auto"', isFormula: false, recalcDeps: ['Qty'] }
+      }
+    ])
+    const update = (Qty: number): UserAction => [
+      'BulkUpdateRecord',
+      'EngineTrigger',
+      [1],
+      { Qty: [Qty], By: ['given'] }
+    ]
+    const by = async () => (await records(env, docId, 'EngineTrigger'))[0]?.fields.By
+    await withDoc(env, docId, async (doc) => {
+      await doc.applyUserActions([update(2)])
+      expect(await by()).toBe('given')
+      await doc.applyUserActions([update(3), ['BulkAddRecord', 'EngineTrigger', [null], {}]])
+      expect(await by()).toBe('auto')
+    })
+  }, 60_000)
+
+  test('an empty Any formula column is typed by the first action that writes a value; an Any data column never is', async () => {
+    await withDoc(env, docId, async (doc) => {
+      await doc.applyUserActions([
+        ['AddTable', 'EngineGuess', [{ id: 'Data', type: 'Any' }]],
+        ['AddColumn', 'EngineGuess', 'Split', { type: 'Any' }],
+        ['AddColumn', 'EngineGuess', 'Whole', { type: 'Any' }],
+        ['AddColumn', 'EngineGuess', 'BlankFirst', { type: 'Any' }]
+      ])
+      const meta = async () => {
+        const columns = Object.entries(await columnMeta('EngineGuess'))
+        return columns.map(([id, { type, isFormula }]) => [id, type, isFormula])
+      }
+      expect(await meta()).toEqual([
+        ['Data', 'Any', false],
+        ['Split', 'Any', true],
+        ['Whole', 'Any', true],
+        ['BlankFirst', 'Any', true]
+      ])
+      const add = (columns: Record<string, unknown[]>, rows: null[] = [null]): UserAction => [
+        'BulkAddRecord',
+        'EngineGuess',
+        rows,
+        columns
+      ]
+      await doc.applyUserActions([
+        add({ Data: ['1001'], Split: ['1001'], BlankFirst: [''] }),
+        add({ Data: ['N/A'], Split: ['N/A'], BlankFirst: ['N/A'] }),
+        add({ Whole: ['1001', 'N/A'] }, [null, null])
+      ])
+      expect(await meta()).toEqual([
+        ['Data', 'Any', false],
+        ['Split', 'Numeric', false],
+        ['Whole', 'Text', false],
+        ['BlankFirst', 'Text', false]
+      ])
+    })
+  }, 60_000)
+
+  test('a source column id held by one of its summary tables is stored with a 2; renaming a table to its own id does nothing', async () => {
+    await createTable(env, docId, 'EngineSummary', textColumns('Name', 'Team'))
+    await apply([
+      {
+        op: 'create_page',
+        name: 'EngineSummary',
+        widgets: [{ tableId: 'EngineSummary', groupBy: ['Team'] }]
+      }
+    ])
+    await withDoc(env, docId, async (doc) => {
+      const { retValues } = await doc.applyUserActions([
+        ['AddColumn', 'EngineSummary', 'Count', { type: 'Int' }],
+        ['RenameColumn', 'EngineSummary', 'Name', 'group']
+      ])
+      expect(retValues).toEqual([expect.objectContaining({ colId: 'Count2' }), 'group2'])
+      const same = await doc.applyUserActions([['RenameTable', 'EngineSummary', 'EngineSummary']])
+      expect([same.retValues, same.isModification]).toEqual([['EngineSummary'], false])
+
+      const reverse = await doc.applyUserActions([
+        ['AddTable', 'EngineRef', [{ id: 'To', type: 'Ref:EngineSummary' }]],
+        ['AddReverseColumn', 'EngineRef', 'To'],
+        ['RenameColumn', 'EngineSummary', 'EngineRef', 'team']
+      ])
+      expect(reverse.retValues[2]).toBe('team2')
+    })
+  }, 60_000)
+})
+
+describe('what the engine stores matches the spec', () => {
+  test('a label change keeps the column id, so a later op in the spec still finds it', async () => {
+    await createTable(env, docId, 'Labelled', textColumns('Email'))
+    const result = await apply([
+      { op: 'modify_column', tableId: 'Labelled', colId: 'Email', changes: { label: 'E-mail' } },
+      { op: 'add_records', tableId: 'Labelled', records: [{ Email: 'a@x.com' }] }
+    ])
+    expect(result.success).toBe(true)
+    expect((await columnMeta('Labelled')).Email).toMatchObject({
+      label: 'E-mail',
+      untieColIdFromLabel: true
+    })
+    expect((await records(env, docId, 'Labelled')).map((r) => r.fields.Email)).toEqual(['a@x.com'])
+  }, 60_000)
+
+  test('records of mixed shapes: an omitted column takes its trigger formula or default, and rowIds come back in record order', async () => {
+    await createTable(env, docId, 'Triggered', [
+      { id: 'Name', fields: { type: 'Text' } },
+      { id: 'Num', fields: { type: 'Numeric' } },
+      { id: 'Stamp', fields: { type: 'Text', isFormula: false, formula: '"auto"' } }
+    ])
+    const result = await apply([
+      {
+        op: 'add_records',
+        tableId: 'Triggered',
+        records: [
+          { Name: 'a', Num: 5, Stamp: 'manual' },
+          { Name: 'b' },
+          { Name: 'c', Num: 7, Stamp: 'typed' }
+        ]
+      }
+    ])
+    expect(result.success).toBe(true)
+    const rows = await records(env, docId, 'Triggered')
+    const byId = new Map(rows.map((r) => [r.id, r.fields]))
+    const rowIds = result.applied?.[0]?.rowIds ?? []
+    expect(rowIds.map((id) => byId.get(id)?.Name)).toEqual(['a', 'b', 'c'])
+    expect(byId.get(rowIds[1] as number)).toMatchObject({ Num: 0, Stamp: 'auto' })
+  }, 60_000)
+
+  test('a formula set on a trigger-formula column keeps it a data column and its values', async () => {
+    await createTable(env, docId, 'Retrigger', [
+      { id: 'Stamp', fields: { type: 'Text', isFormula: false, formula: '"auto"' } }
+    ])
+    await addRecords(env, docId, 'Retrigger', [{ Stamp: 'manual-1' }, { Stamp: 'manual-2' }])
+    const result = await apply([
+      { op: 'modify_column', tableId: 'Retrigger', colId: 'Stamp', changes: { formula: '"auto2"' } }
+    ])
+    expect(result.success).toBe(true)
+    expect(result.applied?.[0]?.summary).toMatch(/stays a data column.*Pass isFormula:true/)
+    expect((await columnMeta('Retrigger')).Stamp).toMatchObject({
+      isFormula: false,
+      formula: '"auto2"'
+    })
+    expect((await records(env, docId, 'Retrigger')).map((r) => r.fields.Stamp)).toEqual([
+      'manual-1',
+      'manual-2'
+    ])
+  }, 60_000)
+
+  test('add_column with no type is Text, so a code like "1001" stays text', async () => {
+    await createTable(env, docId, 'Codes', textColumns('Name'))
+    const result = await apply([
+      { op: 'add_column', tableId: 'Codes', column: { colId: 'Code' } },
+      { op: 'add_records', tableId: 'Codes', records: [{ Name: 'x', Code: '1001' }] }
+    ])
+    expect(result.success).toBe(true)
+    expect((await columnMeta('Codes')).Code?.type).toBe('Text')
+    expect((await records(env, docId, 'Codes'))[0]?.fields.Code).toBe('1001')
+  }, 60_000)
+
+  test('two writes to one row apply in spec order, and an upsert may repeat a key', async () => {
+    await createTable(env, docId, 'Ordered', textColumns('Name', 'Note'))
+    const [rowId, otherId] = await addRecords(env, docId, 'Ordered', [
+      { Name: 'orig', Note: 'Open' },
+      { Name: 'other', Note: 'Open' }
+    ])
+    const id = rowId as number
+    const result = await apply([
+      {
+        op: 'update_records',
+        tableId: 'Ordered',
+        updates: [
+          { id, fields: { Note: 'Open', Name: 'first' } },
+          { id, fields: { Name: 'last' } }
+        ]
+      },
+      {
+        op: 'update_records',
+        tableId: 'Ordered',
+        updates: [
+          { id, fields: { Note: 'Closed' } },
+          { id: otherId as number, fields: { Note: 'Closed' } },
+          { id, fields: { Note: 'Open' } }
+        ]
+      },
+      {
+        op: 'upsert_records',
+        tableId: 'Ordered',
+        records: [
+          { require: { Name: 'key' }, fields: { Note: 'first' } },
+          { require: { Name: 'key' }, fields: { Note: 'last' } }
+        ]
+      }
+    ])
+    expect(result.success).toBe(true)
+    const rows = await records(env, docId, 'Ordered')
+    expect(rows.map((r) => [r.fields.Name, r.fields.Note])).toEqual([
+      ['last', 'Open'],
+      ['other', 'Closed'],
+      ['key', 'last']
+    ])
+  }, 60_000)
+
+  test('a repeated row in one update_records leaves the values other rows give a trigger column', async () => {
+    await createTable(env, docId, 'Signed', [{ id: 'Qty', fields: { type: 'Int' } }])
+    await addRecords(env, docId, 'Signed', [{ Qty: 1 }, { Qty: 1 }])
+    const by = (colId: string, trigger: { recalcWhen: 'manual' } | { recalcDeps: string[] }) => ({
+      op: 'add_column' as const,
+      tableId: 'Signed',
+      column: { colId, type: 'Text', formula: '"auto"', isFormula: false, ...trigger }
+    })
+    const result = await apply([
+      by('ByHand', { recalcWhen: 'manual' }),
+      by('ByQty', { recalcDeps: ['Qty'] }),
+      {
+        op: 'update_records',
+        tableId: 'Signed',
+        updates: [
+          { id: 1, fields: { Qty: 2, ByHand: 'one', ByQty: 'one' } },
+          { id: 2, fields: { Qty: 2, ByHand: 'two', ByQty: 'two' } },
+          { id: 1, fields: { Qty: 3, ByHand: 'three', ByQty: 'three' } }
+        ]
+      }
+    ])
+    expect(result.success).toBe(true)
+    expect(
+      (await records(env, docId, 'Signed')).map((r) => [
+        r.fields.Qty,
+        r.fields.ByHand,
+        r.fields.ByQty
+      ])
+    ).toEqual([
+      [3, 'three', 'three'],
+      [2, 'two', 'two']
+    ])
+  }, 60_000)
+
+  test('add_records lists the new row ids up to 1,000 records and gives ranges above', async () => {
+    await createTable(env, docId, 'Loaded', [
+      { id: 'N', fields: { type: 'Int' } },
+      { id: 'Note', fields: { type: 'Text' } }
+    ])
+    const load = async (rows: Array<Record<string, string | number>>) => {
+      const result = await apply([{ op: 'add_records', tableId: 'Loaded', records: rows }])
+      const { rowIds, rowIdRanges } = result.applied?.[0] ?? {}
+      return { rowIds, rowIdRanges }
+    }
+    const numbered = (count: number, from: number) =>
+      Array.from({ length: count }, (_, i) => ({ N: from + i }))
+
+    expect(await load(numbered(2, 0))).toEqual({ rowIds: [1, 2], rowIdRanges: undefined })
+    expect((await load(numbered(1000, 2))).rowIds).toHaveLength(1000)
+    expect(await load(numbered(1001, 1002))).toEqual({
+      rowIds: undefined,
+      rowIdRanges: [[1003, 2003]]
+    })
+
+    const { rowIds, rowIdRanges } = await load(
+      numbered(1200, 2003).map((r, i) => (i % 3 === 0 ? { ...r, Note: 'x' } : r))
+    )
+    expect(rowIds).toBeUndefined()
+    const expanded = (rowIdRanges ?? []).flatMap(([first, last]) =>
+      Array.from(
+        { length: (last as number) - (first as number) + 1 },
+        (_, i) => (first as number) + i
+      )
+    )
+    const stored = new Map(
+      (await records(env, docId, 'Loaded')).map((r) => [r.id, r.fields.N as number])
+    )
+    expect(expanded.map((id) => stored.get(id))).toEqual(numbered(1200, 2003).map((r) => r.N))
+  }, 60_000)
+
+  test('row id ranges keep the order and break at every gap', () => {
+    expect(idRanges([4, 5, 6, 9, 2, 3])).toEqual([
+      [4, 6],
+      [9, 9],
+      [2, 3]
+    ])
+  })
+
+  test('an upsert key repeated in another written form: as text it applies in order, otherwise the refusal says what to do', async () => {
+    await createTable(env, docId, 'Keyed', [
+      { id: 'Code', fields: { type: 'Text' } },
+      { id: 'Num', fields: { type: 'Numeric' } },
+      { id: 'Note', fields: { type: 'Text' } }
+    ])
+    type Key = Record<string, string | number>
+    const upsert = (first: Key, last: Key) =>
+      apply([
+        {
+          op: 'upsert_records',
+          tableId: 'Keyed',
+          records: [
+            { require: first, fields: { Note: 'first' } },
+            { require: last, fields: { Note: 'last' } }
+          ]
+        }
+      ])
+    expect((await upsert({ Code: 1001 }, { Code: '1001' })).success).toBe(true)
+    expect((await upsert({ Num: 5 }, { Num: '5' })).success).toBe(true)
+    const rows = async () =>
+      (await records(env, docId, 'Keyed')).map((r) => [r.fields.Code, r.fields.Num, r.fields.Note])
+    const written = [
+      ['1001', 0, 'last'],
+      ['', 5, 'last']
+    ]
+    expect(await rows()).toEqual(written)
+
+    const refused = await upsert({ Num: '7' }, { Num: '7.0' })
+    expect(refused.success).toBe(false)
+    expect(refused.message).toMatch(
+      /same require key once Grist reads the values.*"require values must be unique".*Fix: write the key in the same form/
+    )
+    expect(await rows()).toEqual(written)
+  }, 60_000)
+
+  test('mixed records into a column with no type yet are refused; typed first, they load', async () => {
+    const stock = await createTestDoc(env, wsId)
+    const mixed: Operations = [
+      {
+        op: 'add_records',
+        tableId: 'Table1',
+        records: [{ A: '1001' }, { A: 'N/A', B: 'x' }, { A: 'AB-7' }]
+      }
+    ]
+    const refused = await runApplySpec(env, { docId: stock, operations: mixed })
+    expect(refused).toMatchObject({ success: false, partial: false, failedOpIndex: 0 })
+    expect(refused.message).toMatch(/Column "Table1\.A" has no type yet.*modify_column/)
+
+    const loaded = await runApplySpec(env, {
+      docId: stock,
+      operations: [
+        { op: 'modify_column', tableId: 'Table1', colId: 'A', changes: { type: 'Text' } },
+        ...mixed
+      ]
+    })
+    expect(loaded.success).toBe(true)
+    expect((await records(env, stock, 'Table1')).map((r) => r.fields.A)).toEqual([
+      '1001',
+      'N/A',
+      'AB-7'
+    ])
+
+    // C is typed by the update_where, so the mixed records after it are not its first write.
+    const typedByUpdate = await runApplySpec(env, {
+      docId: stock,
+      operations: [
+        { op: 'update_where', tableId: 'Table1', where: { A: 'N/A' }, set: { C: 'c' } },
+        { op: 'add_records', tableId: 'Table1', records: [{ C: '1' }, { A: 'z', C: '2' }] }
+      ]
+    })
+    expect(typedByUpdate.success).toBe(true)
+  }, 60_000)
+
+  test('rename_table then a Ref op on a column pointing at it, in apply and validate', async () => {
+    await createTable(env, docId, 'Owners', textColumns('Name'))
+    await createTable(env, docId, 'Pets', [{ id: 'Owner', fields: { type: 'Ref:Owners' } }])
+    const spec: ApplySpecParams['operations'] = [
+      { op: 'rename_table', tableId: 'Owners', newTableId: 'Keepers' },
+      { op: 'modify_column', tableId: 'Pets', colId: 'Owner', changes: { visibleCol: 'Name' } }
+    ]
+    const validated = await runApplySpec(env, { docId, mode: 'validate', operations: spec })
+    expect(validated.validation?.structuralError ?? null).toBeNull()
+    const result = await apply(spec)
+    expect(result.success).toBe(true)
+    const { Owner } = await columnMeta('Pets')
+    expect(Owner?.type).toBe('Ref:Keepers')
+    expect(Owner?.visibleCol).toBeGreaterThan(0)
+  }, 90_000)
+
+  test('a Ref to a summary table an earlier create_page made in the same spec (session schema refresh)', async () => {
+    await createTable(env, docId, 'Sales', [
+      { id: 'Region', fields: { type: 'Text' } },
+      { id: 'Amount', fields: { type: 'Numeric' } }
+    ])
+    const result = await apply([
+      {
+        op: 'create_page',
+        name: 'ByRegion',
+        widgets: [{ tableId: 'Sales', widgetType: 'grid', groupBy: ['Region'] }]
+      },
+      {
+        op: 'add_column',
+        tableId: 'Sales',
+        column: { colId: 'RegionTotals', type: 'Ref:Sales_summary_Region' }
+      }
+    ])
+    expect(result.success).toBe(true)
+    expect((await columnMeta('Sales')).RegionTotals?.type).toBe('Ref:Sales_summary_Region')
+  }, 90_000)
+
+  test('after a rename or removal, later ops see the summary tables and references as Grist left them', async () => {
+    const doc = await createTestDoc(env, wsId)
+    const run = (operations: Operations) => runApplySpec(env, { docId: doc, operations })
+    await createTable(env, doc, 'Staff', textColumns('Name', 'Team'))
+    await addRecords(env, doc, 'Staff', [{ Name: 'Ann', Team: 'X' }])
+    await createTable(env, doc, 'Jobs', [
+      { id: 'Item', fields: { type: 'Text' } },
+      { id: 'Lead', fields: { type: 'Ref:Staff' } }
+    ])
+    const built = await run([
+      { op: 'create_page', name: 'ByTeam', widgets: [{ tableId: 'Staff', groupBy: ['Team'] }] },
+      { op: 'modify_column', tableId: 'Jobs', colId: 'Lead', changes: { visibleCol: 'Name' } }
+    ])
+    expect(built.success).toBe(true)
+    const types = async () =>
+      Object.fromEntries(
+        Object.entries(await columnMeta('Jobs', doc)).map(([id, { type }]) => [id, type])
+      )
+    const before = await types()
+    const refTo = (table: string): Operations[number] => ({
+      op: 'add_column',
+      tableId: 'Jobs',
+      column: { colId: 'Group', type: `Ref:${table}` }
+    })
+    const cases: Array<{ first: Operations[number]; summaryBecomes?: string }> = [
+      {
+        first: { op: 'rename_table', tableId: 'Staff', newTableId: 'People' },
+        summaryBecomes: 'People_summary_Team'
+      },
+      {
+        first: { op: 'rename_column', tableId: 'Staff', colId: 'Team', newColId: 'Squad' },
+        summaryBecomes: 'Staff_summary_Squad'
+      },
+      {
+        first: { op: 'remove_column', tableId: 'Staff', colId: 'Team' },
+        summaryBecomes: 'Staff_summary'
+      },
+      { first: { op: 'remove_table', tableId: 'Staff' } }
+    ]
+    for (const { first, summaryBecomes } of cases) {
+      const refused = await run([first, refTo('Staff_summary_Team')])
+      expect(refused).toMatchObject({ success: false, failedOpIndex: 1 })
+      expect(refused.message).toMatch(/"Staff_summary_Team", which does not exist/)
+      expect(await types()).toEqual(before)
+      if (summaryBecomes === undefined) continue
+      const applied = await run([
+        first,
+        refTo(summaryBecomes),
+        { op: 'add_records', tableId: 'Jobs', records: [{ Item: first.op, Group: 1 }] }
+      ])
+      expect(applied.success).toBe(true)
+      expect((await types()).Group).toBe(`Ref:${summaryBecomes}`)
+      await runApplySpec(env, { docId: doc, mode: 'undo', undoToken: applied.undoToken })
+      expect(await types()).toEqual(before)
+    }
+
+    // Grist gives a Ref to a removed table the type of the column it displayed.
+    const removed = await run([
+      { op: 'remove_table', tableId: 'Staff' },
+      { op: 'add_records', tableId: 'Jobs', records: [{ Item: 'after', Lead: 'Cy' }] }
+    ])
+    expect(removed.success).toBe(true)
+    expect((await types()).Lead).toBe('Text')
+    expect((await records(env, doc, 'Jobs')).map((r) => r.fields.Lead)).toEqual(['Cy'])
+  }, 120_000)
+
+  test('a new column id that a summary table of the document already holds is refused before the write', async () => {
+    await createTable(env, docId, 'Visits', textColumns('Name', 'Site'))
+    await apply([
+      { op: 'create_page', name: 'BySite', widgets: [{ tableId: 'Visits', groupBy: ['Site'] }] }
+    ])
+    const result = await apply([
+      { op: 'add_column', tableId: 'Visits', column: { colId: 'count', type: 'Int' } },
+      { op: 'add_records', tableId: 'Visits', records: [{ Name: 'x', count: 4 }] }
+    ])
+    expect(result).toMatchObject({ success: false, partial: false, failedOpIndex: 0 })
+    expect(result.message).toMatch(/its summary table "Visits_summary_Site" has a column "count"/)
+  }, 60_000)
+
+  test('operations sharing a failed engine call are reported as a range, never as the first', async () => {
+    await createTable(env, docId, 'Failing', textColumns('Name'))
+    const result = await apply([
+      { op: 'add_records', tableId: 'Failing', records: [{ Name: 'kept out' }] },
+      { op: 'update_records', tableId: 'Failing', updates: [{ id: 99999, fields: { Name: 'y' } }] }
+    ])
+    expect(result.success).toBe(false)
+    expect(result.failedOpIndex).toBeUndefined()
+    expect(result.message).toMatch(
+      /^Operations 0 to 1 \(2 operations: add_records, update_records\), applied together in one engine call, failed: .*non-existent record #99999.*not which of them caused it/
+    )
+    expect(await records(env, docId, 'Failing')).toEqual([])
+
+    const many = await apply(
+      Array.from({ length: 200 }, () => ({
+        op: 'update_records' as const,
+        tableId: 'Failing',
+        updates: [{ id: 99999, fields: { Name: 'y' } }]
+      }))
+    )
+    expect(many.message).toMatch(/^Operations 0 to 199 \(200 operations: update_records\), applied/)
+  }, 60_000)
 })

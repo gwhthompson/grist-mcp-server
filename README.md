@@ -92,6 +92,8 @@ Each tool ships its own description, strict input schema and output schema over 
    - An apply that is cancelled, times out or loses its client before it reports is rolled back, so split a load that could outlast the client's timeout into several calls.
    - `update_where` / `delete_where` take `dryRun:true` to count matches first and refuse to touch more rows than `maxRows`.
    - Values a Grist column would silently store as unusable text (a display name into a `Ref`, a digit-less string into `Numeric`) are rejected before the write, with the fix in the message.
+   - Some ids and types are refused too, because Grist would store them under another id or broken: a leading underscore, a column named `id` or `manualSort`, a new column id that a summary table of the same table already holds, a `reverseCol` id the referenced table already holds, an unknown type, or a `Ref` to a table that does not exist yet. For two tables that reference each other, add both tables first, then each reference column with `add_column`. A label change keeps the column id.
+   - `add_records` returns the new rows' ids in record order, as `[first, last]` ranges above 1,000 records. A column a record leaves out takes its type default or trigger formula. Records that name different columns are applied shape by shape and load slower, so give every record of a bulk load the same columns. Mixed records that would write a column with no type yet, as in a new document's `Table1`, are refused: give the column a type first.
 
 ### Example: build a small CRM in one call
 

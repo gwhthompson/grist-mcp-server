@@ -74,7 +74,7 @@ Typical flow:
 
 Rules that save a round-trip:
 - Ids are case-sensitive Grist ids, not labels. A Ref column stores the target's numeric row id; write and filter by that id, never by displayed text.
-- For a risky or large spec, run grist_apply_spec with mode:"validate" first: it replays the spec on a throwaway fork and returns real formula errors with tracebacks without touching the document.
+- For a risky or large spec, run grist_apply_spec with mode:"validate" first: it runs the same operations on a throwaway fork and returns the operation apply would refuse and the formula cells the spec would put in error, with tracebacks, without touching the document. With operations:[] it lists the formula errors the document holds now. Apply reports the formula cells it put in error too.
 - No tool deletes a document (that is done in the Grist UI or via the REST API), so do not create scratch documents to experiment in; mode:"validate" is the throwaway lane.
 - Every apply that commits returns an undoToken; pass it back with mode:"undo" to revert the whole spec in one call. A token is single-use, and only works while its last action is among the document's last 100 and access rules leave the history readable. A mid-spec failure is rolled back automatically and reported.
 - update_where / delete_where accept dryRun:true to count matches before writing; they refuse to touch more rows than maxRows.
@@ -150,6 +150,24 @@ function describeError(err: unknown): string {
   }
 }
 
+/** What an undelivered report is still needed for: whether the document changed, and the way back. */
+const RECOVERY_KEYS = [
+  'docId',
+  'success',
+  'partial',
+  'message',
+  'applied',
+  'opIndex',
+  'op',
+  'attempted',
+  'reverted',
+  'actionNum',
+  'note',
+  'undoToken',
+  'actionNums',
+  'actionHashes'
+]
+
 /**
  * Run one core and shape its answer: the report on both channels, or an
  * `isError` text naming the tool and the failure. A report that says
@@ -171,7 +189,7 @@ async function call(
   }
   try {
     const report = await run(readOnlyHint ? { ...getEnv(), signal } : getEnv())
-    logUndelivered(JSON.stringify(report))
+    if (report.mode !== 'validate') logUndelivered(JSON.stringify(report, RECOVERY_KEYS))
     return {
       content: [{ type: 'text', text: JSON.stringify(report, null, 2) }],
       structuredContent: report,

@@ -8,7 +8,7 @@
 import { afterAll, beforeAll, describe, expect, spyOn, test } from 'bun:test'
 import { type GristEnv, getEnv } from '../src/env.js'
 import { RestError, rest } from '../src/rest.js'
-import { type DocHandle, WsConnection, withDoc } from '../src/ws.js'
+import { type DocHandle, type UserAction, WsConnection, withDoc } from '../src/ws.js'
 import { createTestDoc, createTestWorkspace, deleteWorkspace } from './helpers.js'
 import { ensureGrist } from './preload.js'
 
@@ -169,6 +169,141 @@ describe('ws', () => {
       expect(trunkTables.tables.some((t) => t.id === 'T2')).toBe(false)
     })
   }, 60_000)
+})
+
+/** 1.7.20: what an apply did reaches the applying socket before the apply's own answer. */
+describe('what an apply changed (docUserAction frames)', () => {
+  let ordersDoc: string
+  const E = (name: string) => ['E', name]
+  /** The data and schema changes, without the `_grist_` metadata rows beside them. */
+  const changed = async (actions: UserAction[], id = ordersDoc) =>
+    withDoc(env, id, async (doc) =>
+      (await doc.applyUserActions(actions)).changes?.filter(
+        ([, tableId]) => !String(tableId).startsWith('_grist_')
+      )
+    )
+
+  beforeAll(async () => {
+    ordersDoc = await createTestDoc(env, wsId, 'DocChanges')
+    await rest(env, 'POST', `/docs/${ordersDoc}/apply`, [
+      [
+        'AddTable',
+        'Orders',
+        [
+          { id: 'Region', type: 'Text' },
+          { id: 'Qty', type: 'Int' },
+          { id: 'Per', type: 'Any', isFormula: true, formula: '10 / $Qty' }
+        ]
+      ],
+      [
+        'AddTable',
+        'Totals',
+        [
+          {
+            id: 'All',
+            type: 'Any',
+            isFormula: true,
+            formula: 'sum(o.Qty for o in Orders.all)'
+          }
+        ]
+      ],
+      ['AddRecord', 'Totals', null, {}],
+      // Orders is table 2 of a new document and Region column 6: a summary by region.
+      ['CreateViewSection', 2, 0, 'record', [6], null]
+    ])
+  }, 60_000)
+
+  test('stored and calculated cells of every table, an error as ["E", class]', async () => {
+    const changes = await changed([
+      ['BulkAddRecord', 'Orders', [null, null], { Region: ['North', 'North'], Qty: [5, 0] }]
+    ])
+    expect(changes).toContainEqual([
+      'BulkUpdateRecord',
+      'Orders',
+      [1, 2],
+      { Per: [2, E('ZeroDivisionError')] }
+    ])
+    expect(changes).toContainEqual(['UpdateRecord', 'Totals', 1, { All: 5 }])
+    expect(changes?.some(([, tableId]) => tableId === 'Orders_summary_Region')).toBe(true)
+    // A cell that leaves error arrives as its value.
+    expect(await changed([['UpdateRecord', 'Orders', 2, { Qty: 2 }]])).toContainEqual([
+      'UpdateRecord',
+      'Orders',
+      2,
+      { Per: 5 }
+    ])
+  })
+
+  test('renames carry both ids and no cells; a removal carries the errors it causes elsewhere', async () => {
+    expect(await changed([['RenameColumn', 'Orders', 'Per', 'Each']])).toEqual([
+      ['RenameColumn', 'Orders', 'Per', 'Each']
+    ])
+    expect(await changed([['RenameTable', 'Totals', 'Sums']])).toEqual([
+      ['RenameTable', 'Totals', 'Sums']
+    ])
+    const removed = await changed([['RemoveColumn', 'Orders', 'Qty']])
+    expect(removed).toContainEqual(['RemoveColumn', 'Orders', 'Qty'])
+    expect(removed).toContainEqual(['UpdateRecord', 'Sums', 1, { All: E('AttributeError') }])
+    expect(await changed([['RemoveTable', 'Sums']])).toEqual([['RemoveTable', 'Sums']])
+  })
+
+  test('one broken formula for another of the same class sends no cell', async () => {
+    await changed([['AddColumn', 'Orders', 'Bad', { type: 'Any', formula: '1/0' }]])
+    const changes = await changed([['ModifyColumn', 'Orders', 'Bad', { formula: '2/0' }]])
+    expect(changes?.map(([name]) => name)).toEqual(['ModifyColumn'])
+  })
+
+  test('nothing changed: empty without access rules, none at all with them; another socket is not ours', async () => {
+    const same: UserAction[] = [['UpdateRecord', 'Orders', 1, { Region: 'North' }]]
+    expect(await changed(same)).toEqual([])
+    await withDoc(env, ordersDoc, async (_doc, other) => {
+      await changed([['UpdateRecord', 'Orders', 1, { Region: 'South' }]])
+      await other.call('fetchTable', 0, 'Orders')
+      expect(other.ownActions.size).toBe(0)
+    })
+    await rest(env, 'POST', `/docs/${ordersDoc}/apply`, [
+      ['AddRecord', '_grist_ACLResources', -1, { tableId: 'Orders', colIds: '*' }],
+      [
+        'AddRecord',
+        '_grist_ACLRules',
+        null,
+        { resource: -1, aclFormula: 'rec.Region == "Hidden"', permissionsText: '-R' }
+      ]
+    ])
+    expect(await changed([['UpdateRecord', 'Orders', 1, { Region: 'South' }]])).toBeUndefined()
+  })
+
+  test('an access filter that fails sends { error } for an action Grist has stored', async () => {
+    const id = await createTestDoc(env, wsId, 'DocErrorFrame')
+    await withDoc(env, id, async (doc, conn) => {
+      await doc.applyUserActions([
+        ['AddRecord', 'Table1', null, { A: 'x' }],
+        ['AddRecord', '_grist_ACLResources', -1, { tableId: 'Table1', colIds: '*' }],
+        [
+          'AddRecord',
+          '_grist_ACLRules',
+          null,
+          { resource: -1, aclFormula: 'rec.A != user.Email', permissionsText: '-R' }
+        ]
+      ])
+      const { isModification, changes } = await doc.applyUserActions([
+        ['AddColumn', 'Table1', 'F', { type: 'Any', formula: '$A + "y"' }]
+      ])
+      expect([...conn.ownActions.values()]).toEqual([{ error: expect.any(String) }] as never)
+      expect({ isModification, changes }).toEqual({ isModification: true, changes: undefined })
+    })
+  })
+
+  test('a fork shut down under its session closes the whole socket', async () => {
+    const fork = await withDoc(env, docId, async (doc, conn) => {
+      const { docId: forkId } = await doc.fork()
+      const forkDoc = await conn.openDoc(forkId)
+      await rest(env, 'POST', `/docs/${forkId}/force-reload`)
+      await expect(forkDoc.fetchTable('T1')).rejects.toThrow(/closed/)
+      return forkId
+    })
+    await rest(env, 'DELETE', `/docs/${fork}`)
+  })
 })
 
 describe('client cancellation (env.signal)', () => {

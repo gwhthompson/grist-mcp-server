@@ -54,7 +54,7 @@ management, no teardown). Tests require `dangerouslyDisableSandbox: true` in Bas
 
 ## Key Paths
 
-- `src/{env,rest,ws,compile,validate}.ts` - the spine: env, REST residue, WS doc lane, pure spec compiler, fork validate
+- `src/{env,rest,ws,compile,validate}.ts` - the spine: env, REST residue, WS doc lane, pure spec compiler, formula check + validate's fork
 - `src/tools/*.ts` - the 5 tools: MCP-free core + exported input/output schemas + `*_TOOL` metadata per file
 - `src/index.ts` - the server: `createServer()` + `SERVER_INSTRUCTIONS`; registers each tool concretely (in-process testable)
 - `src/bin.ts` - the process shell: Bun refusal, env fail-fast, `serveStdio`, shutdown (covered by spawning; excluded from coverage)
@@ -82,8 +82,9 @@ text, turns a throw into an `isError` result prefixed by the tool name, and atta
 `ctx.mcpReq.signal` as `env.signal` for read-only tools only (it drops the socket).
 `runApplySpec(env, params, signal)` takes the signal as its own parameter, and only apply mode
 reads it: an apply the client stops waiting for stops before its next write and is rolled back on
-its still-open socket. Undo mode and `grist_create_document` run to completion. `call()` writes an
-undelivered report or error to stderr. No write has a timeout, so one hung on an unresponsive
+its still-open socket. Validate and undo mode and `grist_create_document` run to completion. `call()` writes the
+recovery facts of an undelivered report (`RECOVERY_KEYS`), or the error, to stderr; for validate mode,
+which commits nothing, only an error. No write has a timeout, so one hung on an unresponsive
 Grist holds the process until a second SIGTERM or a SIGKILL, and either kills a write part-way.
 The undo token is single-use and must be exactly one bundle. `runUndo` checks both in the
 document's last 100 actions and refuses when the token's newest action is older than those or
@@ -99,6 +100,17 @@ directly; only index.ts speaks MCP. WS is THE doc lane (one socket per tool call
 `withDoc`); REST is the irreducible residue (home API, /sql, typed reads,
 fork DELETE). Every engine write in apply-spec goes through the session recorder —
 `lint:apply` enforces this.
+
+Apply and validate run one walk, `runSpec`, so what one refuses the other refuses, but for the caller's
+permission to write: they own the fork, so a viewer, or an editor a write rule blocks, can get `ok: true`
+and be refused by apply. `runApply` wraps it in the undo bundle and the rollback; `runValidate` runs it on
+a throwaway fork (`onFork`) with neither. The recorder hands every write's change messages
+(`ApplyResult.changes`) to a `FormulaCheck` (`src/validate.ts`), which keeps the cells the spec put in
+error and reads back only the columns whose formula it changed. Grist can store a write
+and send `{ error }` in place of its changes, so a missing `changes` never means a failed write, only an
+incomplete check.
+Validate with no operations reads every table into the same check. A check that could not see everything sets
+`formulaCheckIncomplete`, and then validate is never `ok`.
 
 **Tool naming:** `grist_{verb}_{noun}`
 

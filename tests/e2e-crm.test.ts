@@ -72,7 +72,6 @@ interface ApplyReport {
       count?: number
       rowIds?: number[]
     }>
-    scannedTables: string[]
   }
   undoResult?: { reverted: boolean }
   message: string

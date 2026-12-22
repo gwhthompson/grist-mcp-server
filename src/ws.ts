@@ -2,7 +2,7 @@
  * WS engine lane — Grist's Comm protocol over one socket per tool call.
  *
  * openDoc hands back every `_grist_` meta table for free, then all doc-scoped
- * work (writes, undo, fork, validate scan, schema, tracebacks) flows over the
+ * work (writes, undo, fork, table reads, schema, tracebacks) flows over the
  * same socket. Wire facts live-locked on v1.7.14 in
  * .claude/research/v6-probe-results.md:
  *
@@ -50,8 +50,17 @@ export interface ApplyResult {
   actionHash: string | null
   retValues: unknown[]
   isModification: boolean
+  /** Every cell and schema change the apply caused, calculated ones too; absent when Grist sent none. */
+  changes?: UserAction[]
   /** Grist stored the action but failed the call: retValues is empty, isModification assumed. */
   resultLost?: true
+}
+
+/** Grist's broadcast of one applied action, sent to every socket that has the document open. */
+interface DocUserAction {
+  /** Absent when the access filter failed on the message: Grist has stored the action and sends `{ error }`. */
+  actionGroup?: { actionNum: number }
+  docActions: UserAction[]
 }
 
 /** The document's last 100 actions, oldest first; none, and censored, when access rules limit the caller's reads. */
@@ -77,9 +86,10 @@ interface CommFrame {
   reqId?: number
   type?: string
   dup?: boolean
+  docFD?: number
+  fromSelf?: boolean
   data?: unknown
   error?: string
-  errorCode?: string
 }
 
 /**
@@ -112,6 +122,8 @@ export const OVERLAPPED =
 export class WsConnection {
   private nextReqId = 0
   private cancelled = false
+  /** docFD → the last action this socket applied there; Grist sends it before the apply's answer. */
+  readonly ownActions = new Map<number, DocUserAction>()
   private readonly pending = new Map<
     number,
     { resolve: (data: unknown) => void; reject: (err: Error) => void }
@@ -146,7 +158,7 @@ export class WsConnection {
               clearTimeout(timer)
               resolve()
             }
-          } else if (frame.reqId !== undefined) {
+          } else {
             conn.dispatch(frame)
           }
         })
@@ -181,6 +193,9 @@ export class WsConnection {
   }
 
   private dispatch(frame: CommFrame): void {
+    if (frame.type === 'docUserAction' && frame.fromSelf) {
+      this.ownActions.set(frame.docFD as number, frame.data as DocUserAction)
+    }
     const slot = this.pending.get(frame.reqId as number)
     if (!slot) return
     this.pending.delete(frame.reqId as number)
@@ -252,7 +267,10 @@ export class DocHandle {
       result = { actionNum, actionHash, retValues: [], isModification: true, resultLost: true }
     }
     this.lastStored = result.actionNum
-    return result
+    const own = this.conn.ownActions.get(this.fd)
+    return own?.actionGroup?.actionNum === result.actionNum
+      ? { ...result, changes: own.docActions }
+      : result
   }
 
   applyUserActions(actions: UserAction[]): Promise<ApplyResult> {

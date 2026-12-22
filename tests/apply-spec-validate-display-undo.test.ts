@@ -1,17 +1,11 @@
 /**
- * Live tests for runApplySpec's three hardest paths, ported from
- * tests/integration/tools/apply-spec-validate-display-undo.test.ts:
+ * Live tests for runApplySpec's display wiring, rollback and undo (mode "validate" is
+ * tests/validate.test.ts):
  *
- *   1. mode:"validate" — the advertised moat. Compiles the same operations, replays them on a
- *      throwaway WS fork, scans for ['E',…] cells and recovers the REAL Python traceback via
- *      getFormulaError, then deletes the fork. A broken formula yields validation.ok:false WITH a
- *      ZeroDivisionError traceback and NOTHING is written to the real doc; a valid formula passes;
- *      nothing is written either way. (v5 forked over REST /copy into an explicit workspace; the WS
- *      fork needs no workspace, which is why the tool no longer resolves one.)
- *   2. visibleCol display-wiring — add_column Ref:People visibleCol:Email must wire a
+ *   1. visibleCol display-wiring — add_column Ref:People visibleCol:Email must wire a
  *      gristHelper_Display helper column (formula $Owner.Email) and set the Owner column's
  *      visibleCol/displayCol on the real _grist_Tables_column metadata.
- *   3. compensating rollback — a multi-op spec where op 0 COMMITS and op 1 then fails must revert
+ *   2. compensating rollback — a multi-op spec where op 0 COMMITS and op 1 then fails must revert
  *      op 0. The trigger changed with the v6 compiler: a typo'd column id is now caught at COMPILE
  *      time (before any apply), so forcing a genuinely post-commit failure needs one the engine
  *      rejects at the wire — an update against a row id that does not exist. The assertions are the
@@ -87,120 +81,6 @@ beforeAll(async () => {
 afterAll(async () => {
   await deleteWorkspace(env, wsId)
 }, 30_000)
-
-describe('mode:"validate" — real-engine formula validation on a throwaway fork', () => {
-  let docId: string
-  let dealIds: number[]
-
-  beforeAll(async () => {
-    docId = await createTestDoc(env, wsId, 'DocValidate')
-    // A populated table, so an added formula column has cells to evaluate (and to error on).
-    await createTable(env, docId, 'Deals', [
-      { id: 'Revenue', fields: { type: 'Numeric', label: 'Revenue' } },
-      { id: 'Cost', fields: { type: 'Numeric', label: 'Cost' } }
-    ])
-    // Cost 0 on both rows → ZeroDivisionError twice, so the grouping has something to count.
-    dealIds = await addRecords(env, docId, 'Deals', [
-      { Revenue: 100, Cost: 0 },
-      { Revenue: 50, Cost: 0 }
-    ])
-  }, 60_000)
-
-  test('a broken formula returns the real Python traceback and writes NOTHING to the doc', async () => {
-    const result = await runApplySpec(env, {
-      docId,
-      mode: 'validate',
-      operations: [
-        {
-          op: 'add_column',
-          tableId: 'Deals',
-          column: { colId: 'Margin', type: 'Numeric', formula: '$Revenue / $Cost' }
-        }
-      ]
-    })
-
-    expect(result.success).toBe(true) // the validation RAN successfully…
-    expect(result.mode).toBe('validate')
-    expect(result.validation?.ok).toBe(false) // …and found the formula is broken
-    expect(result.validation?.structuralError).toBeNull()
-    expect(result.validation?.scannedTables).toContain('Deals')
-
-    const errs = result.validation?.formulaErrors ?? []
-    expect(errs.length).toBeGreaterThanOrEqual(1)
-    const marginErr = errs.find((e) => e.colId === 'Margin')
-    expect(marginErr).toBeDefined()
-    expect(marginErr?.tableId).toBe('Deals')
-    // The moat: a REAL Python traceback recovered over the WebSocket, not a generic string.
-    expect(marginErr?.traceback).toContain('ZeroDivisionError')
-    // One finding per (table, column, exception) group — not one per cell — counted and sampled.
-    expect(errs).toHaveLength(1)
-    expect(marginErr?.name).toBe('ZeroDivisionError')
-    expect(marginErr?.count).toBe(2)
-    expect(marginErr?.rowIds).toEqual(dealIds)
-    expect(result.message).toMatch(/Validation found issues/)
-    expect(result.message).toMatch(/1 formula error\(s\) across 2 cell\(s\)/)
-
-    // The real doc is untouched — Margin only ever existed on the discarded fork.
-    expect(await colIdsOf(docId, 'Deals')).not.toContain('Margin')
-  }, 90_000)
-
-  test('a valid formula passes validation and still writes nothing', async () => {
-    const result = await runApplySpec(env, {
-      docId,
-      mode: 'validate',
-      operations: [
-        {
-          op: 'add_column',
-          tableId: 'Deals',
-          column: { colId: 'Total', type: 'Numeric', formula: '$Revenue + $Cost' }
-        }
-      ]
-    })
-
-    expect(result.success).toBe(true)
-    expect(result.mode).toBe('validate')
-    expect(result.validation?.ok).toBe(true)
-    expect(result.validation?.structuralError).toBeNull()
-    expect(result.validation?.formulaErrors).toEqual([])
-    expect(result.message).toMatch(/Validation passed/)
-
-    // Validate never writes, even on success.
-    expect(await colIdsOf(docId, 'Deals')).not.toContain('Total')
-  }, 90_000)
-
-  test('a structural error (column on a missing table) is reported, not thrown, and writes nothing', async () => {
-    const result = await runApplySpec(env, {
-      docId,
-      mode: 'validate',
-      operations: [
-        { op: 'add_column', tableId: 'NoSuchTable', column: { colId: 'X', type: 'Text' } }
-      ]
-    })
-
-    expect(result.success).toBe(true)
-    expect(result.mode).toBe('validate')
-    expect(result.validation?.ok).toBe(false)
-    expect(result.validation?.structuralError).toMatch(/operation 0/)
-    expect(result.message).toMatch(/Validation found issues/)
-  }, 90_000)
-
-  test('a mid-spec engine rejection on the fork is reported against the operation that caused it', async () => {
-    const result = await runApplySpec(env, {
-      docId,
-      mode: 'validate',
-      operations: [
-        { op: 'add_table', tableId: 'ForkOnly', columns: [{ colId: 'A', type: 'Numeric' }] },
-        { op: 'update_records', tableId: 'ForkOnly', updates: [{ id: 99999, fields: { A: 1 } }] }
-      ]
-    })
-
-    expect(result.success).toBe(true)
-    expect(result.validation?.ok).toBe(false)
-    expect(result.validation?.structuralError).toMatch(/operation 1 \(update_records\)/)
-    expect(result.validation?.structuralError).toMatch(/\[Sandbox\].*non-existent record/)
-    expect(await tableIds(docId)).not.toContain('ForkOnly') // the trunk never saw it
-  }, 90_000)
-})
 
 describe('visibleCol wires a readable Ref display column', () => {
   let docId: string
@@ -390,6 +270,25 @@ describe('a throw after the last commit keeps the report and the undoToken', () 
     expect((await undo(docId, result.undoToken)).success).toBe(true)
     expect(await tableIds(docId)).toEqual(['Table1'])
   }, 90_000)
+
+  test('a socket drop at the schema read after an operation keeps that operation in `applied`', async () => {
+    const docId = await createTestDoc(env, wsId, 'DocReadThrow')
+    await addRecords(env, docId, 'Table1', [{ A: 'x' }])
+    const gone = new Error('WebSocket closed before response')
+    const spies = [
+      spyOn(DocHandle.prototype, 'fetchTable').mockRejectedValue(gone),
+      spyOn(DocHandle.prototype, 'applyUserActionsById').mockRejectedValue(gone)
+    ]
+    const result = await runApplySpec(env, {
+      docId,
+      operations: [{ op: 'update_where', tableId: 'Table1', where: { A: 'x' }, set: { B: 'y' } }]
+    }).finally(() => {
+      for (const spy of spies) spy.mockRestore()
+    })
+    expect(result.success).toBe(false)
+    expect(result.applied).toMatchObject([{ opIndex: 0, op: 'update_where', matched: 1 }])
+    expect((await undo(docId, result.undoToken)).success).toBe(true)
+  }, 60_000)
 
   test('a refused Table1 drop takes the rollback path instead of escaping', async () => {
     const docId = await createTestDoc(env, wsId, 'DocDropThrow')
@@ -1125,89 +1024,3 @@ test('a rollback that access rules stop in part does not claim the document is b
   })
   expect(result.undoToken).toBeUndefined()
 }, 90_000)
-
-describe('mode:"validate" — where-ops on tables the spec itself creates', () => {
-  let docId: string
-
-  beforeAll(async () => {
-    docId = await createTestDoc(env, wsId, 'DocValidateWhere')
-  }, 60_000)
-
-  test('validates instead of 404ing against the trunk', async () => {
-    // The trunk has no FreshT; resolving the filter over REST would 404 on a spec
-    // that mode:"apply" runs fine. Typing is still checked, row matching is not.
-    const result = await runApplySpec(env, {
-      docId,
-      mode: 'validate',
-      operations: [
-        { op: 'add_table', tableId: 'FreshT', columns: [{ colId: 'N', type: 'Int' }] },
-        { op: 'add_records', tableId: 'FreshT', records: [{ N: 1 }] },
-        { op: 'update_where', tableId: 'FreshT', where: { N: 1 }, set: { N: 2 } }
-      ]
-    })
-    expect(result.success).toBe(true)
-    expect(result.validation?.ok).toBe(true)
-    expect(result.validation?.structuralError).toBeNull()
-    expect(result.message).toMatch(/row matching was not simulated/)
-  }, 90_000)
-
-  test('a where-op on an EXISTING table resolves real rows on the trunk and replays them', async () => {
-    // The trunk table exists, so the filter is resolved for real (unlike the
-    // spec-created case above) and the matched rows are what the fork replays.
-    await createTable(env, docId, 'Existing', intColumns('N'))
-    await addRecords(env, docId, 'Existing', [{ N: 1 }, { N: 1 }, { N: 5 }])
-    const result = await runApplySpec(env, {
-      docId,
-      mode: 'validate',
-      operations: [{ op: 'update_where', tableId: 'Existing', where: { N: 1 }, set: { N: 2 } }]
-    })
-    expect(result.success).toBe(true)
-    expect(result.validation?.ok).toBe(true)
-    expect(result.validation?.scannedTables).toEqual(['Existing'])
-    expect(result.message).not.toMatch(/row matching was not simulated/)
-    // Nothing reached the trunk.
-    const rows = await sql<{ N: number }>(docId, 'SELECT N FROM Existing ORDER BY id')
-    expect(rows.map((r) => r.N)).toEqual([1, 1, 5])
-  }, 90_000)
-
-  test('a filter the trunk table cannot match is a structural error naming the fix', async () => {
-    const result = await runApplySpec(env, {
-      docId,
-      mode: 'validate',
-      operations: [{ op: 'update_where', tableId: 'Existing', where: { N: 'one' }, set: { N: 2 } }]
-    })
-    expect(result.success).toBe(true)
-    expect(result.validation?.ok).toBe(false)
-    expect(result.validation?.structuralError).toMatch(/operation 0 \(update_where\)/)
-    expect(result.validation?.structuralError).toMatch(/filter by a number/)
-  }, 90_000)
-
-  test('a table the spec creates and then removes is not scanned (nothing left to scan)', async () => {
-    const result = await runApplySpec(env, {
-      docId,
-      mode: 'validate',
-      operations: [
-        { op: 'add_table', tableId: 'Ephemeral', columns: [{ colId: 'N', type: 'Int' }] },
-        { op: 'add_records', tableId: 'Ephemeral', records: [{ N: 1 }] },
-        { op: 'remove_table', tableId: 'Ephemeral' }
-      ]
-    })
-    expect(result.success).toBe(true)
-    expect(result.validation?.ok).toBe(true)
-    expect(result.validation?.scannedTables).toEqual([])
-  }, 90_000)
-
-  test('a mistyped set on the spec-created table still fails validation', async () => {
-    const result = await runApplySpec(env, {
-      docId,
-      mode: 'validate',
-      operations: [
-        { op: 'add_table', tableId: 'FreshU', columns: [{ colId: 'N', type: 'Int' }] },
-        { op: 'update_where', tableId: 'FreshU', where: { N: 1 }, set: { N: 'not a number' } }
-      ]
-    })
-    expect(result.success).toBe(true)
-    expect(result.validation?.ok).toBe(false)
-    expect(result.validation?.structuralError).toMatch(/contains no digits/)
-  }, 90_000)
-})

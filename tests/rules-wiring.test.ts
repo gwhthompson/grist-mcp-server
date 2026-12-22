@@ -239,7 +239,7 @@ describe('row rules on a table (set_row_rules)', () => {
 })
 
 describe('validate mode and the wirings', () => {
-  test('reports how many post-write wirings the fork replay could not exercise', async () => {
+  test('validate wires rules on the fork alone', async () => {
     const r = await runApplySpec(env, {
       docId,
       mode: 'validate',
@@ -255,7 +255,6 @@ describe('validate mode and the wirings', () => {
     })
     expect(r.success).toBe(true)
     expect(r.validation?.ok).toBe(true)
-    expect(r.message).toMatch(/2 post-write wiring\(s\)/)
     expect((await column('Orders', 'Amount')).fields.rules).toBeNull()
   }, 60_000)
 })
@@ -401,6 +400,12 @@ describe('trigger formulas, reverse columns, descriptions, display re-pointing',
     expect(never.success).toBe(true)
     expect((await column('Orders', 'Stamp')).fields.recalcWhen).toBe(1)
 
+    const again = await apply([
+      { op: 'modify_column', tableId: 'Orders', colId: 'Stamp', changes: { recalcWhen: 'never' } },
+      { op: 'add_table', tableId: 'Real', columns: [{ colId: 'A' }] }
+    ])
+    expect(again.message).toMatch(/^Committed 1 operation\(s\).*; 1 op\(s\) changed nothing/)
+
     const bad = await apply([
       {
         op: 'add_column',
@@ -457,6 +462,12 @@ describe('trigger formulas, reverse columns, descriptions, display re-pointing',
       (c) => c.id === region.fields.displayCol
     )
     expect(display?.fields.formula).toBe('$Region.Code')
+
+    const again = await apply([
+      { op: 'modify_column', tableId: 'Orders', colId: 'Region', changes: { visibleCol: 'Code' } },
+      { op: 'add_table', tableId: 'AfterDisplay', columns: [{ colId: 'A' }] }
+    ])
+    expect(again.message).toMatch(/^Committed 1 operation\(s\).*; 1 op\(s\) changed nothing/)
   }, 60_000)
 })
 
@@ -534,7 +545,7 @@ describe('an op with settings wired after its write is its own segment', () => {
         changes: { widgetOptions: { alignment: 'center' } }
       }
     ])
-    expect(r.message).toMatch(/^Committed 4 operation\(s\) to \S+\. Pass/)
+    expect(r.message).toMatch(/^Committed 4 operation\(s\) to \S+\. The spec left 1 formula error/)
     const flag = await column('Orders', 'Flag')
     expect(refList(flag.fields.rules)).toHaveLength(1)
     expect(options(flag)).toEqual({ rulesOptions: [{ fillColor: '#FFE7B1' }], alignment: 'center' })

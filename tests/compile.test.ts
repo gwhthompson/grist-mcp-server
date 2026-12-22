@@ -20,7 +20,6 @@ import {
   encodeFilter,
   isoToEpochSeconds,
   type Operation,
-  projectSchema,
   type RecordFields
 } from '../src/compile.js'
 import { ApplySpecValidator } from '../src/tools/apply-spec.js'
@@ -131,9 +130,29 @@ describe('coerce guard — rejects only what Grist stores as silent AltText', ()
     expect(encodeWrite({ Owner: '' })).toEqual({ Owner: [''] })
   })
 
-  test('RefList rejects a bare display string', () => {
+  test('RefList and Attachments reject a display string, alone or in the list', () => {
     expect(write({ Watchers: 'Alice' })).toThrow(/array of numeric row ids/)
+    expect(write({ Watchers: ['Alice', 'Bob'] })).toThrow(
+      /\(RefList:People\) but received \["Alice","Bob"\]/
+    )
+    expect(write({ Watchers: [1, '2'] })).toThrow(/array of numeric row ids/)
+    expect(write({ Files: ['a.pdf'] })).toThrow(/array of numeric row ids/)
     expect(encodeWrite({ Watchers: [1, 2] })).toEqual({ Watchers: [['L', 1, 2]] })
+  })
+
+  test('an array for a column that is not a list is refused, in a write and in an upsert key', () => {
+    const stored = /has type Text but received the list \["a","b"\].*store an error/
+    expect(write({ Name: ['a', 'b'] })).toThrow(stored)
+    expect(write({ Name: [] })).toThrow(/has type Text but received the list \[\]/)
+    expect(write({ Age: [1] })).toThrow(/has type Numeric but received the list \[1\]/)
+    expect(write({ Owner: [1] })).toThrow(/has type Ref but received the list/)
+    const require = { Name: ['a', 'b'] }
+    const upsert: Operation = {
+      op: 'upsert_records',
+      tableId: 'T',
+      records: [{ require, fields: {} }]
+    }
+    expect(compiler(SCHEMA)(upsert)).toThrow(stored)
   })
 
   test('types with no zero-false-positive rule are left to the engine', () => {
@@ -666,6 +685,26 @@ describe('batching', () => {
     expect(batch.opIndexes).toEqual([0, 1, 1])
   })
 
+  test('an engine call ends after an action that gives an existing row a value a trigger would replace', () => {
+    const By: ColumnInfo = { type: 'Text', isFormula: false, formula: '"auto"' }
+    const calls = (recomputes: boolean) =>
+      compileOps(
+        [
+          { op: 'add_records', tableId: 'T', records: [{ By: 'new row' }] },
+          { op: 'update_records', tableId: 'T', updates: [{ id: 1, fields: { By: 'me' } }] },
+          {
+            op: 'upsert_records',
+            tableId: 'T',
+            records: [{ require: { K: 'a' }, fields: { By: 'me' } }]
+          },
+          { op: 'update_records', tableId: 'T', updates: [{ id: 1, fields: { K: 'b' } }] }
+        ],
+        docSchema({ T: { K: 'Text', By: { ...By, recomputes } } })
+      ).map((b) => b.endsCall)
+    expect(calls(true)).toEqual([[false, true, true, false]])
+    expect(calls(false)).toEqual([[false, false, false, false]])
+  })
+
   test('consecutive same-kind ops merge into one apply', () => {
     const ops: Operation[] = [
       { op: 'add_table', tableId: 'A', columns: [{ colId: 'Name', type: 'Text' }] },
@@ -708,7 +747,7 @@ describe('schema projection', () => {
     expect(() => compileOps(ops, docSchema({}))).toThrow(/no digits and is not a number/)
   })
 
-  test('a column added, renamed or removed mid-spec is visible to later ops', () => {
+  test('a column added mid-spec is visible to later ops', () => {
     const added: Operation[] = [
       { op: 'add_column', tableId: 'People', column: { colId: 'Age', type: 'Numeric' } },
       { op: 'add_records', tableId: 'People', records: [{ Age: 3 }] }
@@ -719,54 +758,6 @@ describe('schema projection', () => {
       [null],
       { Age: [3] }
     ])
-
-    const renamed: Operation[] = [
-      { op: 'rename_column', tableId: 'People', colId: 'Email', newColId: 'Contact' },
-      { op: 'add_records', tableId: 'People', records: [{ Contact: 'a@x.com' }] }
-    ]
-    expect(compileOps(renamed, SCHEMA)[1]?.actions[0]).toEqual([
-      'BulkAddRecord',
-      'People',
-      [null],
-      { Contact: ['a@x.com'] }
-    ])
-
-    const removed: Operation[] = [
-      { op: 'remove_column', tableId: 'People', colId: 'Email' },
-      { op: 'add_records', tableId: 'People', records: [{ Email: 'a@x.com' }] }
-    ]
-    expect(() => compileOps(removed, SCHEMA)).toThrow(/does not exist in table "People"/)
-  })
-
-  test('a renamed table carries its columns to the new id', () => {
-    const ops: Operation[] = [
-      { op: 'rename_table', tableId: 'People', newTableId: 'Humans' },
-      { op: 'add_records', tableId: 'Humans', records: [{ Email: 'a@x.com' }] },
-      { op: 'add_records', tableId: 'People', records: [{ Email: 'a@x.com' }] }
-    ]
-    expect(() => compileOps(ops, SCHEMA)).toThrow(/operation 2 \(add_records\)/)
-    expect(() => compileOps(ops.slice(0, 2), SCHEMA)).not.toThrow()
-  })
-
-  test('projectSchema carries the projection across a segmented compile', () => {
-    // The orchestrator compiles the runs either side of a pages op separately; without carrying
-    // the projection, the second run would not know about the table the first run creates.
-    const first: Operation[] = [
-      { op: 'add_table', tableId: 'Tasks', columns: [{ colId: 'Title', type: 'Text' }] }
-    ]
-    const second: Operation[] = [{ op: 'add_records', tableId: 'Tasks', records: [{ Title: 'a' }] }]
-    const start = docSchema({})
-    compileOps(first, start)
-    expect(() => compileOps(second, start)).toThrow(/Known tables: \(none\)/)
-
-    const carried = projectSchema(start, first)
-    expect(compileOps(second, carried)[0]?.actions[0]).toEqual([
-      'BulkAddRecord',
-      'Tasks',
-      [null],
-      { Title: ['a'] }
-    ])
-    expect([...start.keys()]).toEqual([])
   })
 
   test('the caller’s schema map is never mutated', () => {
@@ -783,7 +774,7 @@ describe('schema projection', () => {
   })
 })
 
-describe('visibleCol existence — validate/apply parity lives in compile', () => {
+describe('visibleCol existence', () => {
   test('visibleCol must name an existing column of the referenced table', () => {
     expect(() =>
       compileOps(
@@ -1003,22 +994,6 @@ describe('modify_column widgetOptions MERGE over the stored options (clobber fix
     expect(JSON.parse(info.widgetOptions)).toEqual({ numMode: 'currency', decimals: 0 })
   })
 
-  test('projectSchema carries widgetOptions across segments too', () => {
-    const carried = projectSchema(stored, [
-      {
-        op: 'modify_column',
-        tableId: 'T',
-        colId: 'Amount',
-        changes: { widgetOptions: { decimals: 0 } }
-      },
-      { op: 'rename_column', tableId: 'T', colId: 'Amount', newColId: 'Total' }
-    ])
-    expect(carried.get('T')?.columns.get('Total')).toEqual({
-      type: 'Numeric',
-      widgetOptions: '{"numMode":"currency","currency":"GBP","decimals":0}'
-    })
-  })
-
   test('description rides in the column info', () => {
     expect(modify('Amount', { description: 'Gross value' }).info.description).toBe('Gross value')
     const added = only([
@@ -1192,33 +1167,13 @@ describe('collision refusal — the engine suffixes a taken id and reports succe
     expect(compile(table({ colId: 'Boss', type: 'Ref:Emp', reverseCol: 'Reports' }))).not.toThrow()
   })
 
-  test('rename_table and rename_column to the id already held keep the table (Grist does nothing)', () => {
+  test('rename_table and rename_column to the id already held are accepted (Grist does nothing)', () => {
     expect(
       compile(
         { op: 'rename_table', tableId: 'People', newTableId: 'People' },
-        { op: 'rename_column', tableId: 'People', colId: 'Name', newColId: 'Name' },
-        { op: 'add_records', tableId: 'People', records: [{ Name: 'z' }] }
+        { op: 'rename_column', tableId: 'People', colId: 'Name', newColId: 'Name' }
       )
     ).not.toThrow()
-  })
-
-  test('an id freed earlier in the spec (remove / rename) can be re-created', () => {
-    const recreated: Operation[] = [
-      { op: 'remove_table', tableId: 'People' },
-      table('People'),
-      { op: 'remove_column', tableId: 'T', colId: 'Age' },
-      { op: 'add_column', tableId: 'T', column: { colId: 'Age', type: 'Int' } },
-      { op: 'rename_column', tableId: 'T', colId: 'Name', newColId: 'Title' },
-      { op: 'add_column', tableId: 'T', column: { colId: 'Name', type: 'Text' } },
-      { op: 'rename_table', tableId: 'T', newTableId: 'Old' },
-      table('T')
-    ]
-    expect(() => compileOps(recreated, SCHEMA)).not.toThrow()
-  })
-
-  test('the projection carries a projectSchema segment boundary too', () => {
-    const carried = projectSchema(docSchema({}), [table('Tasks')])
-    expect(() => compileOps([table('Tasks')], carried)).toThrow(/already exists/)
   })
 })
 
@@ -1633,15 +1588,9 @@ describe('label, untyped add_column, trigger formula', () => {
     ).toEqual(['AddColumn', 'T', 'Nick', { label: 'Nick Name', type: 'Text' }])
   })
 
-  test('add_column with no type is Text, as add_table makes it, and the projection says so', () => {
+  test('add_column with no type is Text, as add_table makes it', () => {
     const op: Operation = { op: 'add_column', tableId: 'T', column: { colId: 'Code' } }
     expect(only([op])).toEqual(['AddColumn', 'T', 'Code', { type: 'Text' }])
-    // AddColumn's own default is an empty formula column; the type is what the action sent.
-    expect(projectSchema(SCHEMA, [op]).get('T')?.columns.get('Code')).toEqual({
-      type: 'Text',
-      isFormula: true,
-      formula: ''
-    })
   })
 
   test('a formula on a trigger-formula column keeps it a data column, in emit and projection', () => {
@@ -1663,11 +1612,6 @@ describe('label, untyped add_column, trigger formula', () => {
       'Stamp',
       { formula: '"auto2"', isFormula: false }
     ])
-    expect(projectSchema(deals, [retrigger]).get('Deals')?.columns.get('Stamp')).toEqual({
-      type: 'Text',
-      isFormula: false,
-      formula: '"auto2"'
-    })
     // Still a data column, so a later write into it in the same spec is accepted.
     const write: Operation = { op: 'add_records', tableId: 'Deals', records: [{ Stamp: 'x' }] }
     expect(() => compileOps([retrigger, write], deals)).not.toThrow()
@@ -1687,34 +1631,19 @@ describe('label, untyped add_column, trigger formula', () => {
   })
 })
 
-describe('the projection copies the emitted action; rename_table retypes references', () => {
-  test('an added column is projected from what AddTable stores', () => {
-    const carried = projectSchema(docSchema({}), [
-      {
-        op: 'add_table',
-        tableId: 'Calc',
-        columns: [
-          { colId: 'Amount', type: 'Numeric' },
-          { colId: 'Double', formula: '$Amount * 2' },
-          { colId: 'Stamp', formula: 'NOW()', isFormula: false }
-        ]
-      }
-    ])
-    expect(Object.fromEntries(carried.get('Calc')?.columns ?? [])).toEqual({
-      Amount: { type: 'Numeric', isFormula: false, formula: '' },
-      Double: { type: 'Any', isFormula: true, formula: '$Amount * 2' },
-      Stamp: { type: 'Text', isFormula: false, formula: 'NOW()' }
-    })
-  })
-
-  test('rename_table then an op on a Ref column pointing at it compiles against the new id', () => {
-    const ops: Operation[] = [
-      { op: 'rename_table', tableId: 'People', newTableId: 'Humans' },
-      { op: 'modify_column', tableId: 'T', colId: 'Owner', changes: { visibleCol: 'Email' } }
+test('an added column is projected from what AddTable stores', () => {
+  const calc: Operation = {
+    op: 'add_table',
+    tableId: 'Calc',
+    columns: [
+      { colId: 'Amount', type: 'Numeric' },
+      { colId: 'Double', formula: '$Amount * 2' },
+      { colId: 'Stamp', formula: 'NOW()', isFormula: false }
     ]
-    expect(() => compileOps(ops, SCHEMA)).not.toThrow()
-    const carried = projectSchema(SCHEMA, ops.slice(0, 1))
-    expect(carried.get('T')?.columns.get('Owner')?.type).toBe('Ref:Humans')
-    expect(carried.get('T')?.columns.get('Watchers')?.type).toBe('RefList:Humans')
-  })
+  }
+  const add = (fields: RecordFields) =>
+    compiler(docSchema({}))(calc, { op: 'add_records', tableId: 'Calc', records: [fields] })
+  expect(add({ Amount: 'x' })).toThrow(/has type Numeric/)
+  expect(add({ Double: 1 })).toThrow(/formula column/)
+  expect(add({ Amount: 1, Stamp: 'x' })).not.toThrow()
 })

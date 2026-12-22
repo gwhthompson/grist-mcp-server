@@ -10,15 +10,14 @@
 #
 #   1. NO REST `/apply` emitter survives. The WS lane is the write lane; a REST write would sit
 #      outside the bundle, outside the undoToken, and outside compensating rollback.
-#   2. EXACTLY ONE `.applyUserActions(` call site outside validate.ts, and it is the session recorder
-#      in tools/apply-spec.ts. This is the live seam with tools/pages.ts: pages ops are handed that
-#      recorder and must never call `doc.applyUserActions` themselves, or their writes silently drop
-#      out of the undo token and out of mid-spec rollback.
+#   2. EXACTLY ONE `.applyUserActions(` call site, and it is the session recorder in
+#      tools/apply-spec.ts, for mode validate's fork as for the document itself. This is the live seam
+#      with tools/pages.ts: pages ops are handed that recorder and must never call
+#      `doc.applyUserActions` themselves, or their writes silently drop out of the undo token, out of
+#      mid-spec rollback and out of the formula check.
 #
 # Scope notes (honest):
 #   - src/ ONLY. Tests legitimately apply actions directly to build fixtures and probe the wire.
-#   - src/validate.ts is exempt from (2) by design: its replay runs on a throwaway FORK, which has no
-#     undo token to join and is deleted seconds later. Different lane, deliberately unbundled.
 #   - `applyUserActionsById` (undo mode + compensating rollback) is a different call and out of scope,
 #     as it was in the REST-era version of this check.
 #   - This is a grep guard, not a proof: a call built through an indirection would evade it. Combined
@@ -49,8 +48,7 @@ fi
 # ── 2. One applyUserActions emitter, in the chokepoint ───────────────────────
 WS_RE='\.applyUserActions\('
 
-ws_hits=$(grep -rEn "$WS_RE" "$ROOT/src" --include="*.ts" --exclude-dir=node_modules 2>/dev/null \
-  | grep -v "/src/validate.ts:" || true)
+ws_hits=$(grep -rEn "$WS_RE" "$ROOT/src" --include="*.ts" --exclude-dir=node_modules 2>/dev/null || true)
 
 offenders=$(echo "$ws_hits" | grep -v "/tools/apply-spec.ts:" | grep -E "$WS_RE" || true)
 if [[ -n "$offenders" ]]; then

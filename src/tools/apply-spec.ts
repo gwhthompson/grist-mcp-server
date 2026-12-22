@@ -12,9 +12,10 @@
  *    rolled back the same way — one applyUserActionsById(nums, hashes, true)
  *    (probe A3, .claude/research/v6-probe-results.md). So is a call the client
  *    stops waiting for.
- *  - validate: compile the same operations and replay them on a throwaway fork
- *    (validate.ts) — real engine, real formula errors with Python tracebacks,
- *    and nothing written to the real document.
+ *  - validate: the same walk on a throwaway fork (validate.ts), so nothing is
+ *    written to the real document. With no operations it reads the document as
+ *    it stands and lists the formula errors already there.
+ *    Both report the formula cells the spec left in error, with Python tracebacks.
  *  - undo: one applyUserActionsById from a prior apply's undoToken, once the
  *    document's recent history shows no undo of that token.
  *
@@ -28,7 +29,7 @@
  *   ops read live meta tables, where-ops resolve their row ids through a filtered
  *   read. So does an op with effects compile.ts cannot project (a wired column, a
  *   table or column renamed or removed). The next segment compiles against the
- *   schema re-read from the engine; validate mode carries it with `projectSchema`.
+ *   schema re-read from the engine.
  * - REST appears here exactly once, for that filtered read — the only piece of
  *   this tool the Comm socket cannot carry.
  * - Every engine write goes through the session recorder, which is what makes
@@ -44,13 +45,12 @@ import {
   compileOps,
   type DocSchema,
   encodeFilter,
-  projectSchema,
   type WorkingSchema
 } from '../compile.js'
 import type { GristEnv } from '../env.js'
 import { rest } from '../rest.js'
 import { type RulesSync, syncColumnRules, syncRowRules } from '../rules.js'
-import { validateActions } from '../validate.js'
+import { FormulaCheck, type FormulaReport, onFork } from '../validate.js'
 import {
   type ApplyResult,
   type DocHandle,
@@ -58,7 +58,6 @@ import {
   type RecentHistory,
   type TableDataAction,
   type UserAction,
-  WsConnection,
   withDoc
 } from '../ws.js'
 import { executePagesOp, type PagesOperation, type PagesOpResult } from './pages.js'
@@ -263,7 +262,10 @@ const ColumnDef = z.strictObject({
     .describe(
       'Trigger timing for a DATA column with a formula (isFormula:false): "default" = on new ' +
         'records and whenever a recalcDeps column changes; "never" = only when triggered by hand; ' +
-        '"manual" = on new records and on any manual edit of the row. Ignored on pure formula columns.'
+        '"manual" = on new records and on any manual edit of the row. Ignored on pure formula columns. ' +
+        'A value an operation gives this column is kept, except where Grist runs the formula over it: ' +
+        'on a new record when recalcDeps is set, on an edit when recalcDeps names the column itself, ' +
+        'and when the value given equals the one stored while something else in the row changes.'
     )
     .optional(),
   recalcDeps: z
@@ -696,7 +698,8 @@ export const ApplySpecSchema = z.strictObject({
     .describe(
       'Ordered, heterogeneous operations, executed top-to-bottom inside ONE undo bundle: the returned ' +
         'undoToken reverts the whole spec in a single call, and a mid-spec failure rolls the committed ' +
-        'operations back the same way. Required for mode apply/validate; ignored for mode undo.'
+        'operations back the same way. Required for mode apply. With mode validate, leave it out or ' +
+        'pass [] to list the formula errors already in the document. Not used by mode undo.'
     )
     .optional(),
   undoToken: z
@@ -796,7 +799,7 @@ const AppliedStepSchema = z.object({
   resolvedWidgetTables: z.array(z.string()).optional()
 })
 
-/** One (table, column, exception class) group of errored cells — validate.ts's ValidationFinding. */
+/** One (table, column, exception class) group of errored cells — validate.ts's FormulaErrorGroup. */
 const FormulaErrorSchema = z.object({
   tableId: z.string(),
   colId: z.string(),
@@ -812,6 +815,14 @@ const FormulaErrorSchema = z.object({
       'Up to 10 errored row ids, ascending — a sample, not the full set, once count exceeds 10.'
     )
 })
+
+const FormulaCheckIncomplete = z
+  .string()
+  .optional()
+  .describe(
+    'Present when the formula check could not see every cell, with the reason: formulaErrors may ' +
+      'then be short, and an empty list does not mean there are no errors.'
+  )
 
 /** The report shape — declared as the tool's outputSchema, so it is also the type the core returns. */
 export const ApplySpecOutputSchema = z.object({
@@ -864,26 +875,47 @@ export const ApplySpecOutputSchema = z.object({
         'Grist applied it and stored a change, as history action actionNum; Grist does not report ' +
         'the resulting values, and access rules can stop part of a rollback without an error.'
     ),
+  formulaErrors: z
+    .array(FormulaErrorSchema)
+    .optional()
+    .describe(
+      'apply mode, on success: the formula cells this spec put in error, in tables it does not ' +
+        'name too, one entry per (table, column, exception) group. The spec stays committed; fix ' +
+        'the formula or undo. An error that was there before is listed only where the spec changed ' +
+        'that formula or set that conditional rule. In an on-demand table only the formulas the spec set are checked.'
+    ),
+  formulaCheckIncomplete: FormulaCheckIncomplete,
   validation: z
     .object({
-      ok: z.boolean(),
-      structuralError: z.string().nullable(),
+      ok: z
+        .boolean()
+        .describe(
+          'true: on a fork of the document as it stands, every operation succeeded and put no cell ' +
+            'in error. The caller owns the fork, so this does not check that they may write to the ' +
+            'document: apply can still refuse a viewer, or an editor a write rule blocks. A formula ' +
+            'in a table with no rows has no cell to check, and in an on-demand table only the ' +
+            'formulas the operations set are checked.'
+        ),
+      structuralError: z
+        .string()
+        .nullable()
+        .describe('The operation that would fail and why, in the words apply would use.'),
       formulaErrors: z.array(FormulaErrorSchema),
-      scannedTables: z.array(z.string()),
+      formulaCheckIncomplete: FormulaCheckIncomplete,
       // Present only when the throwaway fork could not be deleted afterwards.
       note: z.string().optional()
     })
     .optional()
     .describe(
-      'validate mode: the fork replay verdict — a structural rejection, and one entry per (table, ' +
-        'column, exception) group of errored cells with its count, a row-id sample and the Python ' +
-        'traceback. The real document was not touched.'
+      'validate mode: what the same operations did on a throwaway fork, and one entry per (table, ' +
+        'column, exception) group of cells they put in error, with its count, a row-id sample and ' +
+        'the Python traceback. With no operations: every formula error the document holds now, ' +
+        'on-demand tables left out. The real document was not touched.'
     ),
   undoResult: z
     .object({
       reverted: z.boolean(),
       actionNum: z.number(),
-      undoSemantics: z.string(),
       warning: z.string()
     })
     .optional()
@@ -898,8 +930,6 @@ export const ApplySpecOutputSchema = z.object({
 /** The report shape is the schema above — derived, so the two can never drift apart. */
 export type AppliedStep = z.infer<typeof AppliedStepSchema>
 export type ApplySpecOutput = z.infer<typeof ApplySpecOutputSchema>
-/** One group of errored formula cells found on the validation fork (validate.ts's ValidationFinding). */
-export type FormulaError = z.infer<typeof FormulaErrorSchema>
 
 const DEFAULT_MAX_ROWS = 1000
 
@@ -940,10 +970,10 @@ class OpFailure extends Error {
   constructor(
     readonly opIndex: number,
     readonly opName: string,
-    readonly detail: string,
+    message: string,
     readonly lastOpIndex = opIndex
   ) {
-    super(`operation ${opIndex} (${opName}): ${detail}`)
+    super(message)
     this.name = 'OpFailure'
   }
 }
@@ -994,6 +1024,8 @@ function buildDocSchema(meta: Record<string, TableDataAction>): DocSchema {
   const widgetOptions = metaColumn(columns, 'widgetOptions')
   const isFormulas = metaColumn(columns, 'isFormula')
   const formulas = metaColumn(columns, 'formula')
+  const recalcWhen = metaColumn(columns, 'recalcWhen')
+  const recalcDeps = metaColumn(columns, 'recalcDeps')
   for (let i = 0; i < colIds.length; i++) {
     const tableId = tableIdByRef.get(parentIds[i] as number)
     const colId = colIds[i]
@@ -1005,6 +1037,7 @@ function buildDocSchema(meta: Record<string, TableDataAction>): DocSchema {
       // What the write guard in compile.ts reads: a formula column refuses data writes.
       isFormula: isFormulas[i] === true,
       formula: typeof formula === 'string' ? formula : '',
+      recomputes: recalcWhen[i] === RECALC_WHEN.manual || Array.isArray(recalcDeps[i]),
       ...(typeof stored === 'string' && stored ? { widgetOptions: stored } : {})
     })
   }
@@ -1205,21 +1238,12 @@ async function wireDisplay(
     op,
     actionNum: result.actionNum,
     actionHash: result.actionHash,
-    summary: `Wired readable display ${tableId}.${colId} → ${visibleColId}`
+    summary: `Wired readable display ${tableId}.${colId} → ${visibleColId}`,
+    ...(result.isModification ? {} : { modified: false })
   }
 }
 
 type ColumnDefSpec = Partial<z.infer<typeof ColumnDef>>
-
-/** The settings whose wiring carries a formula or a cross-table effect the fork replay never sees. */
-function needsReplayCaveat(c: ColumnDefSpec): boolean {
-  return (
-    c.rules !== undefined ||
-    c.recalcWhen !== undefined ||
-    c.recalcDeps !== undefined ||
-    c.reverseCol !== undefined
-  )
-}
 
 /**
  * The settings a column op cannot carry in its own AddColumn/AddTable payload: each needs an
@@ -1228,7 +1252,12 @@ function needsReplayCaveat(c: ColumnDefSpec): boolean {
  */
 function needsWiring(c: ColumnDefSpec, onAdd: boolean): boolean {
   return (
-    c.visibleCol !== undefined || needsReplayCaveat(c) || (onAdd && c.description !== undefined)
+    c.visibleCol !== undefined ||
+    c.rules !== undefined ||
+    c.recalcWhen !== undefined ||
+    c.recalcDeps !== undefined ||
+    c.reverseCol !== undefined ||
+    (onAdd && c.description !== undefined)
   )
 }
 
@@ -1259,8 +1288,8 @@ function columnWirings(
   return []
 }
 
-/** A step for a wiring that ran through the recorder: named after its first apply, or -1 if it wrote nothing. */
-function wiringStep(
+/** A step for writes that ran through the recorder: named after the first apply, or -1 if there was none. */
+function recordedStep(
   session: ApplySession,
   before: number,
   opIndex: number,
@@ -1268,13 +1297,14 @@ function wiringStep(
   summary: string,
   extra: Partial<AppliedStep> = {}
 ): AppliedStep {
-  const first = session.recorded[before]
+  const own = session.recorded.slice(before)
   return {
     opIndex,
     op,
-    actionNum: first?.actionNum ?? -1,
-    actionHash: first?.actionHash ?? null,
+    actionNum: own[0]?.actionNum ?? -1,
+    actionHash: own[0]?.actionHash ?? null,
     summary,
+    ...(own.some((r) => r.isModification) ? {} : { modified: false }),
     ...extra
   }
 }
@@ -1299,7 +1329,7 @@ async function wireRules(
       `conditional rules on ${tableId}.${colId}: ${(err as Error).message}`
     )
   }
-  return wiringStep(session, before, opIndex, op, describeRules(`${tableId}.${colId}`, sync))
+  return recordedStep(session, before, opIndex, op, describeRules(`${tableId}.${colId}`, sync))
 }
 
 function describeRules(owner: string, sync: RulesSync): string {
@@ -1350,7 +1380,7 @@ async function wireRecalc(
     ...(spec.recalcWhen !== undefined ? [`recalcWhen ${spec.recalcWhen}`] : []),
     ...(spec.recalcDeps !== undefined ? [`deps [${spec.recalcDeps.join(', ')}]`] : [])
   ]
-  return wiringStep(
+  return recordedStep(
     session,
     before,
     opIndex,
@@ -1392,7 +1422,7 @@ async function wireReverse(
     ])
   }
   const renamedAway = finalId !== reverseCol
-  return wiringStep(
+  return recordedStep(
     session,
     before,
     opIndex,
@@ -1419,7 +1449,9 @@ async function wireColumn(
     await applyOrFail(session, opIndex, op, [
       ['ModifyColumn', tableId, colId, { description: spec.description }]
     ])
-    applied.push(wiringStep(session, before, opIndex, op, `Set description on ${tableId}.${colId}`))
+    applied.push(
+      recordedStep(session, before, opIndex, op, `Set description on ${tableId}.${colId}`)
+    )
   }
   if (spec.visibleCol !== undefined)
     applied.push(
@@ -1650,7 +1682,7 @@ function pagesSummary(op: PagesSpecOp, result: PagesOpResult): string {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// apply mode — one socket, one bundle, segment by segment
+// Running a spec, segment by segment — on the document (apply) or on a fork of it (validate)
 // ─────────────────────────────────────────────────────────────────────────────
 
 interface RecordedApply {
@@ -1661,6 +1693,7 @@ interface RecordedApply {
 
 interface ApplySession {
   env: GristEnv
+  /** The document being written: the fork's id in validate mode. */
   docId: string
   doc: DocHandle
   /** Every write goes through this; it is what makes pages writes part of the undo token. */
@@ -1670,6 +1703,45 @@ interface ApplySession {
   applied: AppliedStep[]
   /** The doc schema, re-read from the engine as the walk goes. */
   schema: DocSchema
+  /** What every write did to formula cells. */
+  formulas: FormulaCheck
+  /** Whether every operation has run. */
+  walked: boolean
+}
+
+/** `beforeWrite` throws to stop the spec at its next write. */
+function openSession(
+  env: GristEnv,
+  docId: string,
+  doc: DocHandle,
+  beforeWrite?: () => void
+): ApplySession {
+  const recorded: RecordedApply[] = []
+  const formulas = new FormulaCheck()
+  return {
+    env,
+    docId,
+    doc,
+    recorded,
+    applied: [],
+    schema: buildDocSchema(doc.meta),
+    formulas,
+    walked: false,
+    apply: async (actions) => {
+      beforeWrite?.()
+      const result = await doc.applyUserActions(actions)
+      const { actionNum, actionHash, isModification } = result
+      // An apply with no hash cannot be undone by id, so it never enters the token.
+      if (actionHash !== null) recorded.push({ actionNum, actionHash, isModification })
+      if (result.resultLost) {
+        throw new Error(
+          `another undo on this document overlapped this write, so Grist stored it as action #${actionNum} but returned an error in place of its result`
+        )
+      }
+      formulas.record(actions, result)
+      return result
+    }
+  }
 }
 
 /** What Grist's bare "require values must be unique" means once compile has split the plain repeats. */
@@ -1695,38 +1767,50 @@ async function applyOrFail(
   }
 }
 
-/** Local op indexes in first-emitted order (an op emits 1+ contiguous actions, or none). */
-function opsInBatch(batch: CompiledBatch): number[] {
-  return [...new Set(batch.opIndexes)]
-}
-
 async function applyBatch(
   session: ApplySession,
-  batch: CompiledBatch,
+  { actions, opIndexes, endsCall }: CompiledBatch,
   ops: PlainSpecOp[],
   indexes: number[]
 ): Promise<void> {
-  const locals = opsInBatch(batch)
-  // Grist answers a failed call with one error and no action index, so a failure of a call that
-  // carried several ops is reported against their whole range.
-  const result = await applyOrFail(
-    session,
-    indexes[locals[0] as number] as number,
-    [...new Set(locals.map((local) => ops[local]?.op))].join(', '),
-    batch.actions,
-    indexes[locals.at(-1) as number]
-  )
+  /** Parallel to the actions sent so far: the answer of the call each one rode, and its own value. */
+  const answers: ApplyResult[] = []
+  const retValues: unknown[] = []
+  while (answers.length < actions.length) {
+    const from = answers.length
+    const last = endsCall.indexOf(true, from)
+    const to = last < 0 ? actions.length : last + 1
+    const locals = [...new Set(opIndexes.slice(from, to))]
+    // Grist answers a failed call with one error and no action index, so a failure of a call that
+    // carried several ops is reported against their whole range.
+    const answer = await applyOrFail(
+      session,
+      indexes[locals[0] as number] as number,
+      [...new Set(locals.map((local) => ops[local]?.op))].join(', '),
+      actions.slice(from, to),
+      indexes[locals.at(-1) as number]
+    )
+    for (let k = from; k < to; k++) answers.push(answer)
+    retValues.push(...answer.retValues)
 
-  for (const local of locals) {
-    const op = ops[local] as PlainSpecOp
-    const opIndex = indexes[local] as number
-    const rets = result.retValues.filter((_, k) => batch.opIndexes[k] === local)
-    const sent = batch.actions[batch.opIndexes.indexOf(local)] as UserAction
-    session.applied.push(describeOp(op, opIndex, sent, result, rets, locals.length === 1))
-    // Display, rules, trigger and reverse wiring run AFTER the column exists — every one of
-    // them needs an id the engine only hands out on the write.
-    for (const w of columnWirings(op, rets)) {
-      await wireColumn(session, opIndex, op.op, w.tableId, w.colId, w.spec)
+    for (const local of locals) {
+      if (opIndexes.lastIndexOf(local) >= to) continue
+      const op = ops[local] as PlainSpecOp
+      const opIndex = indexes[local] as number
+      const own = answers.filter((_, k) => opIndexes[k] === local)
+      const result = {
+        ...(own[0] as ApplyResult),
+        isModification: own.some((a) => a.isModification)
+      }
+      const rets = retValues.filter((_, k) => opIndexes[k] === local)
+      const sent = actions[opIndexes.indexOf(local)] as UserAction
+      const solo = opIndexes.every((other) => other === local)
+      session.applied.push(describeOp(op, opIndex, sent, result, rets, solo))
+      // Display, rules, trigger and reverse wiring run AFTER the column exists — every one of
+      // them needs an id the engine only hands out on the write.
+      for (const w of columnWirings(op, rets)) {
+        await wireColumn(session, opIndex, op.op, w.tableId, w.colId, w.spec)
+      }
     }
   }
 }
@@ -1759,7 +1843,7 @@ async function runRowRulesOp(
   } catch (err) {
     throw new OpFailure(opIndex, op.op, (err as Error).message)
   }
-  return wiringStep(session, before, opIndex, op.op, describeRules(`rows of ${op.tableId}`, sync))
+  return recordedStep(session, before, opIndex, op.op, describeRules(`rows of ${op.tableId}`, sync))
 }
 
 async function runWhereOp(
@@ -1781,6 +1865,8 @@ async function runWhereOp(
     throw new OpFailure(opIndex, op.op, (err as Error).message)
   }
   const base = { opIndex, op: op.op, actionNum: -1, actionHash: null, matched: matched.length }
+  // Before any return, because a mistyped `set` is wrong on a dry run and whether or not a row matches today.
+  const batches = compileSegment([whereToCompileOp(op, matched)], [opIndex], session.schema)
 
   if (op.dryRun) {
     const verb = op.op === 'delete_where' ? 'nothing deleted' : 'nothing written'
@@ -1799,7 +1885,6 @@ async function runWhereOp(
     }
   }
 
-  const batches = compileSegment([whereToCompileOp(op, matched)], [opIndex], session.schema)
   const result = await applyOrFail(
     session,
     opIndex,
@@ -1839,15 +1924,7 @@ async function runPagesOp(
   } catch (err) {
     throw new OpFailure(opIndex, op.op, (err as Error).message)
   }
-  // A pages op may take several applies (create_page threads retValues across three); the step names
-  // the first, and every one of them is already in `recorded` for the undo token.
-  const first = session.recorded[before]
-  return {
-    opIndex,
-    op: op.op,
-    actionNum: first?.actionNum ?? -1,
-    actionHash: first?.actionHash ?? null,
-    summary: pagesSummary(op, result),
+  return recordedStep(session, before, opIndex, op.op, pagesSummary(op, result), {
     ...(result.resolvedViewRef !== undefined ? { resolvedViewRef: result.resolvedViewRef } : {}),
     ...(result.resolvedSectionRefs !== undefined
       ? { resolvedSectionRefs: result.resolvedSectionRefs }
@@ -1855,7 +1932,7 @@ async function runPagesOp(
     ...(result.resolvedWidgetTables !== undefined
       ? { resolvedWidgetTables: result.resolvedWidgetTables }
       : {})
-  }
+  })
 }
 
 /** Ops the engine carries into other tables: summary tables follow their source, references are retyped. */
@@ -1906,6 +1983,64 @@ async function walkSpec(session: ApplySession, operations: SpecOperation[]): Pro
   }
   await flush()
 }
+
+/**
+ * Everything a spec does to its document: the operations, then the drop of a stock Table1. Returns
+ * what to say about that drop.
+ */
+async function runSpec(session: ApplySession, operations: SpecOperation[]): Promise<string> {
+  const { doc } = session
+  // Decide BEFORE the walk (against the untouched doc), drop AFTER it, so the
+  // spec's own ops land first and the drop can be re-checked against the live
+  // table list: the engine will happily leave a doc with ZERO tables (live-
+  // proven: add_table Foo, add_records Foo, remove_table Foo), so Table1 stays
+  // whenever it would be the last table standing.
+  const dropTable1 = wantsTable1Drop(operations) && (await pristineTable1(doc))
+  await walkSpec(session, operations)
+  session.walked = true
+  if (!dropTable1) return ''
+  // Its own apply, never injected into a compiled batch: CompiledBatch.opIndexes is parallel to
+  // actions, and an extra RemoveTable would shift every retValue attribution.
+  const tableIds = metaColumn(await doc.fetchTable('_grist_Tables'), 'tableId')
+  if (tableIds.every((id) => id === 'Table1')) return ''
+  await session.apply([['RemoveTable', 'Table1']])
+  return " The stock empty Table1 was removed (undone by the same undoToken if that's unwanted)."
+}
+
+const asOpFailure = (err: unknown): OpFailure =>
+  err instanceof OpFailure ? err : new OpFailure(-1, 'spec', (err as Error).message)
+
+/** `operation${...}` of a failure: one operation, or the range that shared the failed call. */
+function failedOperation({ opIndex, lastOpIndex, opName }: OpFailure): string {
+  return lastOpIndex === opIndex
+    ? ` ${opIndex} (${opName})`
+    : `s ${opIndex} to ${lastOpIndex} (${lastOpIndex - opIndex + 1} operations: ${opName}), ` +
+        'applied together in one engine call,'
+}
+
+/** The words both modes report a failed spec in. */
+function failureText(failure: OpFailure, walked: boolean): string {
+  const failed =
+    failure.opIndex >= 0
+      ? `Operation${failedOperation(failure)}`
+      : `The spec${walked ? ' (every operation had committed)' : ''}`
+  return (
+    `${failed} failed: ${failure.message}${failure.message.endsWith('.') ? '' : '.'}` +
+    (failure.lastOpIndex === failure.opIndex
+      ? ''
+      : ' Grist reports one error for the whole call, not which of them caused it.')
+  )
+}
+
+const countFormulaErrors = (errors: FormulaReport['formulaErrors']): string =>
+  `${errors.length} formula error(s) across ${errors.reduce((n, e) => n + e.count, 0)} cell(s)`
+
+const incompleteText = ({ formulaCheckIncomplete: reason }: FormulaReport): string =>
+  reason === undefined ? '' : ` The formula check is incomplete: ${reason}.`
+
+// ─────────────────────────────────────────────────────────────────────────────
+// apply mode — one socket, one bundle, one undo token
+// ─────────────────────────────────────────────────────────────────────────────
 
 type UndoToken = NonNullable<ApplySpecOutput['undoToken']>
 
@@ -1966,7 +2101,8 @@ function applySuccess(
   docId: string,
   applied: AppliedStep[],
   token: UndoToken | undefined,
-  note: string
+  note: string,
+  formulas: FormulaReport
 ): ApplySpecOutput {
   const opCount = (steps: AppliedStep[]) => new Set(steps.map((s) => s.opIndex)).size
   const committed = token
@@ -1988,7 +2124,13 @@ function applySuccess(
     docId,
     applied,
     ...(token ? { undoToken: token, atomicityNote: BUNDLE_NOTE } : {}),
-    message: `Committed ${committed} operation(s) to ${docId}${caveats}.${note}${undoHint}`
+    ...formulas,
+    message:
+      `Committed ${committed} operation(s) to ${docId}${caveats}.${note}` +
+      (formulas.formulaErrors.length > 0
+        ? ` The spec left ${countFormulaErrors(formulas.formulaErrors)}, listed in formulaErrors.`
+        : '') +
+      `${incompleteText(formulas)}${undoHint}`
   }
 }
 
@@ -2009,21 +2151,12 @@ function applyFailure(
 ): ApplySpecOutput {
   const named = failure.opIndex >= 0
   const exact = failure.lastOpIndex === failure.opIndex
-  const operation = exact
-    ? ` ${failure.opIndex} (${failure.opName})`
-    : `s ${failure.opIndex} to ${failure.lastOpIndex} ` +
-      `(${failure.lastOpIndex - failure.opIndex + 1} operations: ${failure.opName}), applied ` +
-      'together in one engine call,'
-  const failed = named
-    ? `Operation${operation}`
-    : `The spec${walked ? ' (every operation had committed)' : ''}`
-  const stopped = named ? `before operation${operation} finished` : 'after its last operation'
-  const detail =
-    (failure.detail.endsWith('.') ? failure.detail : `${failure.detail}.`) +
-    (exact ? '' : ' Grist reports one error for the whole call, not which of them caused it.')
+  const stopped = named
+    ? `before operation${failedOperation(failure)} finished`
+    : 'after its last operation'
   const cause = clientGone
     ? `The call stopped ${stopped}: ${CLIENT_GONE}.`
-    : `${failed} failed: ${detail}`
+    : failureText(failure, walked)
   const stranded = token !== undefined && !reverted.reverted
   const retryable = stranded && reverted.actionNum === undefined
   const remedy = retryable
@@ -2058,49 +2191,17 @@ async function runApply(
   operations: SpecOperation[],
   signal: AbortSignal | undefined
 ): Promise<ApplySpecOutput> {
-  const conn = await WsConnection.connect(env)
-  try {
-    const doc = await conn.openDoc(docId)
-    const recorded: RecordedApply[] = []
-    const applied: AppliedStep[] = []
+  return await withDoc(env, docId, async (doc) => {
     let clientGone = false
     const stopIfClientGone = () => {
       if (!signal?.aborted) return
       clientGone = true
       throw new Error(CLIENT_GONE)
     }
-    const session: ApplySession = {
-      env,
-      docId,
-      doc,
-      recorded,
-      applied,
-      schema: buildDocSchema(doc.meta),
-      apply: async (actions) => {
-        stopIfClientGone()
-        const result = await doc.applyUserActions(actions)
-        const { actionNum, actionHash, isModification } = result
-        // An apply with no hash cannot be undone by id, so it never enters the token.
-        if (actionHash !== null) recorded.push({ actionNum, actionHash, isModification })
-        if (result.resultLost) {
-          throw new Error(
-            `another undo on this document overlapped this write, so Grist stored it as action #${actionNum} but returned an error in place of its result`
-          )
-        }
-        return result
-      }
-    }
-
-    // Decide BEFORE the walk (against the untouched doc), drop AFTER it, so the
-    // spec's own ops land first and the drop can be re-checked against the live
-    // table list: the engine will happily leave a doc with ZERO tables (live-
-    // proven: add_table Foo, add_records Foo, remove_table Foo), so Table1 stays
-    // whenever it would be the last table standing.
-    const dropTable1 = wantsTable1Drop(operations) && (await pristineTable1(doc))
+    const session = openSession(env, docId, doc, stopIfClientGone)
+    const { applied, recorded } = session
 
     await doc.startBundle()
-    let note = ''
-    let walked = false
     // Everything that can throw after the first commit lives inside this try — the
     // Table1 drop and stopBundle included. A throw that escaped it (a socket drop
     // at stopBundle is the reachable one) would reach the caller as a bare error,
@@ -2108,163 +2209,49 @@ async function runApply(
     // committed; a retry would then double-apply it. A client that stopped waiting
     // takes the same path.
     try {
-      await walkSpec(session, operations)
-      walked = true
-      // Through the recorder + inside the bundle, so the undoToken reverts it
-      // with everything else. Its own apply, never injected into a compiled
-      // batch — CompiledBatch.opIndexes is parallel to actions, and an extra
-      // RemoveTable would shift every retValue attribution.
-      if (dropTable1) {
-        const tableIds = metaColumn(await doc.fetchTable('_grist_Tables'), 'tableId')
-        if (tableIds.some((id) => id !== 'Table1')) {
-          await session.apply([['RemoveTable', 'Table1']])
-          note =
-            " The stock empty Table1 was removed (undone by the same undoToken if that's unwanted)."
-        }
-      }
+      const note = await runSpec(session, operations)
+      const formulas = await session.formulas.report(doc).catch((err: Error) => ({
+        formulaErrors: [],
+        formulaCheckIncomplete: `it stopped part-way (${err.message})`
+      }))
       await doc.stopBundle()
       stopIfClientGone()
+      return applySuccess(docId, applied, undoTokenOf(recorded), note, formulas)
     } catch (err) {
       await doc.stopBundle().catch(() => undefined)
-      const failure =
-        err instanceof OpFailure ? err : new OpFailure(-1, 'spec', (err as Error).message)
       const token = undoTokenOf(recorded)
       const reverted = await compensatingRollback(doc, token)
-      return applyFailure(docId, applied, token, failure, reverted, { walked, clientGone })
+      const { walked } = session
+      return applyFailure(docId, applied, token, asOpFailure(err), reverted, { walked, clientGone })
     }
-    return applySuccess(docId, applied, undoTokenOf(recorded), note)
-  } finally {
-    conn.close()
-  }
+  })
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// validate mode — compile the same spec, replay it on a throwaway fork
+// validate mode — the same walk on a throwaway fork
 // ─────────────────────────────────────────────────────────────────────────────
 
-interface ValidationPlan {
-  batches: UserAction[][]
-  /** Parallel to `batches`: the spec-global index of the op that opens each batch. */
-  owners: number[]
-  structuralError: string | null
-  skippedPagesOps: number
-  /** where-ops on tables this spec creates: type-checked, but row matching not simulated. */
-  unresolvedWhereOps: number
-  /** Post-write wirings (conditional rules, trigger settings, reverse columns) — apply-only. */
-  skippedWirings: number
-}
-
-/** A where-op's rows for the replay: none for a dryRun (it writes nothing to replay). */
-async function matchedRowsForValidation(
-  env: GristEnv,
-  docId: string,
-  op: WhereSpecOp,
-  opIndex: number,
-  schema: DocSchema
-): Promise<number[]> {
-  if (op.dryRun) return []
-  try {
-    return await resolveWhere(
-      env,
-      docId,
-      op.tableId,
-      op.where,
-      op.maxRows ?? DEFAULT_MAX_ROWS,
-      schema
-    )
-  } catch (err) {
-    throw new OpFailure(opIndex, op.op, (err as Error).message)
+/** The formula errors the document holds as it stands. */
+async function existingErrors(env: GristEnv, docId: string): Promise<ApplySpecOutput> {
+  const formulas = await withDoc(env, docId, async (doc) => {
+    const check = new FormulaCheck()
+    await check.readDocument(doc)
+    return await check.report(doc)
+  })
+  const { formulaErrors, formulaCheckIncomplete } = formulas
+  return {
+    success: true,
+    mode: 'validate',
+    docId,
+    validation: {
+      ok: formulaErrors.length === 0 && formulaCheckIncomplete === undefined,
+      structuralError: null,
+      ...formulas
+    },
+    message:
+      `No operations given, so the document was read as it stands: ` +
+      `${countFormulaErrors(formulaErrors)}.${incompleteText(formulas)}`
   }
-}
-
-/**
- * Compile the spec into fork-replayable batches.
- *
- * Pages ops are SKIPPED rather than replayed: they only write view metadata (_grist_Views /
- * _grist_Views_section), which holds no formulas, so a fork replay can find nothing there that the
- * apply path would not report anyway — and replaying them would cost three extra applies plus a live
- * meta read per op. The count is reported so the caller knows what was not exercised.
- *
- * where-ops resolve against the TRUNK's current rows. A fork is a file copy, so those row ids are
- * exactly the ids the replay will see; the only drift would come from an earlier op in the same spec
- * changing the matched set, which is the same caveat a dryRun preview carries. A where-op on a table
- * the spec itself creates has NO trunk rows to resolve (the GET would 404 on a spec that apply mode
- * runs fine) — its filter and set are type-checked against the projected schema instead, and the
- * count of such ops is reported.
- */
-async function planValidation(
-  env: GristEnv,
-  docId: string,
-  operations: SpecOperation[],
-  initialSchema: DocSchema
-): Promise<ValidationPlan> {
-  const plan: ValidationPlan = {
-    batches: [],
-    owners: [],
-    structuralError: null,
-    skippedPagesOps: 0,
-    unresolvedWhereOps: 0,
-    skippedWirings: 0
-  }
-  const trunkTables = new Set(initialSchema.keys())
-  let schema = initialSchema
-  let pending: PlainSpecOp[] = []
-  let indexes: number[] = []
-  const push = (ops: CompileOp[], ownerIndexes: number[]) => {
-    for (const batch of compileSegment(ops, ownerIndexes, schema)) {
-      plan.batches.push(batch.actions)
-      plan.owners.push(ownerIndexes[batch.opIndexes[0] as number] as number)
-    }
-  }
-  const flush = () => {
-    if (pending.length === 0) return
-    push(pending, indexes)
-    schema = projectSchema(schema, pending)
-    pending = []
-    indexes = []
-  }
-
-  // A where-op on a spec-created table compiles with no matched rows — encodeFilter and the
-  // set's type checks still run, row matching does not (there are no trunk rows; rows added
-  // earlier in the spec carry the dryRun caveat). On a trunk table the real rows are resolved.
-  const planWhere = async (op: WhereSpecOp, i: number) => {
-    if (!trunkTables.has(op.tableId)) {
-      try {
-        encodeFilter(op.tableId, op.where, schema)
-      } catch (err) {
-        throw new OpFailure(i, op.op, (err as Error).message)
-      }
-      push([whereToCompileOp(op, [])], [i])
-      plan.unresolvedWhereOps++
-      return
-    }
-    const matched = await matchedRowsForValidation(env, docId, op, i, schema)
-    if (matched.length > 0) push([whereToCompileOp(op, matched)], [i])
-  }
-
-  try {
-    for (const [i, op] of operations.entries()) {
-      if (isPagesOp(op) || isRowRulesOp(op)) {
-        flush()
-        if (isPagesOp(op)) plan.skippedPagesOps++
-        else plan.skippedWirings++
-      } else if (isWhereOp(op)) {
-        flush()
-        await planWhere(op, i)
-      } else {
-        plan.skippedWirings += columnWirings(op, []).filter((w) => needsReplayCaveat(w.spec)).length
-        pending.push(op)
-        indexes.push(i)
-      }
-    }
-    flush()
-  } catch (err) {
-    plan.structuralError =
-      err instanceof OpFailure
-        ? err.message
-        : `spec could not be compiled: ${(err as Error).message}`
-  }
-  return plan
 }
 
 async function runValidate(
@@ -2272,58 +2259,30 @@ async function runValidate(
   docId: string,
   operations: SpecOperation[]
 ): Promise<ApplySpecOutput> {
-  const schema = await withDoc(env, docId, async (doc) => buildDocSchema(doc.meta))
-  const plan = await planValidation(env, docId, operations, schema)
-
-  let structuralError = plan.structuralError
-  let formulaErrors: FormulaError[] = []
-  let scannedTables: string[] = []
-  let note: string | undefined
-
-  // Nothing compiled ⇒ nothing to replay; forking would only cost a round-trip.
-  if (plan.batches.length > 0) {
-    const result = await validateActions(env, docId, plan.batches)
-    formulaErrors = result.findings
-    scannedTables = result.scannedTables
-    if (structuralError === null && result.failure !== null) {
-      const owner = plan.owners[result.failure.batchIndex] ?? 0
-      structuralError = `operation ${owner} (${operations[owner]?.op ?? 'operation'}): ${result.failure.message}`
-    }
-    if (result.forkCleanupError !== null) {
-      note =
-        `The throwaway fork ${result.forkDocId} could not be deleted (${result.forkCleanupError}). ` +
-        'It belongs to no workspace and holds a copy of the document; Grist garbage-collects it after 30 days.'
-    }
-  }
-
-  const ok = structuralError === null && formulaErrors.length === 0
-  const erroredCells = formulaErrors.reduce((n, e) => n + e.count, 0)
+  const { result, note } = await onFork(env, docId, async (fork, forkDocId) => {
+    const session = openSession(env, forkDocId, fork)
+    const structuralError = await runSpec(session, operations).then(
+      () => null,
+      (err) => failureText(asOpFailure(err), session.walked)
+    )
+    return { structuralError, formulas: await session.formulas.report(fork) }
+  })
+  const { structuralError, formulas } = result
+  const { formulaErrors, formulaCheckIncomplete } = formulas
+  const found = structuralError !== null || formulaErrors.length > 0
+  const ok = !found && formulaCheckIncomplete === undefined
   return {
     success: true,
     mode: 'validate',
     docId,
-    validation: { ok, structuralError, formulaErrors, scannedTables, ...(note ? { note } : {}) },
-    message:
-      (ok
-        ? `Validation passed: ${operations.length} operation(s) applied cleanly on a fork; no structural or formula errors.`
-        : `Validation found issues: ${structuralError ? '1 structural error; ' : ''}${formulaErrors.length} formula error(s) across ${erroredCells} cell(s). Nothing was written to the real doc.`) +
-      validationCaveats(plan)
+    validation: { ok, structuralError, ...formulas, ...(note ? { note } : {}) },
+    message: ok
+      ? `Validation passed: ${operations.length} operation(s) applied cleanly on a fork; no structural or formula errors.`
+      : (found
+          ? `Validation found issues: ${structuralError ? '1 structural error; ' : ''}${countFormulaErrors(formulaErrors)}.`
+          : 'Validation found no errors, but it is not a pass.') +
+        `${incompleteText(formulas)} Nothing was written to the real doc.`
   }
-}
-
-/** What the fork replay could not exercise, so the caller knows what a green verdict covers. */
-function validationCaveats(plan: ValidationPlan): string {
-  return (
-    (plan.skippedPagesOps > 0
-      ? ` ${plan.skippedPagesOps} pages op(s) were skipped — they write only view metadata, which holds no formulas to validate.`
-      : '') +
-    (plan.unresolvedWhereOps > 0
-      ? ` ${plan.unresolvedWhereOps} where-op(s) target tables this spec creates: filter and set were type-checked, but row matching was not simulated (no trunk rows exist yet).`
-      : '') +
-    (plan.skippedWirings > 0
-      ? ` ${plan.skippedWirings} post-write wiring(s) (conditional rules, trigger settings, reverse columns) run only on apply — they need engine-minted ids, so their formulas were not replayed.`
-      : '')
-  )
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2426,7 +2385,6 @@ async function runUndo(
     undoResult: {
       reverted: undo.isModification,
       actionNum: undo.actionNum,
-      undoSemantics: 'bundled-inverse-replay',
       warning:
         'Undo replays the inverse of each action as one new history action; it is not a ' +
         'transaction. Each cell the token wrote goes back to its value before the apply, over any ' +
@@ -2488,6 +2446,7 @@ export async function runApplySpec(
   }
 
   if (!operations || operations.length === 0) {
+    if (mode === 'validate') return await existingErrors(env, docId)
     throw new Error(
       `grist_apply_spec needs at least one operation for mode "${mode}". Add an op, e.g. {op:"add_records", tableId:"T", records:[{...}]}.`
     )
@@ -2511,8 +2470,9 @@ export const APPLY_SPEC_TOOL = {
     'cell rules, descriptions, trigger formulas, two-way reverse refs), add/update/remove records, keyed upsert, ' +
     'conditional update/delete, table row rules (set_row_rules), and pages: create_page/set_page/remove_page with ' +
     'grid/card/card_list/form/chart/custom widgets, summary (groupBy) widgets, cursor links, per-widget columns, ' +
-    'sort, filters, layout and page position. mode:"validate" dry-runs on a throwaway fork and returns real ' +
-    'formula-error tracebacks without touching the doc. mode:"undo" reverts a prior apply via its undoToken, ' +
+    'sort, filters, layout and page position. mode:"validate" runs the same operations on a throwaway ' +
+    'fork and reports what would fail and the formula cells they would break, with tracebacks, without touching ' +
+    'the doc; with no operations it lists the formula errors already in the doc. mode:"undo" reverts a prior apply via its undoToken, ' +
     'once. An apply the client cancels, times out on or disconnects from before it reports is rolled back, so ' +
     'split a load that could outlast the client’s timeout. Readable Ref displays via visibleCol are wired automatically.',
   purpose:

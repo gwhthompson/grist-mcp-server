@@ -191,7 +191,16 @@ describe('a write the client stops waiting for is rolled back', () => {
       'add_records',
       'update_where'
     ])
-    expect(report.failedOpIndex).toBeUndefined()
+    // The recovery facts alone: no failedOpIndex, and nothing of a step but which operation it was.
+    expect(Object.keys(report).sort()).toEqual([
+      'applied',
+      'docId',
+      'message',
+      'partial',
+      'reverted',
+      'success'
+    ])
+    expect(Object.keys(report.applied[1]).sort()).toEqual(['actionNum', 'op', 'opIndex'])
     expect(report.message).toMatch(
       /^The call stopped before operation 3 \(update_where\) finished: the client stopped waiting/
     )
@@ -215,6 +224,34 @@ describe('a write the client stops waiting for is rolled back', () => {
       fetchSpy.mockRestore()
     }
   }, 30_000)
+
+  test('a cancelled validate leaves nothing on stderr: it committed nothing', async () => {
+    const docId = await createTestDoc(env, wsId, 'DocCancelValidate')
+    const local = await inProcessClient()
+    const controller = new AbortController()
+    const finished = Promise.withResolvers<void>()
+    const realFetch = globalThis.fetch
+    const fetchSpy = spyOn(globalThis, 'fetch').mockImplementation((async (url, init) => {
+      const forkDelete = init?.method === 'DELETE' && String(url).includes('~')
+      if (forkDelete) controller.abort()
+      const response = await realFetch(url, init)
+      if (forkDelete) setTimeout(finished.resolve, 50) // the report is built after this answer
+      return response
+    }) as typeof fetch)
+    const stderrSpy = spyOn(process.stderr, 'write').mockImplementation(() => true)
+    try {
+      const { signal } = controller
+      const args = { ...longWrite(docId, 1), mode: 'validate' }
+      const cancelled = local.callTool({ name: 'grist_apply_spec', arguments: args }, { signal })
+      await expect(cancelled).rejects.toThrow()
+      await finished.promise
+      expect(stderrSpy).not.toHaveBeenCalled()
+    } finally {
+      stderrSpy.mockRestore()
+      fetchSpy.mockRestore()
+      await local.close()
+    }
+  }, 60_000)
 
   const stops: Array<[string, (proc: Bun.Subprocess<'pipe', 'pipe', 'pipe'>) => void]> = [
     ['the client hangs up', (proc) => proc.stdin.end()],

@@ -814,7 +814,7 @@ describe('Architect end to end over stdio', () => {
   )
 
   test(
-    'validate: a bad formula in a spec that also builds a page — traceback reported, pages op skipped, nothing written',
+    'validate: a bad formula in a spec that also builds a page — traceback reported, nothing written',
     async () => {
       const r = await call<ApplyReport>('grist_apply_spec', {
         docId,
@@ -835,7 +835,6 @@ describe('Architect end to end over stdio', () => {
           (e) => e.colId === 'BurnRate' && /ZeroDivisionError/.test(`${e.message}${e.traceback}`)
         )
       ).toBe(true)
-      expect(r.message).toContain('pages op')
       expect((await meta('_grist_Views')).some((v) => v.fields.name === 'Burn')).toBe(false)
       expect(colRef['Projects.BurnRate']).toBeUndefined()
       await refreshRefs()

@@ -1,43 +1,30 @@
 /**
- * Validate lane — replay a spec on a throwaway fork and report what the engine
- * actually says, without touching the real document.
+ * What a spec does to formulas, and the throwaway fork validate runs a spec on.
  *
- * One socket does the whole job (wire facts locked live on v1.7.14, probe V4 in
- * .claude/research/v6-probe-results.md):
+ * Wire facts, locked on 1.7.20 in tests/transport.test.ts:
  *
- *   openDoc(trunk) → fork() → openDoc(fork) → replay batches → fetchTable scan
- *   → getFormulaError per error group → closeDoc(fork) → REST DELETE.
+ * - Every apply comes back with all it changed, calculated cells of other tables included, so
+ *   the check follows the spec instead of reading tables afterwards, and an error that was there
+ *   before is not blamed on it. A renamed table or column keeps its cells.
+ * - Grist sends no cell for a broken formula replaced by another of the same exception class, nor
+ *   any calculated in an on-demand table, so the columns whose formula the spec changed are read
+ *   back at the end: the ones Grist names, which are every summary table that shares the formula,
+ *   and none when it is the formula the column had.
+ * - An error cell holds only its class. getFormulaError gives the message and traceback, the
+ *   same for every row of one formula, so it is asked once per (table, column, class).
+ * - A fork is a copy of the document whose creator owns it; formulas recompute normally and the
+ *   real document sees nothing. closeDoc comes BEFORE the REST delete: deleting a document this
+ *   socket holds open hangs the socket.
  *
- * - A fork is a file copy plus one DB row: no workspace to choose, creator is
- *   auto-owner, formulas recompute normally, the trunk never sees the batches.
- * - The engine rejects forking a fork, so a fork docId is refused upfront.
- * - Error cells are self-describing (`['E', name, …]`), so the scan needs no
- *   schema — but the names are terse, and getFormulaError supplies the message
- *   and traceback. There is no bulk form, so one finding is emitted per
- *   (table, column, exception class) and the engine is asked ONCE per group,
- *   for its lowest row: the traceback is identical across rows of one formula,
- *   and a broken column on a 2000-row table must not cost 2000 round-trips or a
- *   megabyte of report. The rest of the group is a count plus a row sample.
- * - Teardown order is load-bearing: closeDoc BEFORE the REST delete. Deleting a
- *   doc this socket still holds open hangs the socket.
- * - A `[Sandbox] …` throw mid-replay is a validation RESULT, not an outage: the
- *   rejected batch is reported, replay stops, and the scan still runs over
- *   everything that did apply.
- *
- * Helper columns (`gristHelper_Display…`) are scanned like any other: a broken
- * display formula is a real defect in the spec, and hiding it would report a
- * clean bill of health for a doc the user cannot read.
- *
- * The replay is deliberately unbundled — the fork is discarded, so the undo
- * coherence bundling buys on a real doc is worth nothing here.
+ * Helper columns (`gristHelper_…`: display and conditional rule formulas) count like any other.
  */
 
 import type { GristEnv } from './env.js'
 import { rest } from './rest.js'
-import { type DocHandle, type TableDataAction, type UserAction, WsConnection } from './ws.js'
+import { type ApplyResult, type DocHandle, metaRows, type UserAction, withDoc } from './ws.js'
 
 /** One (table, column, exception class) group of errored cells. */
-export interface ValidationFinding {
+export interface FormulaErrorGroup {
   tableId: string
   colId: string
   /** Exception class, straight off the `['E', name]` cells — always present. */
@@ -51,28 +38,13 @@ export interface ValidationFinding {
   rowIds: number[]
 }
 
-export interface ValidationResult {
-  ok: boolean
-  /** The batch the engine rejected. Replay stopped there; later batches never ran. */
-  failure: { batchIndex: number; message: string } | null
-  findings: ValidationFinding[]
-  /** Touched tables that still existed to be scanned, in first-touch order. */
-  scannedTables: string[]
-  /** The throwaway fork the batches ran on. Deleted before this returns — unless `forkCleanupError` says otherwise. */
-  forkDocId: string
-  /** Why the fork is still there, or null when teardown succeeded. A leaked fork is GC'd after 30 days. */
-  forkCleanupError: string | null
+export interface FormulaReport {
+  formulaErrors: FormulaErrorGroup[]
+  /** Why formulaErrors may not hold every cell in error; absent when it does. */
+  formulaCheckIncomplete?: string
 }
 
-/** Data tables a batch touches. Meta (`_grist_*`) tables hold no formulas we author. */
-function collectTouched(actions: UserAction[], into: Set<string>): void {
-  for (const [name, first, second] of actions) {
-    const tableId = name === 'RenameTable' ? second : first
-    if (typeof tableId === 'string' && !tableId.startsWith('_grist_')) into.add(tableId)
-  }
-}
-
-/** getFormulaError → `['E', name, message, traceback]`; on-demand tables throw instead. */
+/** getFormulaError → `['E', name, message, traceback]`. */
 async function explain(
   doc: DocHandle,
   tableId: string,
@@ -91,130 +63,173 @@ async function explain(
   }
 }
 
+/** What each AddColumn and ModifyColumn says of its column. */
+function columnInfos(actions: UserAction[]) {
+  return actions.flatMap(([name, tableId, colId, info]) =>
+    name === 'AddColumn' || name === 'ModifyColumn'
+      ? [{ key: `${tableId}.${colId}`, ...(info as { formula?: string; isFormula?: boolean }) }]
+      : []
+  )
+}
+
 const SAMPLE_ROWS = 10
 
-/** Exception class → the rows it hit in one column, ascending, from the raw `['E', name]` cells alone. */
-function errorRowsByName(
-  rowIds: readonly number[],
-  values: readonly unknown[]
-): Map<string, number[]> {
-  const groups = new Map<string, number[]>()
-  for (const [i, cell] of values.entries()) {
-    if (!Array.isArray(cell) || cell[0] !== 'E') continue
-    const name = typeof cell[1] === 'string' ? cell[1] : 'Error'
-    const rows = groups.get(name) ?? []
-    rows.push(rowIds[i] as number)
-    groups.set(name, rows)
-  }
-  for (const rows of groups.values()) rows.sort((a, b) => a - b)
-  return groups
-}
+/** The cells in error as a run of applies leaves them. */
+export class FormulaCheck {
+  /** `Table.column` → its errored rows with their exception class, and whether the spec set its formula. */
+  private readonly columns = new Map<string, { errors: Map<number, string>; formulaSet: boolean }>()
+  private missedChange = false
 
-/** Explained error groups in one table, or null if the batches left no such table. */
-async function scanTable(doc: DocHandle, tableId: string): Promise<ValidationFinding[] | null> {
-  let table: TableDataAction
-  try {
-    table = await doc.fetchTable(tableId)
-  } catch {
-    return null
+  /** Take in one apply. */
+  record(sent: UserAction[], { isModification, changes }: ApplyResult): void {
+    const formulas = new Set<string>()
+    for (const { formula, isFormula } of columnInfos(sent)) {
+      // A trigger formula leaves the stored values alone, so an error among them is an old one.
+      if (formula && isFormula !== false) formulas.add(formula)
+    }
+    // Matched on the text sent, because a rename in the same call also sends the formulas it rewrote.
+    for (const { key, formula } of columnInfos(changes ?? sent)) {
+      if (formula && formulas.has(formula)) this.column(key).formulaSet = true
+    }
+    for (const change of changes ?? []) this.fold(change)
+    if (isModification && !changes) this.missedChange = true
   }
-  const [, , rowIds, colValues] = table
-  const findings: ValidationFinding[] = []
-  for (const [colId, values] of Object.entries(colValues)) {
-    for (const [name, rows] of errorRowsByName(rowIds as number[], values)) {
-      findings.push({
-        tableId,
-        colId,
-        name,
-        ...(await explain(doc, tableId, colId, rows[0] as number)),
-        count: rows.length,
-        rowIds: rows.slice(0, SAMPLE_ROWS)
-      })
+
+  /** Take in every cell stored in the document but those of on-demand tables, where Grist runs no Python. */
+  async readDocument(doc: DocHandle): Promise<void> {
+    for (const { tableId, onDemand } of metaRows(await doc.fetchTable('_grist_Tables'))) {
+      if (!tableId || onDemand) continue
+      const [, , rowIds, cells] = await doc.fetchTable(String(tableId))
+      this.readCells(String(tableId), rowIds, cells)
     }
   }
-  return findings
-}
 
-/**
- * Dry-run `batches` (each one applyUserActions) on a fork of `docId` and report
- * every formula error they produce, grouped per (table, column, exception class).
- * The real document is never touched.
- */
-export async function validateActions(
-  env: GristEnv,
-  docId: string,
-  batches: UserAction[][]
-): Promise<ValidationResult> {
-  if (docId.includes('~')) {
-    throw new Error(
-      `Cannot validate against '${docId}': it is already a fork (fork ids contain '~'), and Grist ` +
-        `refuses to fork a fork. Validate against the trunk document instead — the id before the ` +
-        `first '~', here '${docId.split('~')[0]}'.`
-    )
+  async report(doc: DocHandle): Promise<FormulaReport> {
+    await this.readSetFormulas(doc)
+    const formulaErrors: FormulaErrorGroup[] = []
+    for (const [key, { errors }] of this.columns) {
+      const [tableId, colId] = key.split('.') as [string, string]
+      for (const name of new Set(errors.values())) {
+        const rowIds = [...errors.keys()].filter((id) => errors.get(id) === name)
+        rowIds.sort((a, b) => a - b)
+        formulaErrors.push({
+          tableId,
+          colId,
+          name,
+          ...(await explain(doc, tableId, colId, rowIds[0] as number)),
+          count: rowIds.length,
+          rowIds: rowIds.slice(0, SAMPLE_ROWS)
+        })
+      }
+    }
+    const { censored } = await doc.recentHistory()
+    if (!censored && !this.missedChange) return { formulaErrors }
+    return {
+      formulaErrors,
+      formulaCheckIncomplete: censored
+        ? "access rules hide part of this document from this API key's user, so an error there is not listed"
+        : 'Grist did not send back everything the spec changed'
+    }
   }
 
-  const conn = await WsConnection.connect(env)
-  let fork: DocHandle | null = null
-  let forkDocId = ''
-  let cleaned = false
-  try {
-    const trunk = await conn.openDoc(docId)
-    forkDocId = (await trunk.fork()).docId
-    fork = await conn.openDoc(forkDocId)
+  private async readSetFormulas(doc: DocHandle): Promise<void> {
+    const set = [...this.columns].flatMap(([key, c]) => (c.formulaSet ? [key.split('.')] : []))
+    if (set.length === 0) return
+    for (const { tableId } of metaRows(await doc.fetchTable('_grist_Tables'))) {
+      const colIds = set.flatMap(([table, colId]) => (table === tableId ? [String(colId)] : []))
+      if (colIds.length === 0) continue
+      const [, , rowIds, cells] = await doc.fetchTable(String(tableId))
+      const own = colIds.map((colId) => [colId, cells[colId] ?? []])
+      this.readCells(String(tableId), rowIds, Object.fromEntries(own))
+    }
+  }
 
-    const touched = new Set<string>()
-    let failure: ValidationResult['failure'] = null
-    for (const [batchIndex, batch] of batches.entries()) {
-      try {
-        await fork.applyUserActions(batch)
-      } catch (err) {
-        failure = { batchIndex, message: (err as Error).message }
+  private column(key: string) {
+    const column = this.columns.get(key) ?? { errors: new Map<number, string>(), formulaSet: false }
+    this.columns.set(key, column)
+    return column
+  }
+
+  private readCells(tableId: string, rowIds: number[], cells: Record<string, unknown[]>): void {
+    for (const [colId, values] of Object.entries(cells)) {
+      const { errors } = this.column(`${tableId}.${colId}`)
+      for (const [i, rowId] of rowIds.entries()) {
+        const cell = values[i]
+        if (Array.isArray(cell) && cell[0] === 'E') errors.set(rowId, String(cell[1]))
+        else errors.delete(rowId)
+      }
+    }
+  }
+
+  private dropRows(tableId: string, rowIds: number[]): void {
+    for (const [key, { errors }] of this.columns) {
+      if (key.startsWith(`${tableId}.`)) for (const rowId of rowIds) errors.delete(rowId)
+    }
+  }
+
+  private fold([name, table, target, detail]: UserAction): void {
+    const tableId = String(table)
+    switch (name) {
+      case 'AddRecord':
+      case 'UpdateRecord': {
+        const cells = Object.entries(detail as object).map(([colId, value]) => [colId, [value]])
+        this.readCells(tableId, [target as number], Object.fromEntries(cells))
         break
       }
-      collectTouched(batch, touched)
+      case 'BulkAddRecord':
+      case 'BulkUpdateRecord':
+        this.readCells(tableId, target as number[], detail as Record<string, unknown[]>)
+        break
+      case 'RemoveRecord':
+        this.dropRows(tableId, [target as number])
+        break
+      case 'BulkRemoveRecord':
+        this.dropRows(tableId, target as number[])
+        break
+      case 'RemoveColumn':
+        this.move(`${tableId}.${target}`)
+        break
+      case 'RenameColumn':
+        this.move(`${tableId}.${target}`, `${tableId}.${detail}`)
+        break
+      case 'RemoveTable':
+        this.move(tableId)
+        break
+      case 'RenameTable':
+        this.move(tableId, String(target))
     }
+  }
 
-    const findings: ValidationFinding[] = []
-    const scannedTables: string[] = []
-    for (const tableId of touched) {
-      const found = await scanTable(fork, tableId)
-      if (found === null) continue
-      scannedTables.push(tableId)
-      findings.push(...found)
+  /** Re-key a table or a column that was renamed; forget it when it was removed. */
+  private move(from: string, to?: string): void {
+    for (const [key, column] of [...this.columns]) {
+      if (key !== from && !key.startsWith(`${from}.`)) continue
+      this.columns.delete(key)
+      if (to !== undefined) this.columns.set(to + key.slice(from.length), column)
     }
-
-    // Teardown BEFORE returning, so its outcome is part of the result: a leaked fork
-    // is invisible (no workspace), self-owned and Housekeeper-GC'd after 30 days, but
-    // the caller deserves to hear about it rather than have it swallowed.
-    const forkCleanupError = await deleteFork(env, fork, forkDocId)
-    cleaned = true
-    return {
-      ok: failure === null && findings.length === 0,
-      failure,
-      findings,
-      scannedTables,
-      forkDocId,
-      forkCleanupError
-    }
-  } finally {
-    // Reached uncleaned only when the fork/replay itself threw; teardown must never
-    // mask that error, so its own failure is dropped here.
-    if (forkDocId && !cleaned) await deleteFork(env, fork, forkDocId)
-    conn.close()
   }
 }
 
-/** closeDoc (if the fork was opened) then REST DELETE — that order, see the header. Failure text, or null. */
-async function deleteFork(
+/** Run `fn` on a throwaway copy of the document, then delete the copy; `note` says when that failed. */
+export function onFork<T>(
   env: GristEnv,
-  fork: DocHandle | null,
-  forkDocId: string
-): Promise<string | null> {
-  try {
-    if (fork) await fork.closeDoc()
-    await rest(env, 'DELETE', `/docs/${forkDocId}`)
-    return null
-  } catch (err) {
-    return (err as Error).message
-  }
+  docId: string,
+  fn: (fork: DocHandle, forkDocId: string) => Promise<T>
+): Promise<{ result: T; note?: string }> {
+  return withDoc(env, docId, async (trunk, conn) => {
+    const { docId: forkDocId } = await trunk.fork()
+    const [outcome] = await Promise.allSettled([
+      conn
+        .openDoc(forkDocId)
+        .then((fork) => fn(fork, forkDocId).finally(() => fork.closeDoc().catch(() => undefined)))
+    ])
+    const note = await rest(env, 'DELETE', `/docs/${forkDocId}`).then(
+      () => undefined,
+      (err: Error) =>
+        `The throwaway fork ${forkDocId} could not be deleted (${err.message}). It belongs to no ` +
+        'workspace and holds a copy of the document; Grist garbage-collects it after 30 days.'
+    )
+    if (outcome.status === 'rejected') throw outcome.reason
+    return { result: outcome.value, note }
+  })
 }

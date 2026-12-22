@@ -429,7 +429,7 @@ describe('encode validation, where-encoder, resolved ids (#28)', () => {
     const validated = await runApplySpec(env, { docId, mode: 'validate', operations: spec })
     expect(validated.success).toBe(true)
     expect(validated.validation?.ok).toBe(false)
-    expect(validated.validation?.structuralError).toMatch(/operation 0 \(add_table\)/)
+    expect(validated.validation?.structuralError).toMatch(/^Operation 0 \(add_table\)/)
     expect(validated.validation?.structuralError).toMatch(/Table "Orders" already exists/)
     expect(validated.message).toMatch(/Validation found issues/)
   }, 90_000)
@@ -460,7 +460,7 @@ describe('encode validation, where-encoder, resolved ids (#28)', () => {
 
     const validated = await runApplySpec(env, { docId, mode: 'validate', operations: spec })
     expect(validated.validation?.ok).toBe(false)
-    expect(validated.validation?.structuralError).toMatch(/operation 1 \(rename_table\)/)
+    expect(validated.validation?.structuralError).toMatch(/^Operation 1 \(rename_table\)/)
   }, 90_000)
 
   test('add_column on an existing colId is refused the same way, and nothing is written', async () => {
@@ -1103,6 +1103,62 @@ describe('what the engine stores matches the spec', () => {
     ).toEqual([
       [3, 'three', 'three'],
       [2, 'two', 'two']
+    ])
+  }, 60_000)
+
+  test('a value given to a trigger column is kept whatever the spec writes after it', async () => {
+    await createTable(env, docId, 'Stamped', [
+      { id: 'K', fields: { type: 'Text' } },
+      { id: 'Qty', fields: { type: 'Int' } }
+    ])
+    await addRecords(env, docId, 'Stamped', [
+      { K: '7', Qty: 1 },
+      { K: '8', Qty: 1 }
+    ])
+    const by = (colId: string, trigger: { recalcWhen: 'manual' } | { recalcDeps: string[] }) => ({
+      op: 'add_column' as const,
+      tableId: 'Stamped',
+      column: { colId, type: 'Text', formula: '"auto"', isFormula: false, ...trigger }
+    })
+    const given = (Qty: number, text: string) => ({ Qty, ByHand: text, ByQty: text })
+    const elsewhere = { op: 'add_records' as const, tableId: 'Signed', records: [{ Qty: 1 }] }
+    const stamped = async () =>
+      (await records(env, docId, 'Stamped')).map(({ fields: f }) => [f.K, f.ByHand, f.ByQty])
+
+    const upserted = await apply([
+      by('ByHand', { recalcWhen: 'manual' }),
+      by('ByQty', { recalcDeps: ['Qty'] }),
+      {
+        op: 'upsert_records',
+        tableId: 'Stamped',
+        records: [
+          { require: { K: 8 }, fields: given(2, 'x') },
+          { require: { K: '7' }, fields: given(2, 'me') },
+          { require: { K: '8' }, fields: given(3, 'y') }
+        ]
+      },
+      elsewhere
+    ])
+    expect(upserted.message).toStartWith('Committed 4 operation(s)')
+    expect(await stamped()).toEqual([
+      ['7', 'me', 'me'],
+      ['8', 'y', 'y']
+    ])
+
+    await apply([
+      {
+        op: 'update_records',
+        tableId: 'Stamped',
+        updates: [
+          { id: 1, fields: given(4, 'one') },
+          { id: 2, fields: { K: 'eight', ...given(4, 'two') } }
+        ]
+      },
+      elsewhere
+    ])
+    expect(await stamped()).toEqual([
+      ['7', 'one', 'one'],
+      ['eight', 'two', 'two']
     ])
   }, 60_000)
 

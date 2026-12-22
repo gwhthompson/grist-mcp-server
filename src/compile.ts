@@ -25,8 +25,10 @@
  * - `schema` is the doc's tableId → colId → type view (the caller builds it from
  *   the openDoc meta tables). compileOps PROJECTS schema ops onto a private copy
  *   as it walks, so `add_table T` followed by `add_records T` in one spec
- *   type-checks against the table the spec is about to create. The projection
- *   holds only if the engine keeps the requested ids, and the engine does NOT
+ *   type-checks against the table the spec is about to create. A rename or a
+ *   removal reaches other tables, so it is not projected: the orchestrator ends
+ *   a segment there and compiles the next against the engine's own schema. The
+ *   projection holds only if the engine keeps the requested ids, and the engine does NOT
  *   fail a collision: it suffixes (People → People2) and reports success, so a
  *   later data op in the same spec would write into the ORIGINAL People. That is
  *   why an add_table / add_column whose id already exists is refused at compile.
@@ -137,6 +139,8 @@ export interface ColumnInfo {
   widgetOptions?: string
   isFormula?: boolean
   formula?: string
+  /** A trigger formula that a change to an existing row recomputes (recalcWhen "manual", recalcDeps). */
+  recomputes?: boolean
 }
 /** colId → ColumnInfo, for one table. */
 export type TableColumns = ReadonlyMap<string, ColumnInfo>
@@ -153,6 +157,8 @@ export interface CompiledBatch {
   actions: UserAction[]
   /** Parallel to `actions`: the index of the Operation that emitted each action. */
   opIndexes: number[]
+  /** Parallel to `actions`: whether the engine call has to end after this one. */
+  endsCall: boolean[]
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -226,11 +232,12 @@ function rejectBool(colId: string, value: unknown, context: GuardContext): void 
   }
 }
 
+const isNotRowId = (value: unknown): boolean =>
+  (typeof value === 'string' && value !== '') ||
+  (typeof value === 'number' && !Number.isInteger(value))
+
 function rejectRef(colId: string, value: unknown, columnType: string, context: GuardContext): void {
-  const bad =
-    (typeof value === 'string' && value !== '') ||
-    (typeof value === 'number' && !Number.isInteger(value))
-  if (bad) {
+  if (isNotRowId(value)) {
     const tail =
       context === 'filter'
         ? 'The filter compares against that stored row id, so a display value can never match — a ' +
@@ -252,7 +259,8 @@ function rejectRefList(
   columnType: string,
   context: GuardContext
 ): void {
-  if (typeof value === 'string' && value !== '') {
+  const items: unknown[] = Array.isArray(value) ? value : [value]
+  if (items.some(isNotRowId)) {
     const tail =
       context === 'filter'
         ? 'The filter compares against those stored ids, so a display value can never match. ' +
@@ -260,7 +268,7 @@ function rejectRefList(
         : 'There is NO lookup by display value on write, so this would be stored as hidden AltText. ' +
           'Fix: pass an array of numeric row ids (e.g. [1, 2]).'
     throw new Error(
-      `Column "${colId}" is a reference list (${columnType}) but received the string ` +
+      `Column "${colId}" is a reference list (${columnType}) but received ` +
         `${JSON.stringify(value)}. A reference list stores an array of numeric row ids. ${tail}`
     )
   }
@@ -269,8 +277,7 @@ function rejectRefList(
 /**
  * Throw if `value` would be silently mishandled in a `columnType` column. Statically-decidable
  * cases only: no-op for null/undefined and for types with no zero-false-positive rule (Text,
- * Choice, Date, DateTime, Any, ChoiceList, Attachments) — those are left to the engine and
- * surface through mode:"validate".
+ * Choice, Date, DateTime, Any, ChoiceList), which are left to the engine.
  */
 function coerceGuard(
   colId: string,
@@ -283,7 +290,8 @@ function coerceGuard(
   if (base === 'Numeric' || base === 'Int') rejectNumeric(colId, value, base, context)
   else if (base === 'Bool') rejectBool(colId, value, context)
   else if (base === 'Ref') rejectRef(colId, value, columnType, context)
-  else if (base === 'RefList') rejectRefList(colId, value, columnType, context)
+  else if (base === 'RefList' || base === 'Attachments')
+    rejectRefList(colId, value, columnType, context)
 }
 
 const ISO_RE =
@@ -328,13 +336,13 @@ export function dateFilterValue(colId: string, value: unknown, base: string): un
 }
 
 /**
- * Reject a value that is already in Grist's wire form. On a list column only `["L",…]` is a
- * mistake (double-encoding) — every other leading letter is legitimate choice data. On any
- * other column an object-code tuple is a value copied straight out of a read.
+ * Reject an array Grist would not store as given. On a list column only `["L",…]` is a mistake
+ * (double-encoding): every other leading letter is legitimate choice data. On any other column an
+ * object-code tuple is a value copied straight out of a read, and any other array an error cell.
  */
-function assertNotWireValue(colId: string, value: unknown, base: string): void {
-  if (!Array.isArray(value) || typeof value[0] !== 'string') return
-  const marker: string = value[0]
+function assertStorableArray(colId: string, value: unknown, base: string): void {
+  if (!Array.isArray(value)) return
+  const marker = String(value[0])
   if (LIST_TYPES.has(base)) {
     if (marker === 'L') {
       throw new Error(
@@ -351,6 +359,11 @@ function assertNotWireValue(colId: string, value: unknown, base: string): void {
         'not an input. Provide a real value.'
     )
   }
+  throw new Error(
+    `Column "${colId}" has type ${base} but received the list ${JSON.stringify(value)}. Grist would ` +
+      'store an error in the cell. Fix: pass one value, or change the column to ChoiceList (texts) ' +
+      'or RefList:TableId (row ids) first.'
+  )
 }
 
 /** Wire-encode one natural value: lists take the `["L", …]` form, everything else passes through. */
@@ -420,7 +433,7 @@ function encodeFields(
       )
     }
     const base = baseType(column.type)
-    assertNotWireValue(colId, value, base)
+    assertStorableArray(colId, value, base)
     coerceGuard(colId, value, column.type, 'write')
     out[colId] = encodeCell(value, base)
   }
@@ -884,9 +897,6 @@ function emitData(op: DataOperation, schema: DocSchema): UserAction[] {
     case 'upsert_records':
       return emitUpsert(op, cols)
     case 'update_where': {
-      // Encode BEFORE the empty-match return: a mistyped `set` is wrong whether or not
-      // any row matched today, and validate mode leans on this check for tables the
-      // spec itself creates (where matching is never simulated).
       const encoded = encodeFields(op.set, cols, op.tableId)
       if (op.matchedRowIds.length === 0) return []
       // One value broadcast per matched row → rectangular by construction, asserted anyway.
@@ -1011,8 +1021,8 @@ function projectAddColumn(schema: WorkingSchema, op: Extract<Operation, { op: 'a
   cols.set(colId, { type: 'Any', isFormula: true, formula: '' })
 }
 
-/** Same refusal for a rename; the engine also retypes every reference to the renamed table. */
-function projectRenameTable(schema: WorkingSchema, op: Extract<Operation, { op: 'rename_table' }>) {
+/** Same refusal for a rename. */
+function assertTableIdFree(schema: WorkingSchema, op: Extract<Operation, { op: 'rename_table' }>) {
   const taken = collidingId(schema.keys(), op.newTableId, op.tableId)
   if (taken !== undefined) {
     throw new Error(
@@ -1021,55 +1031,23 @@ function projectRenameTable(schema: WorkingSchema, op: Extract<Operation, { op: 
         'newTableId, or rename_table / remove_table the existing table first.'
     )
   }
-  const renamed = schema.get(op.tableId) ?? { columns: new Map() }
-  schema.delete(op.tableId)
-  schema.set(op.newTableId, renamed)
-  for (const { columns: cols } of schema.values()) {
-    for (const [colId, info] of cols) {
-      if (REF_TYPE_RE.exec(info.type)?.[1] === op.tableId) {
-        cols.set(colId, { ...info, type: `${baseType(info.type)}:${op.newTableId}` })
-      }
-    }
-  }
 }
 
-/** Apply a schema op's ids to the working schema; projectEmitted carries the column settings. */
-function project(schema: WorkingSchema, op: SchemaOperation): void {
-  switch (op.op) {
-    case 'add_table':
-      projectAddTable(schema, op)
-      return
-    case 'rename_table':
-      projectRenameTable(schema, op)
-      return
-    case 'remove_table':
-      schema.delete(op.tableId)
-      return
-    case 'add_column':
-      projectAddColumn(schema, op)
-      return
-    case 'rename_column': {
-      const cols = schema.get(op.tableId)?.columns
-      const info = cols?.get(op.colId)
-      if (cols !== undefined && info !== undefined) {
-        const taken = collidingId(cols.keys(), op.newColId, op.colId)
-        if (taken !== undefined) {
-          throw new Error(
-            `Column "${op.newColId}" already exists in table "${op.tableId}"` +
-              `${suffixedInstead('rename_column', op.newColId, taken)}Fix: choose a different ` +
-              'newColId, or rename_column / remove_column the existing column first.'
-          )
-        }
-        assertFreeOnSummaries(schema, op.op, op.tableId, op.newColId, op.colId)
-        cols.delete(op.colId)
-        cols.set(op.newColId, info)
-      }
-      return
-    }
-    case 'remove_column':
-      schema.get(op.tableId)?.columns.delete(op.colId)
-      return
+function assertColumnIdFree(
+  schema: WorkingSchema,
+  op: Extract<Operation, { op: 'rename_column' }>
+): void {
+  const cols = schema.get(op.tableId)?.columns
+  if (!cols?.has(op.colId)) return
+  const taken = collidingId(cols.keys(), op.newColId, op.colId)
+  if (taken !== undefined) {
+    throw new Error(
+      `Column "${op.newColId}" already exists in table "${op.tableId}"` +
+        `${suffixedInstead('rename_column', op.newColId, taken)}Fix: choose a different ` +
+        'newColId, or rename_column / remove_column the existing column first.'
+    )
   }
+  assertFreeOnSummaries(schema, op.op, op.tableId, op.newColId, op.colId)
 }
 
 /**
@@ -1083,8 +1061,8 @@ function projectEmitted(schema: WorkingSchema, op: SchemaOperation, [action]: Us
   const store = (colId: string, sent: Partial<ColumnInfo>) => {
     const before = cols.get(colId)
     if (!before) return
-    const { type, isFormula, formula, widgetOptions } = { ...before, ...sent }
-    cols.set(colId, { type, isFormula, formula, widgetOptions })
+    const { type, isFormula, formula, widgetOptions, recomputes } = { ...before, ...sent }
+    cols.set(colId, { type, isFormula, formula, widgetOptions, recomputes })
   }
   if (op.op === 'add_table') {
     for (const c of action[2] as Array<Partial<ColumnInfo> & { id: string }>) store(c.id, c)
@@ -1123,14 +1101,17 @@ function projectReverseColumns(schema: WorkingSchema, op: SchemaOperation): void
   }
 }
 
-/** Project one schema op onto the working schema and return what it emits. */
+/** Project one schema op onto the working schema and return what it emits; nothing compiles after a rename. */
 function projectOp(working: WorkingSchema, op: SchemaOperation): UserAction[] {
   // Project BEFORE emitting so intra-op references resolve — a self-referential add_table
   // (Manager Ref:Employees inside Employees, visibleCol Name) must see its own table. The
   // pre-projection column is what modify_column merges its widgetOptions over.
   const current =
     op.op === 'modify_column' ? working.get(op.tableId)?.columns.get(op.colId) : undefined
-  project(working, op)
+  if (op.op === 'add_table') projectAddTable(working, op)
+  else if (op.op === 'add_column') projectAddColumn(working, op)
+  else if (op.op === 'rename_table') assertTableIdFree(working, op)
+  else if (op.op === 'rename_column') assertColumnIdFree(working, op)
   const actions = emitSchema(op, working, current)
   projectEmitted(working, op, actions)
   projectReverseColumns(working, op)
@@ -1172,24 +1153,14 @@ function settleUntypedColumns(
   }
 }
 
-function cloneSchema(schema: DocSchema): WorkingSchema {
-  return new Map(
-    [...schema].map(([tableId, table]) => [tableId, { ...table, columns: new Map(table.columns) }])
-  )
-}
-
 /**
- * The schema as it stands AFTER `ops` are applied. `compileOps` projects internally for its own
- * run, so a caller only needs this when it compiles a spec in SEGMENTS — which the orchestrator
- * does, because pages ops interleave with these and compile elsewhere. Without it, the segment
- * after a pages op would not see a table an earlier segment created.
+ * Grist keeps a value given to a recomputing trigger column only until the next action of the same
+ * engine call, so the action that gives it has to be the call's last. New rows are not affected.
  */
-export function projectSchema(schema: DocSchema, ops: Operation[]): DocSchema {
-  const working = cloneSchema(schema)
-  for (const op of ops) {
-    if (isSchemaOp(op)) projectOp(working, op)
-  }
-  return working
+function givesTriggerValue([name, tableId, , given]: UserAction, schema: DocSchema): boolean {
+  if (name !== 'BulkUpdateRecord' && name !== 'BulkAddOrUpdateRecord') return false
+  const cols = schema.get(tableId as string)?.columns
+  return Object.keys(given as object).some((colId) => cols?.get(colId)?.recomputes)
 }
 
 /** A failed compile, carrying the failing op's position structurally — no message parsing. */
@@ -1217,7 +1188,9 @@ export class CompileError extends Error {
  * batch — the caller reports those from its own inputs.
  */
 export function compileOps(ops: Operation[], schema: DocSchema): CompiledBatch[] {
-  const working = cloneSchema(schema)
+  const working: WorkingSchema = new Map(
+    [...schema].map(([tableId, table]) => [tableId, { ...table, columns: new Map(table.columns) }])
+  )
   const batches: CompiledBatch[] = []
   let current: CompiledBatch | undefined
 
@@ -1237,11 +1210,12 @@ export function compileOps(ops: Operation[], schema: DocSchema): CompiledBatch[]
     if (actions.length === 0) continue
     const kind = schemaOp ? 'schema' : 'data'
     if (current === undefined || current.kind !== kind) {
-      current = { kind, actions: [], opIndexes: [] }
+      current = { kind, actions: [], opIndexes: [], endsCall: [] }
       batches.push(current)
     }
     current.actions.push(...actions)
     current.opIndexes.push(...actions.map(() => index))
+    current.endsCall.push(...actions.map((action) => givesTriggerValue(action, working)))
   }
   return batches
 }

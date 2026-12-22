@@ -45,10 +45,15 @@ const WHERE_SHAPE =
 const WHERE_EXCEPTIONS =
   'A value a read shows may still not find its cell, which can store something else: a Date with a ' +
   'time, NaN (shown as null), an empty list from before its column changed type, a time finer than a ' +
-  'millisecond (NOW() gives one; ISO text is cut), an error, or a record, date or list a formula ' +
+  'millisecond (NOW() gives one; the read cuts it), an error, or a record, date or list a formula ' +
   'returns in a column of type Any. In an on-demand table null finds nothing. So update_where and ' +
   'delete_where refuse any filter but `id` on a column of type Any, plain text and numbers ' +
   'included, and in an on-demand table.'
+
+const LOCAL_TIME =
+  'A date or time without Z or an offset is UTC to a filter on a DateTime column, though a write takes ' +
+  'it in the column\'s zone: in a London column "2026-07-04T00:00+01:00" finds the cell written as ' +
+  '"2026-07-04", and "2026-07-04" does not.'
 
 const FilterValue = z.union([
   z.null().describe('Empty cell'),
@@ -64,9 +69,8 @@ export const WhereFilter = z
     'Each column with a value, or with a list of values meaning any of them; several columns must ' +
       'all match. Compares with the value the cell stores, not the text it shows, and never looks ' +
       'inside a list cell. Give a Ref its row id (0 when empty); a Date an ISO date ("2026-01-31"); a ' +
-      'DateTime an ISO date and time ("2026-01-31T09:30:00Z"), where a date alone means midnight ' +
-      'UTC; either of them epoch seconds; an empty ChoiceList, RefList or Attachments cell ' +
-      `null; and a row its \`id\`. ${WHERE_EXCEPTIONS}`
+      'DateTime an ISO date and time ("2026-01-31T09:30:00Z"); either of them epoch seconds; an empty ' +
+      `ChoiceList, RefList or Attachments cell null; and a row its \`id\`. ${LOCAL_TIME} ${WHERE_EXCEPTIONS}`
   )
 
 export const QuerySchema = z.strictObject({
@@ -312,8 +316,9 @@ async function runRecordsLane(
       ? 'No rows matched. `where` compares against the STORED value, not the displayed one: filter a ' +
         'Ref column by row id (not by the text it shows), a Numeric column by a number (not a ' +
         'numeric string), and a Date/DateTime column by an ISO date ("2026-01-31", not ' +
-        '"01/31/2026") or datetime ("2026-01-31T09:30:00Z") string or the epoch-seconds number. An ' +
-        'empty Ref holds 0 and an empty Text "" or null; null finds an empty ChoiceList, RefList or ' +
+        `"01/31/2026") or datetime ("2026-01-31T09:30:00Z") string or the epoch-seconds number. ` +
+        `${LOCAL_TIME} ` +
+        'An empty Ref holds 0 and an empty Text "" or null; null finds an empty ChoiceList, RefList or ' +
         "Attachments cell, but can miss one from before the column's type was changed, and finds " +
         'nothing in an on-demand table. `where` cannot look inside a list: to find one choice or reference there use ' +
         `sql, which needs full read access to the document, e.g. ${LIST_MEMBER_SQL}. ${LIST_SQL_FAILURE} ` +

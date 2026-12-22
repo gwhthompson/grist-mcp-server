@@ -72,7 +72,7 @@ function columnInfos(actions: UserAction[]) {
   )
 }
 
-const SAMPLE_ROWS = 10
+export const SAMPLE_ROWS = 10
 
 /** The cells in error as a run of applies leaves them. */
 export class FormulaCheck {

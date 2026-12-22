@@ -43,8 +43,8 @@
  * the WS lane applies with parseStrings:true, so parseable strings ("$5",
  * "1,234") into Numeric are FINE and must never be rejected. The guard exists
  * only for values no parser can save — digitless string → Numeric, arbitrary
- * string → Ref, ≥2^31 → Int, junk → Bool — which Grist stores as hidden AltText:
- * a cell that looks set but will not compute, sort or filter.
+ * string → Ref, ≥2^31 → Int, junk → Bool, a date that does not exist → Date — which Grist stores
+ * as hidden AltText: a cell that looks set but will not compute, sort or filter.
  */
 
 import type { CellValue, UserAction } from './ws.js'
@@ -167,6 +167,9 @@ export interface CompiledBatch {
 // ─────────────────────────────────────────────────────────────────────────────
 
 const LIST_TYPES = new Set(['ChoiceList', 'RefList', 'Attachments'])
+const DATE_TYPES = new Set(['Date', 'DateTime'])
+/** The DateTime types a read and the grid show in UTC. */
+const UTC_TYPES = new Set(['DateTime', 'DateTime:', 'DateTime:UTC'])
 const REF_TYPE_RE = /^(?:Ref|RefList):(.+)$/
 /** GristObjCode markers — a value read back FROM Grist, never valid input. */
 const GRIST_OBJ_CODE = /^[ELRrOPUVSCDd]$/
@@ -245,7 +248,7 @@ function rejectRefList(colId: string, value: unknown, columnType: string): void 
 /**
  * Throw if `value` would be silently mishandled in a `columnType` column. Statically-decidable
  * cases only: no-op for null/undefined and for types with no zero-false-positive rule (Text,
- * Choice, Date, DateTime, Any, ChoiceList), which are left to the engine.
+ * Choice, Any, ChoiceList), which are left to the engine.
  */
 function coerceGuard(colId: string, value: unknown, columnType: string): void {
   if (value === null || value === undefined) return
@@ -254,27 +257,46 @@ function coerceGuard(colId: string, value: unknown, columnType: string): void {
   else if (base === 'Bool') rejectBool(colId, value)
   else if (base === 'Ref') rejectRef(colId, value, columnType)
   else if (base === 'RefList' || base === 'Attachments') rejectRefList(colId, value, columnType)
+  else if (DATE_TYPES.has(base)) rejectUnrealDate(colId, value, base)
 }
 
 const ISO_RE =
-  /^(\d{4}-\d{2}-\d{2})(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?)?$/i
+  /^(\d{4}-\d{2}-\d{2})(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(Z|[+-]\d{2}(?::?\d{2})?)?)?$/i
+const HOUR_OFFSET_RE = /(:.*[+-]\d{2})$/
+const MICROSECONDS_RE = /\.\d{3}(\d{1,3})/
 
 /**
  * The epoch seconds a Date/DateTime cell STORES for an ISO string, or null when the string is not
  * one. `YYYY-MM-DD` is UTC midnight (what a Date column holds); a datetime with a zone is its
  * instant; a ZONE-LESS datetime is read as UTC — the zone the typed read emits — never as the
  * server's local time, which bare Date.parse would use and which differs per deployment. ISO only,
- * and the calendar date must exist: Date.parse alone reads "01/31/2026" and rolls "2026-02-29"
- * over to 1 March. Shared by every filter lane (update_where / delete_where, grist_query's
- * records lane, set_page filters) so they can never disagree on what a filter value means.
+ * and the calendar date must exist: Date.parse alone reads "01/31/2026", rolls "2026-02-29" over to
+ * 1 March and, given a space for the "T", takes the year 0001 for 2001. It also drops the
+ * microseconds Grist stores. Shared by the write and every filter lane (update_where / delete_where,
+ * grist_query's records lane, set_page filters) so they can never disagree on what a value means.
  */
 export function isoToEpochSeconds(value: string): number | null {
   const m = ISO_RE.exec(value)
   if (!m) return null
-  const ms = Date.parse(value.length > 10 && !m[2] ? `${value}Z` : value)
+  const time = value.length > 10 ? value.replace(' ', 'T') : `${value}T00:00`
+  const ms = Date.parse(`${time}${m[2] ? '' : 'Z'}`.replace(HOUR_OFFSET_RE, '$1:00'))
+  const micros = Number(MICROSECONDS_RE.exec(value)?.[1]?.padEnd(3, '0') ?? 0)
   const real =
     !Number.isNaN(ms) && new Date(`${m[1]}T00:00Z`).toISOString().startsWith(m[1] as string)
-  return real ? ms / 1000 : null
+  if (!real) return null
+  return micros ? (ms * 1000 + micros) / 1e6 : ms / 1000
+}
+
+/** Text that is not ISO at all is left to Grist, which reads many other forms. */
+function rejectUnrealDate(colId: string, value: unknown, base: string): void {
+  if (typeof value === 'string' && ISO_RE.test(value) && isoToEpochSeconds(value) === null) {
+    throw new Error(
+      `Column "${colId}" has type ${base} but received the string ${JSON.stringify(value)}, which is ` +
+        'written as an ISO date but names a day, time or offset that does not exist. Grist would ' +
+        'empty the cell, or store hidden AltText or another date. Fix: pass a real one, like ' +
+        '"2026-01-31" or "2026-01-31T09:30:00Z".'
+    )
+  }
 }
 
 /**
@@ -312,10 +334,28 @@ function assertStorableArray(colId: string, value: unknown, column: ColumnInfo):
   )
 }
 
-/** Wire-encode one natural value: lists take the `["L", …]` form, everything else passes through. */
-function encodeCell(value: unknown, base: string): CellValue {
+/** Grist reads these digits as epoch seconds before it tries a dateFormat (parseDate.ts `parseTimeStamp`). */
+const EPOCH_DIGITS_RE = /^\d{9,10}$/
+
+/** An ISO date in a form the column's dateFormat cannot misread: YYYY-DD-MM reads 2026-02-01 as 2 January. */
+function encodeDate(value: string, type: string): CellValue {
+  const seconds = isoToEpochSeconds(value)
+  if (seconds === null) return value
+  const midnight = isoToEpochSeconds(value.slice(0, 10))
+  if (baseType(type) === 'Date') return midnight
+  if (UTC_TYPES.has(type) || ISO_RE.exec(value)?.[2] !== undefined) return seconds
+  // Only Grist can apply the column's zone, and it reads no fraction after the digits.
+  return EPOCH_DIGITS_RE.test(String(midnight)) && !value.includes('.')
+    ? `${midnight}T${value.slice(11) || '00:00'}`
+    : value
+}
+
+/** Wire-encode one natural value: a list takes the `["L", …]` form, a date the one `encodeDate` gives. */
+function encodeCell(value: unknown, type: string): CellValue {
+  const base = baseType(type)
   if (value === null || value === undefined) return null
   if (LIST_TYPES.has(base) && Array.isArray(value)) return ['L', ...value]
+  if (typeof value === 'string' && DATE_TYPES.has(base)) return encodeDate(value, type)
   return value as CellValue
 }
 
@@ -378,10 +418,9 @@ function encodeFields(
           'or first modify_column with isFormula:false to turn it into a data column.'
       )
     }
-    const base = baseType(column.type)
     assertStorableArray(colId, value, column)
     coerceGuard(colId, value, column.type)
-    out[colId] = encodeCell(value, base)
+    out[colId] = encodeCell(value, column.type)
   }
   return out
 }
@@ -444,8 +483,8 @@ const STORED_KINDS: Readonly<Record<string, StoredKind>> = {
         ? isoToEpochSeconds(value) !== null && ISO_RE.exec(value)?.[2] !== undefined
         : isNumberOrNull(value),
     fix:
-      'an ISO date and time that exists, with Z or an offset, like "2026-01-31T09:00:00Z" (Grist ' +
-      'decides what one without means), by epoch seconds, or by null for empty cells'
+      'an ISO date and time that exists, with Z or an offset, like "2026-01-31T09:00:00Z" (a filter ' +
+      "does not apply the column's zone), by epoch seconds, or by null for empty cells"
   },
   Ref: {
     stores: 'a row id',
@@ -537,7 +576,7 @@ function filterValues(
         `Fix: filter by ${kind.fix}.${base === 'Id' ? '' : ` Or ${BY_ROW_ID}.`}`
     )
   }
-  return base === 'Date' || base === 'DateTime'
+  return DATE_TYPES.has(base)
     ? values.map((value) => (typeof value === 'string' ? isoToEpochSeconds(value) : value))
     : values
 }
@@ -785,6 +824,15 @@ function assertColumnType(
 }
 
 /**
+ * A DateTime that names no zone gets the document's, as in Grist's interface: a formula reads a bare
+ * one as New York time. A column that is a DateTime already keeps its type, there as here.
+ */
+function typeToStore(type: string, timezone: string, current: ColumnInfo | undefined): string {
+  if (type !== 'DateTime') return type
+  return current && baseType(current.type) === type ? current.type : `DateTime:${timezone}`
+}
+
+/**
  * The colInfo payload shared by AddColumn and ModifyColumn (AddTable adds `id` + a type default).
  *
  * The DSL promises that a formula makes a formula column unless isFormula:false, and leaves a
@@ -796,12 +844,13 @@ function colInfo(
   spec: Partial<ColumnSpec>,
   colId: string,
   schema: DocSchema,
+  timezone: string,
   /** modify_column only: the column as it stands, so widgetOptions merge over what is stored. */
   current?: ColumnInfo
 ): Record<string, unknown> {
   assertColumnType(spec, current?.type, colId, schema)
   const info: Record<string, unknown> = {}
-  if (spec.type !== undefined) info.type = spec.type
+  if (spec.type !== undefined) info.type = typeToStore(spec.type, timezone, current)
   if (spec.label !== undefined) info.label = spec.label
   if (spec.description !== undefined) info.description = spec.description
   if (spec.formula !== undefined) info.formula = spec.formula
@@ -862,14 +911,30 @@ function isSchemaOp(op: Operation): op is SchemaOperation {
  * Text would store stringified numbers, and the engine's AddColumn default, an Any column, would
  * become Numeric when "1001" is the first value written.
  */
-function addedColInfo(c: ColumnSpec, schema: DocSchema): Record<string, unknown> {
+function addedColInfo(c: ColumnSpec, schema: DocSchema, timezone: string): Record<string, unknown> {
   return {
-    ...colInfo(c, c.colId, schema),
-    type: c.type ?? (c.formula && c.isFormula !== false ? 'Any' : 'Text')
+    type: c.formula && c.isFormula !== false ? 'Any' : 'Text',
+    ...colInfo(c, c.colId, schema, timezone)
   }
 }
 
-function emitSchema(op: SchemaOperation, schema: DocSchema, current?: ColumnInfo): UserAction[] {
+/**
+ * Between Date and DateTime, Grist's interface converts the values of a data column to the same day in
+ * the column's zone. ModifyColumn alone keeps the number, which can be another day there.
+ */
+function convertsDays(current: ColumnInfo, sent: Partial<ColumnInfo>): boolean {
+  const from = baseType(current.type)
+  const { type, isFormula } = { ...current, ...sent }
+  const to = baseType(type)
+  return from !== to && DATE_TYPES.has(from) && DATE_TYPES.has(to) && !isFormula
+}
+
+function emitSchema(
+  op: SchemaOperation,
+  schema: DocSchema,
+  timezone: string,
+  current?: ColumnInfo
+): UserAction[] {
   switch (op.op) {
     case 'add_table': {
       if (op.columns.length === 0) {
@@ -879,7 +944,7 @@ function emitSchema(op: SchemaOperation, schema: DocSchema, current?: ColumnInfo
         )
       }
       // Grist's AddTable takes `id`, not `colId`.
-      const columns = op.columns.map((c) => ({ id: c.colId, ...addedColInfo(c, schema) }))
+      const columns = op.columns.map((c) => ({ id: c.colId, ...addedColInfo(c, schema, timezone) }))
       return [['AddTable', op.tableId, columns]]
     }
     case 'rename_table':
@@ -887,7 +952,7 @@ function emitSchema(op: SchemaOperation, schema: DocSchema, current?: ColumnInfo
     case 'remove_table':
       return [['RemoveTable', op.tableId]]
     case 'add_column':
-      return [['AddColumn', op.tableId, op.column.colId, addedColInfo(op.column, schema)]]
+      return [['AddColumn', op.tableId, op.column.colId, addedColInfo(op.column, schema, timezone)]]
     case 'modify_column': {
       if (op.changes.colId !== undefined && op.changes.colId !== op.colId) {
         throw new Error(
@@ -895,10 +960,18 @@ function emitSchema(op: SchemaOperation, schema: DocSchema, current?: ColumnInfo
             `"${op.changes.colId}" — use a rename_column op for that.`
         )
       }
-      const info = colInfo(op.changes, op.colId, schema, current)
+      const info = colInfo(op.changes, op.colId, schema, timezone, current)
       // A label change alone would also rename the column id to match it; this keeps the id.
       if (op.changes.label !== undefined) info.untieColIdFromLabel = true
-      return [['ModifyColumn', op.tableId, op.colId, info]]
+      if (!current || !convertsDays(current, info))
+        return [['ModifyColumn', op.tableId, op.colId, info]]
+      const zoned = UTC_TYPES.has(current.type) ? 'DateTime:UTC' : current.type
+      const options = info.widgetOptions ?? current.widgetOptions ?? ''
+      return [
+        // Grist converts the values of a data column whose type names its zone.
+        ['ModifyColumn', op.tableId, op.colId, { ...info, type: zoned }],
+        ['ConvertFromColumn', op.tableId, op.colId, op.colId, info.type, options, 0]
+      ]
     }
     case 'rename_column':
       return [['RenameColumn', op.tableId, op.colId, op.newColId]]
@@ -1149,7 +1222,11 @@ function assertColumnIdFree(
  * judged against, and merge over, what the engine will hold. Read off the wire form rather than the
  * op, so projection and emission can never disagree.
  */
-function projectEmitted(schema: WorkingSchema, op: SchemaOperation, [action]: UserAction[]): void {
+function projectEmitted(
+  schema: WorkingSchema,
+  op: SchemaOperation,
+  [action, convert]: UserAction[]
+): void {
   const cols = schema.get(op.tableId)?.columns
   if (!action || !cols) return
   const store = (colId: string, sent: Partial<ColumnInfo>) => {
@@ -1162,6 +1239,7 @@ function projectEmitted(schema: WorkingSchema, op: SchemaOperation, [action]: Us
     for (const c of action[2] as Array<Partial<ColumnInfo> & { id: string }>) store(c.id, c)
   } else if (op.op === 'add_column' || op.op === 'modify_column') {
     store(action[2] as string, action[3] as Partial<ColumnInfo>)
+    if (convert) store(action[2] as string, { type: convert[4] as string })
   }
 }
 
@@ -1196,7 +1274,7 @@ function projectReverseColumns(schema: WorkingSchema, op: SchemaOperation): void
 }
 
 /** Project one schema op onto the working schema and return what it emits; nothing compiles after a rename. */
-function projectOp(working: WorkingSchema, op: SchemaOperation): UserAction[] {
+function projectOp(working: WorkingSchema, op: SchemaOperation, timezone: string): UserAction[] {
   // Project BEFORE emitting so intra-op references resolve — a self-referential add_table
   // (Manager Ref:Employees inside Employees, visibleCol Name) must see its own table. The
   // pre-projection column is what modify_column merges its widgetOptions over.
@@ -1206,7 +1284,7 @@ function projectOp(working: WorkingSchema, op: SchemaOperation): UserAction[] {
   else if (op.op === 'add_column') projectAddColumn(working, op)
   else if (op.op === 'rename_table') assertTableIdFree(working, op)
   else if (op.op === 'rename_column') assertColumnIdFree(working, op)
-  const actions = emitSchema(op, working, current)
+  const actions = emitSchema(op, working, timezone, current)
   projectEmitted(working, op, actions)
   projectReverseColumns(working, op)
   return actions
@@ -1250,11 +1328,13 @@ function settleUntypedColumns(
 /**
  * Grist keeps a value given to a recomputing trigger column only until the next action of the same
  * engine call, so the action that gives it has to be the call's last. New rows are not affected.
+ * A conversion is always the last, so the changes Grist sends back are its own.
  */
-function givesTriggerValue([name, tableId, , given]: UserAction, schema: DocSchema): boolean {
-  if (name !== 'BulkUpdateRecord' && name !== 'BulkAddOrUpdateRecord') return false
+function hasToEndCall([name, tableId, , given]: UserAction, schema: DocSchema): boolean {
   const cols = schema.get(tableId as string)?.columns
-  return Object.keys(given as object).some((colId) => cols?.get(colId)?.recomputes)
+  if (name === 'ConvertFromColumn') return true
+  if (name !== 'BulkUpdateRecord' && name !== 'BulkAddOrUpdateRecord') return false
+  return Object.keys(given as object).some((id) => cols?.get(id)?.recomputes)
 }
 
 /** A failed compile, carrying the failing op's position structurally — no message parsing. */
@@ -1279,9 +1359,9 @@ export class CompileError extends Error {
  * Consecutive ops of the same kind merge into one batch; a schema↔data change starts a new one,
  * which is what keeps `BulkAddOrUpdateRecord` out of any apply that also carries schema actions.
  * Ops that resolve to nothing (no matched rows, no records) emit no actions and appear in no
- * batch — the caller reports those from its own inputs.
+ * batch — the caller reports those from its own inputs. `timezone` is the document's own.
  */
-export function compileOps(ops: Operation[], schema: DocSchema): CompiledBatch[] {
+export function compileOps(ops: Operation[], schema: DocSchema, timezone: string): CompiledBatch[] {
   const working: WorkingSchema = new Map(
     [...schema].map(([tableId, table]) => [tableId, { ...table, columns: new Map(table.columns) }])
   )
@@ -1293,7 +1373,7 @@ export function compileOps(ops: Operation[], schema: DocSchema): CompiledBatch[]
     let actions: UserAction[]
     try {
       // Compile is all-or-nothing, so mutating `working` ahead of a throw discards with the rest.
-      if (schemaOp) actions = projectOp(working, op)
+      if (schemaOp) actions = projectOp(working, op, timezone)
       else {
         actions = emitData(op, working)
         settleUntypedColumns(working, op, actions)
@@ -1309,7 +1389,7 @@ export function compileOps(ops: Operation[], schema: DocSchema): CompiledBatch[]
     }
     current.actions.push(...actions)
     current.opIndexes.push(...actions.map(() => index))
-    current.endsCall.push(...actions.map((action) => givesTriggerValue(action, working)))
+    current.endsCall.push(...actions.map((action) => hasToEndCall(action, working)))
   }
   return batches
 }

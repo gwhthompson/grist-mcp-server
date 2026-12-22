@@ -3,8 +3,10 @@
  * Deliberately free of v5 src imports — the doomed client must stay deletable.
  */
 
+import { spyOn } from 'bun:test'
 import type { GristEnv } from '../src/env.js'
 import { rest } from '../src/rest.js'
+import { WsConnection } from '../src/ws.js'
 
 let counter = 0
 
@@ -95,4 +97,27 @@ export async function addRecords(
     { records: rows.map((fields) => ({ fields })) }
   )
   return (res.records ?? []).map((r) => r.id)
+}
+
+/** Grist's own "View As", with the example editor it offers on every document, on both lanes. */
+export async function asEditor<T>(run: () => Promise<T>): Promise<T> {
+  const { fetch } = globalThis
+  const { call } = WsConnection.prototype
+  const overRest = spyOn(globalThis, 'fetch').mockImplementation(((url: string, init) =>
+    fetch(
+      `${url}${url.includes('?') ? '&' : '?'}aclAsUser_=editor1%40example.com`,
+      init
+    )) as typeof fetch)
+  const overWs = spyOn(WsConnection.prototype, 'call').mockImplementation(function (
+    this: WsConnection,
+    method,
+    ...args
+  ) {
+    if (method === 'openDoc') args.push({ linkParameters: { aclAsUser: 'editor1@example.com' } })
+    return call.call(this, method, ...args)
+  })
+  return run().finally(() => {
+    overRest.mockRestore()
+    overWs.mockRestore()
+  })
 }

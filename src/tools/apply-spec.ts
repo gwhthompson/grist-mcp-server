@@ -50,7 +50,7 @@ import {
 import type { GristEnv } from '../env.js'
 import { rest } from '../rest.js'
 import { type RulesSync, syncColumnRules, syncRowRules } from '../rules.js'
-import { FormulaCheck, type FormulaReport, onFork } from '../validate.js'
+import { FormulaCheck, type FormulaReport, onFork, SAMPLE_ROWS } from '../validate.js'
 import {
   type ApplyResult,
   type DocHandle,
@@ -167,7 +167,12 @@ const Cell = z.union([
 const RecordFields = z
   .record(z.string(), Cell)
   .describe(
-    'Column-named natural values, e.g. {"Name":"Alice","Due":"2026-01-31","Tags":["a","b"]}'
+    'Column-named natural values, e.g. {"Name":"Alice","Due":"2026-01-31","Tags":["a","b"]}. Write a ' +
+      'date as "2026-01-31", which a DateTime reads as midnight, and a time as "2026-01-31T09:30" or ' +
+      '"2026-01-31T09:30:00Z": without Z or an offset it is in the column\'s zone, or UTC when its type ' +
+      'names none. A Date keeps only the day. A day or time that does not exist is refused. Any other ' +
+      'text ("2026-1-31", "2026-01-31T09", "2026-01-31 9:30am", a stray space) Grist reads with the ' +
+      "column's dateFormat first, which can swap day and month."
   )
 
 const HexColor = z
@@ -203,14 +208,17 @@ const ColumnDef = z.strictObject({
     .describe(
       'Grist type: Text, Numeric, Int, Bool, Date, DateTime, Choice, ChoiceList, ' +
         'Ref:TableId, RefList:TableId, Attachments, Any. Omitted, it is Text (or Any for a formula). ' +
-        'Required on a new column that sets visibleCol or choices. The table a Ref/RefList names must ' +
-        'already exist (or be created by an earlier add_table op); for two tables that reference ' +
-        'each other, add both tables first, then add each reference column with add_column.'
+        'Required on a new column that sets visibleCol or choices. A DateTime with no zone gets the ' +
+        "document's (a column that is a DateTime already keeps its own); name one as " +
+        'DateTime:Europe/London. The table a Ref/RefList names must already exist (or be created by an ' +
+        'earlier add_table op); for two tables that reference each other, add both tables first, then ' +
+        'add each reference column with add_column.'
     )
     .refine((v) => GRIST_TYPES.has(baseType(v)), {
       error:
         'Unknown column type. Use one of Text, Numeric, Int, Bool, Date, DateTime (optionally with ' +
-        'a zone, e.g. DateTime:UTC), Choice, ChoiceList, Ref:TableId, RefList:TableId, Attachments, Any.'
+        'a zone, e.g. DateTime:Europe/London), Choice, ChoiceList, Ref:TableId, RefList:TableId, ' +
+        'Attachments, Any.'
     })
     .optional(),
   label: z
@@ -339,16 +347,25 @@ const WidgetFilter = z.strictObject({
   colId: ColId.describe('The column to filter (a summary column for a groupBy widget).'),
   included: z
     .array(Cell)
-    .describe('Show only rows whose value is one of these (Ref: row ids; Date: ISO strings).')
+    .describe(
+      'Show only rows whose value is one of these (Ref: row ids; Date: ISO strings; DateTime: the exact ' +
+        'moment, as an ISO string with Z or an offset, or it is read as UTC).'
+    )
     .optional(),
   excluded: z.array(Cell).describe('Hide rows whose value is one of these.').optional(),
   min: z
     .union([z.number(), z.string(), RelativeDate])
     .describe(
-      'Range lower bound (number; for Date/DateTime columns an ISO date or a relative date).'
+      'Range lower bound (number; for Date/DateTime columns an ISO date or a relative date). On a ' +
+        "DateTime, Grist shows the whole day, in the column's zone, that holds the bound: give noon with " +
+        'that zone\'s offset, e.g. "2026-03-04T12:00-08:00" for 4 March in Los Angeles. Without an ' +
+        'offset it is read as UTC, which can be another day there.'
     )
     .optional(),
-  max: z.union([z.number(), z.string(), RelativeDate]).describe('Range upper bound.').optional(),
+  max: z
+    .union([z.number(), z.string(), RelativeDate])
+    .describe('Range upper bound, given as `min` is.')
+    .optional(),
   pinned: z
     .boolean()
     .describe('Show the filter as a button in the widget’s filter bar (default true).')
@@ -506,7 +523,12 @@ const operation = z.union([
     tableId: TableId,
     colId: ColId,
     changes: ColumnDef.partial().describe(
-      'Fields to change; the rest stay as they are. type is needed only to change the type.'
+      'Fields to change; the rest stay as they are. type is needed only to change the type. Between ' +
+        "Date and DateTime each cell of a data column keeps its day in the column's zone: a Date becomes " +
+        'midnight there (except, in a few zones, on a day the clocks change), and a DateTime loses ' +
+        'its time. That rewrites the cells, so trigger formulas that depend on the column, or on any edit of ' +
+        'the row, run. An on-demand table, or a column access rules hide from you, is not converted. ' +
+        'Page filters on the column keep their old values: set them again.'
     )
   }),
   z.strictObject({
@@ -1164,9 +1186,13 @@ function wantsTable1Drop(operations: SpecOperation[]): boolean {
  * starts wherever the previous pages/where op ended, so the segment-local index CompileError
  * carries would name the wrong operation in any spec that mixes them.
  */
-function compileSegment(ops: CompileOp[], indexes: number[], schema: DocSchema): CompiledBatch[] {
+function compileSegment(
+  ops: CompileOp[],
+  indexes: number[],
+  { schema, timezone }: ApplySession
+): CompiledBatch[] {
   try {
-    return compileOps(ops, schema)
+    return compileOps(ops, schema, timezone)
   } catch (err) {
     if (err instanceof CompileError) {
       throw new OpFailure(indexes[err.opIndex] ?? indexes[0] ?? 0, err.op, err.detail)
@@ -1583,6 +1609,35 @@ function summarizeUpsert(
   }
 }
 
+/** What Grist emptied when it converted the texts of a Date column to DateTime, or ''. */
+function emptiedNote(op: PlainSpecOp, rets: unknown[], changes: UserAction[] | undefined): string {
+  // Only a conversion is two actions, and a conversion to Date empties nothing.
+  if (op.op !== 'modify_column' || rets.length < 2 || baseType(op.changes.type ?? '') === 'Date')
+    return ''
+  const column = `${op.tableId}.${op.colId}`
+  const why =
+    'a text that is a date with a time that does not exist, such as "2026-02-01T25:00", which ' +
+    'Grist reads as no value in a DateTime column'
+  if (!changes) {
+    return ` The type change may have emptied cells of ${column}: Grist did not send back what it did. It empties a cell that holds ${why}.`
+  }
+  const isTypeChange = ([name, tableId, colId]: UserAction) =>
+    name === 'ModifyColumn' && tableId === op.tableId && colId === op.colId
+  const rowIds = changes
+    .slice(changes.map(isTypeChange).lastIndexOf(true) + 1)
+    .flatMap(([name, tableId, target, cells]) => {
+      if (tableId !== op.tableId || !(name as string).endsWith('UpdateRecord')) return []
+      const values = [(cells as Record<string, unknown>)[op.colId]].flat()
+      return [target as number | number[]].flat().filter((_, i) => values[i] === null)
+    })
+  if (rowIds.length === 0) return ''
+  const more = rowIds.length - SAMPLE_ROWS
+  return (
+    ` The type change empties ${rowIds.length} cell(s) of ${column}, in row(s) ` +
+    `${rowIds.slice(0, SAMPLE_ROWS).join(', ')}${more > 0 ? ` and ${more} more` : ''}: each holds ${why}.`
+  )
+}
+
 /**
  * Describe one compiled operation from the engine's own answer. `sent` is the op's first action and
  * `rets` are its retValues (compile.ts keeps opIndexes parallel to actions, which is how both are
@@ -1598,7 +1653,8 @@ function describeOp(
   sent: UserAction,
   result: ApplyResult,
   rets: unknown[],
-  solo: boolean
+  solo: boolean,
+  emptied: string
 ): AppliedStep {
   const base = {
     opIndex,
@@ -1656,7 +1712,8 @@ function describeOp(
           (keptAsData
             ? '. It stays a data column: the formula fills new and triggered cells and the stored ' +
               'values are kept. Pass isFormula:true to convert it to a formula column.'
-            : '')
+            : emptied && '.') +
+          (emptied && `${emptied} Undo restores them.`)
       }
     }
     case 'rename_column': {
@@ -1760,8 +1817,12 @@ interface ApplySession {
   applied: AppliedStep[]
   /** The doc schema, re-read from the engine as the walk goes. */
   schema: DocSchema
+  /** The document's own time zone, which no operation changes. */
+  timezone: string
   /** What every write did to formula cells. */
   formulas: FormulaCheck
+  /** The `emptiedNote` of every type change, for validate, which reports no steps. */
+  emptied: string
   /** Whether every operation has run. */
   walked: boolean
 }
@@ -1782,7 +1843,9 @@ function openSession(
     recorded,
     applied: [],
     schema: buildDocSchema(doc.meta),
+    timezone: String(doc.meta._grist_DocInfo?.[3].timezone?.[0] || 'UTC'),
     formulas,
+    emptied: '',
     walked: false,
     apply: async (actions) => {
       beforeWrite?.()
@@ -1804,9 +1867,10 @@ function openSession(
 /** What Grist's bare "require values must be unique" means once compile has split the plain repeats. */
 const REPEATED_KEY =
   'two upsert_records records have the same require key once Grist reads the values (5 and "5.0", ' +
-  'true and 1, or a date and its epoch seconds are each one key), and one engine call cannot match ' +
-  'a key twice ("require values must be unique"). Fix: write the key in the same form in both ' +
-  'records, which then apply in order, or merge them into one record.'
+  'true and 1, or, in a DateTime column with a zone, a time without one and the same moment with Z ' +
+  'are each one key), and one engine call cannot match a key twice ("require values must be ' +
+  'unique"). Fix: write the key in the same form in both records, which then apply in order, or ' +
+  'merge them into one record.'
 
 async function applyOrFail(
   session: ApplySession,
@@ -1862,7 +1926,9 @@ async function applyBatch(
       const rets = retValues.filter((_, k) => opIndexes[k] === local)
       const sent = actions[opIndexes.indexOf(local)] as UserAction
       const solo = opIndexes.every((other) => other === local)
-      session.applied.push(describeOp(op, opIndex, sent, result, rets, solo))
+      const emptied = emptiedNote(op, rets, result.changes)
+      session.emptied += emptied
+      session.applied.push(describeOp(op, opIndex, sent, result, rets, solo, emptied))
       // Display, rules, trigger and reverse wiring run AFTER the column exists — every one of
       // them needs an id the engine only hands out on the write.
       for (const w of columnWirings(op, rets)) {
@@ -1882,7 +1948,7 @@ async function runSegment(
   ops: PlainSpecOp[],
   indexes: number[]
 ): Promise<void> {
-  const batches = compileSegment(ops, indexes, session.schema)
+  const batches = compileSegment(ops, indexes, session)
   for (const batch of batches) await applyBatch(session, batch, ops, indexes)
   session.schema = buildDocSchema(await liveMeta(session.doc))
 }
@@ -1923,7 +1989,7 @@ async function runWhereOp(
   }
   const base = { opIndex, op: op.op, actionNum: -1, actionHash: null, matched: matched.length }
   // Before any return, because a mistyped `set` is wrong on a dry run and whether or not a row matches today.
-  const batches = compileSegment([whereToCompileOp(op, matched)], [opIndex], session.schema)
+  const batches = compileSegment([whereToCompileOp(op, matched)], [opIndex], session)
 
   if (op.dryRun) {
     const verb = op.op === 'delete_where' ? 'nothing deleted' : 'nothing written'
@@ -2323,9 +2389,15 @@ async function runValidate(
       () => null,
       (err) => failureText(asOpFailure(err), session.walked)
     )
-    return { structuralError, formulas: await session.formulas.report(fork) }
+    return {
+      structuralError,
+      formulas: await session.formulas.report(fork),
+      emptied:
+        session.emptied &&
+        `${session.emptied} An apply would do the same: to keep the dates, correct those cells first.`
+    }
   })
-  const { structuralError, formulas } = result
+  const { structuralError, formulas, emptied } = result
   const { formulaErrors, formulaCheckIncomplete } = formulas
   const found = structuralError !== null || formulaErrors.length > 0
   const ok = !found && formulaCheckIncomplete === undefined
@@ -2335,11 +2407,11 @@ async function runValidate(
     docId,
     validation: { ok, structuralError, ...formulas, ...(note ? { note } : {}) },
     message: ok
-      ? `Validation passed: ${operations.length} operation(s) applied cleanly on a fork; no structural or formula errors.`
+      ? `Validation passed: ${operations.length} operation(s) applied cleanly on a fork; no structural or formula errors.${emptied}`
       : (found
           ? `Validation found issues: ${structuralError ? '1 structural error; ' : ''}${countFormulaErrors(formulaErrors)}.`
           : 'Validation found no errors, but it is not a pass.') +
-        `${incompleteText(formulas)} Nothing was written to the real doc.`
+        `${incompleteText(formulas)}${emptied} Nothing was written to the real doc.`
   }
 }
 

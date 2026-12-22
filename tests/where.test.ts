@@ -4,15 +4,15 @@
  * through, `POST /docs/:id/tables/:table/records/list`, answers to what they send.
  */
 
-import { afterAll, beforeAll, describe, expect, spyOn, test } from 'bun:test'
+import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { listMemberSql, wholeListSql } from '../src/compile.js'
 import { type GristEnv, getEnv } from '../src/env.js'
 import { rest } from '../src/rest.js'
 import { type ApplySpecParams, runApplySpec } from '../src/tools/apply-spec.js'
 import { runQuery } from '../src/tools/query.js'
-import { WsConnection } from '../src/ws.js'
 import {
   addRecords,
+  asEditor,
   createTestDoc,
   createTestWorkspace,
   deleteWorkspace,
@@ -71,29 +71,6 @@ const column = (id: string, type: string, formula?: string) => ({
   isFormula: formula !== undefined,
   formula: formula ?? ''
 })
-
-/** Grist's own "View As", with the example editor it offers on every document, on both lanes. */
-async function asEditor<T>(run: () => Promise<T>): Promise<T> {
-  const { fetch } = globalThis
-  const { call } = WsConnection.prototype
-  const overRest = spyOn(globalThis, 'fetch').mockImplementation(((url: string, init) =>
-    fetch(
-      `${url}${url.includes('?') ? '&' : '?'}aclAsUser_=editor1%40example.com`,
-      init
-    )) as typeof fetch)
-  const overWs = spyOn(WsConnection.prototype, 'call').mockImplementation(function (
-    this: WsConnection,
-    method,
-    ...args
-  ) {
-    if (method === 'openDoc') args.push({ linkParameters: { aclAsUser: 'editor1@example.com' } })
-    return call.call(this, method, ...args)
-  })
-  return run().finally(() => {
-    overRest.mockRestore()
-    overWs.mockRestore()
-  })
-}
 
 beforeAll(async () => {
   await ensureGrist()
@@ -365,7 +342,7 @@ describe('a filter that cannot match stops the spec before a later operation rel
           tableId: 'Visits',
           columns: [
             { colId: 'Day', type: 'Date' },
-            { colId: 'Utc', type: 'DateTime' },
+            { colId: 'Utc', type: 'DateTime:UTC' },
             { colId: 'NewYork', type: 'DateTime:America/New_York' },
             { colId: 'Seen', type: 'Bool' }
           ]
@@ -683,14 +660,14 @@ describe('the exceptions the descriptions name', () => {
       expect((await query('Untyped', { [colId]: shown })).rowCount).toBe(0)
   })
 
-  test('a time stored to the microsecond is shown to the millisecond, which does not find it', async () => {
+  test('a time stored to the microsecond is shown to the millisecond, which does not find it as its full text does', async () => {
     await raw([['AddTable', 'Stamps', [column('At', 'DateTime:UTC')]]])
     await addRecords(env, docId, 'Stamps', [{ At: JAN_31_0930 + 0.123456 }])
     const [row] = (await query('Stamps')).records
     expect(row?.At).toBe('2026-01-31T09:30:00.123Z')
-    for (const At of [row?.At as string, '2026-01-31T09:30:00.123456Z'])
-      expect((await query('Stamps', { At })).rowCount).toBe(0)
-    expect((await query('Stamps', { At: JAN_31_0930 + 0.123456 })).rowCount).toBe(1)
+    expect((await query('Stamps', { At: row?.At as string })).rowCount).toBe(0)
+    for (const At of ['2026-01-31T09:30:00.123456Z', JAN_31_0930 + 0.123456])
+      expect((await query('Stamps', { At })).rowCount).toBe(1)
   })
 
   test(

@@ -27,7 +27,7 @@ jobs:
         uses: actions/checkout@v6
 
       - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: ${{ env.BUN_VERSION }}
 
@@ -56,7 +56,7 @@ jobs:
         run: |
           # Run container briefly to get version info
           VERSION=$(docker run --rm gristlabs/grist:${{ steps.grist-version.outputs.version }} \
-            node -e "console.log(require('/grist/core/package.json').version)" 2>/dev/null || echo "unknown")
+            node -e "console.log(require('/grist/package.json').version)" 2>/dev/null || echo "unknown")
           # The image wrote this text and later steps paste it into shell and script text.
           if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$ ]]; then
             VERSION="unknown"
@@ -66,7 +66,7 @@ jobs:
 
       - name: Start Grist container
         run: |
-          docker run -d --name grist-compat-test -p 8989:8484 \
+          docker run -d --name grist-compat-test -p 127.0.0.1:8989:8484 \
             -e GRIST_BOOT_KEY=test_boot_key \
             -e GRIST_FORCE_LOGIN=true \
             -e GRIST_DEFAULT_EMAIL=test@example.com \
@@ -150,7 +150,7 @@ jobs:
           if grep -q "^| $GRIST_VERSION |" COMPATIBILITY.md; then
             echo "Grist $GRIST_VERSION is already in the table."
           else
-            ROW="| $GRIST_VERSION | $DATE | ✅ Passed (weekly run — full suite against gristlabs/grist:${{ steps.grist-version.outputs.version }}, not hand-probed) |"
+            ROW="| $GRIST_VERSION | $DATE | ✅ Passed (full suite against gristlabs/grist:${{ steps.grist-version.outputs.version }}, not hand-probed) |"
             sed -i "/^|---------------|-----------|--------|$/a $ROW" COMPATIBILITY.md
             git config --local user.email "github-actions[bot]@users.noreply.github.com"
             git config --local user.name "github-actions[bot]"

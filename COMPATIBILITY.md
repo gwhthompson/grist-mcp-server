@@ -12,7 +12,7 @@ misbehaviour.
 
 - **Wire facts are tested, not assumed**: release notes are not a contract (see CONTRIBUTING.md).
 - **Unusable values are refused, not coerced**: a value Grist would silently store as AltText is rejected before the write, naming the column, the rule and the fix.
-- **One baseline, one drift check**: the test gate runs on one exact image (1.7.20, `GRIST_IMAGE` in `scripts/grist-docker.ts`). A weekly run of the full suite on `gristlabs/grist:latest` is the drift check and opens an issue on failure; the baseline moves only when that run fails or a newer Grist feature is needed.
+- **One baseline, one drift check**: the test gate runs on one exact image (1.7.20, `GRIST_IMAGE` in `scripts/grist-docker.ts`). A weekly run of the full suite on `gristlabs/grist:latest` is the drift check: it opens an issue on failure and, on a pass, commits a row to master for a Grist version not yet in the table; the baseline moves only when that run fails or a newer Grist feature is needed.
 
 ## Tested Versions
 
@@ -33,7 +33,7 @@ To test manually against a specific version:
 
 ```bash
 # Start Grist with specific version
-docker run -d --name grist-test -p 8989:8484 \
+docker run -d --name grist-test -p 127.0.0.1:8989:8484 \
   -e GRIST_BOOT_KEY=test_boot_key \
   -e GRIST_FORCE_LOGIN=true \
   -e GRIST_DEFAULT_EMAIL=test@example.com \

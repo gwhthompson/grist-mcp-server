@@ -10,7 +10,7 @@
  *     and silently blanks real data. Ported from tests/unit/services/record-grouping.test.ts.
  */
 
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, spyOn, test } from 'bun:test'
 import {
   assertRectangular,
   type ColumnInfo,
@@ -713,8 +713,8 @@ describe('golden emits — schema ops', () => {
 
   test('modify_column / rename_column / remove_column', () => {
     expect(
-      only([{ op: 'modify_column', tableId: 'T', colId: 'Age', changes: { type: 'Int' } }])
-    ).toEqual(['ModifyColumn', 'T', 'Age', { type: 'Int' }])
+      only([{ op: 'modify_column', tableId: 'T', colId: 'Age', changes: { label: 'Years' } }])
+    ).toEqual(['ModifyColumn', 'T', 'Age', { label: 'Years', untieColIdFromLabel: true }])
     expect(only([{ op: 'rename_column', tableId: 'T', colId: 'Age', newColId: 'Years' }])).toEqual([
       'RenameColumn',
       'T',
@@ -1100,14 +1100,36 @@ describe('modify_column widgetOptions MERGE over the stored options (clobber fix
       Owner: { type: 'Ref:People' },
       Score: {
         type: 'Numeric',
-        widgetOptions: '{"numMode":"percent","rulesOptions":[{"fillColor":"#FFE7B1"}]}'
+        widgetOptions:
+          '{"numMode":"percent","widget":"Spinner","rulesOptions":[{"fillColor":"#FFE7B1"}]}'
+      },
+      Paid: {
+        type: 'Ref:People',
+        visibleCol: 7,
+        widgetOptions: '{"alignment":"right","rulesOptions":[{"fillColor":"#FFE7B1"}]}'
       }
     },
-    People: { Name: 'Text', Email: 'Text' }
+    People: {
+      Name: 'Text',
+      Email: 'Text',
+      Pay: {
+        type: 'Numeric',
+        colRef: 7,
+        widgetOptions: '{"numMode":"currency","rulesOptions":[{"fillColor":"#B1FFE2"}]}'
+      }
+    }
   })
   const modify = (colId: string, changes: Record<string, unknown>) => {
-    const action = only([{ op: 'modify_column', tableId: 'T', colId, changes }], stored)
-    const info = action[3] as { widgetOptions?: string; type?: string; description?: string }
+    const [batch] = compileOps(
+      [{ op: 'modify_column', tableId: 'T', colId, changes }],
+      stored,
+      'UTC'
+    )
+    const info = batch?.actions.at(-1)?.[3] as {
+      widgetOptions?: string
+      type?: string
+      description?: string
+    }
     return { info, options: info.widgetOptions ? JSON.parse(info.widgetOptions) : undefined }
   }
 
@@ -1135,33 +1157,41 @@ describe('modify_column widgetOptions MERGE over the stored options (clobber fix
     })
   })
 
-  test('a change of base type starts clean (as the Grist UI does); the same type still merges', () => {
-    expect(modify('Amount', { type: 'Text', widgetOptions: { wrap: true } }).options).toEqual({
-      wrap: true
-    })
-    expect(modify('Amount', { type: 'Numeric', widgetOptions: { decimals: 0 } }).options).toEqual({
-      numMode: 'currency',
-      currency: 'GBP',
-      decimals: 0
+  test('a change of type merges too, as in Grist’s interface', () => {
+    const currency = { numMode: 'currency', currency: 'GBP', decimals: 2 }
+    for (const type of ['Numeric', 'Int', 'Text', 'Date'])
+      expect(modify('Amount', { type, widgetOptions: { decimals: 0 } }).options).toEqual({
+        ...currency,
+        decimals: 0
+      })
+    expect(
+      modify('Status', { type: 'ChoiceList', widgetOptions: { alignment: 'right' } }).options
+    ).toEqual({
+      choices: ['New', 'Paid'],
+      choiceOptions: { Paid: { fillColor: '#B1FFE2' } },
+      alignment: 'right'
     })
   })
 
-  test('a type change keeps rulesOptions — the conditional STYLES that stay aligned with the surviving rules', () => {
-    // The column's `rules` RefList survives a type change, so dropping the index-aligned styles
-    // leaves rules that evaluate and paint nothing (live-proven). Only that key crosses the reset.
-    expect(
-      modify('Score', { type: 'Text', widgetOptions: { alignment: 'right' } }).options
-    ).toEqual({ rulesOptions: [{ fillColor: '#FFE7B1' }], alignment: 'right' })
-    expect(modify('Score', { type: 'Text', choices: ['a'] }).options).toEqual({
-      rulesOptions: [{ fillColor: '#FFE7B1' }],
-      choices: ['a']
-    })
-    // Same type: everything merges, styles included.
-    expect(modify('Score', { widgetOptions: { decimals: 1 } }).options).toEqual({
+  test('a change of type drops the widget in a Bool, and a reference takes on the options of the column it shows', () => {
+    const rulesOptions = [{ fillColor: '#FFE7B1' }]
+    expect(modify('Score', { type: 'Bool' }).options).toEqual({ numMode: 'percent', rulesOptions })
+    expect(modify('Score', { type: 'Bool', widgetOptions: { widget: 'Switch' } }).options).toEqual({
       numMode: 'percent',
-      rulesOptions: [{ fillColor: '#FFE7B1' }],
-      decimals: 1
+      widget: 'Switch',
+      rulesOptions
     })
+    expect(modify('Paid', { type: 'Numeric' }).options).toEqual({
+      alignment: 'right',
+      numMode: 'currency',
+      rulesOptions
+    })
+  })
+
+  test('rulesOptions is refused, because it must match the rules', () => {
+    expect(() => modify('Score', { widgetOptions: { rulesOptions: [] } })).toThrow(
+      /^operation 0 \(modify_column\): Column "Score": rulesOptions is not a widgetOptions key you can set, .*in the top-level "rules"/
+    )
   })
 
   test('a modify with no widgetOptions and no choices leaves the stored options alone (nothing emitted)', () => {
@@ -1590,19 +1620,15 @@ describe('an ISO date is written in a form no dateFormat can misread', () => {
     expect(sent('2026-01-31T09:30', suffixed, ['Day'])).toEqual([JAN_31])
   })
 
-  test('for a zoned column a fraction, or a day Grist does not read as 9 or 10 digits, goes as given', () => {
+  test('for a zoned column a fraction goes as given, and a day Grist does not read as 9 or 10 digits by the name of its month', () => {
     const local = (value: string) => sent(value, DATES, ['Local'])
-    for (const value of [
-      '2026-01-31T09:30:00.25',
-      '2026-01-31 09:30:00.25',
-      '1970-01-01',
-      '1973-03-03T09:30',
-      '1973-03-03 09:30',
-      '2286-11-21'
-    ])
+    for (const value of ['2026-01-31T09:30:00.25', '1970-01-01', '1973-03-03 09:30'])
       expect(local(value)).toEqual([value])
+    expect(local('1973-03-02T09:30')).toEqual(['March 2 1973 09:30'])
     expect(local('1973-03-04T09:30')).toEqual(['100051200T09:30'])
     expect(local('2286-11-20')).toEqual(['9999936000T00:00'])
+    expect(local('2286-11-21')).toEqual(['November 21 2286 00:00'])
+    expect(local('0099-02-01 23:59:59')).toEqual(['February 1 0099 23:59:59'])
 
     const utc = (value: string) => sent(value, DATES, ['Day', 'Bare', 'Utc'])
     expect(utc('2026-01-31 09:30:00.25')).toEqual([JAN_31, JAN_31 + 34200.25, JAN_31 + 34200.25])
@@ -1677,7 +1703,9 @@ describe('an ISO date is written in a form no dateFormat can misread', () => {
 })
 
 describe('a DateTime column with no zone in the spec', () => {
-  const EXISTING = docSchema({ T: { Bare: 'DateTime', Utc: 'DateTime:UTC', Name: 'Text' } })
+  const EXISTING = docSchema({
+    T: { Bare: 'DateTime', Utc: 'DateTime:UTC', Name: 'Text', Pick: 'Choice' }
+  })
   const inParis = (...ops: Operation[]) =>
     compileOps(ops, EXISTING, 'Europe/Paris').flatMap(({ actions }) => actions)
   const retype = (colId: string, type: string): Operation => ({
@@ -1691,7 +1719,7 @@ describe('a DateTime column with no zone in the spec', () => {
   test.each(
     BARE
   )('%s is created, or retyped, in the zone of the document; a named zone stays as given', (type) => {
-    const [table, column, bare, named] = inParis(
+    const [table, column, , bare, , named] = inParis(
       {
         op: 'add_table',
         tableId: 'New',
@@ -1702,15 +1730,15 @@ describe('a DateTime column with no zone in the spec', () => {
       },
       { op: 'add_column', tableId: 'T', column: { colId: 'At', type } },
       retype('Name', type),
-      retype('Name', 'DateTime:Asia/Tokyo')
+      retype('Pick', 'DateTime:Asia/Tokyo')
     )
     expect(table?.[2]).toMatchObject([
       { id: 'At', type: 'DateTime:Europe/Paris' },
       { id: 'Tokyo', type: 'DateTime:Asia/Tokyo' }
     ])
     expect(column?.[3]).toEqual({ type: 'DateTime:Europe/Paris' })
-    expect(bare?.[3]).toEqual({ type: 'DateTime:Europe/Paris' })
-    expect(named?.[3]).toEqual({ type: 'DateTime:Asia/Tokyo' })
+    expect(bare?.[4]).toBe('DateTime:Europe/Paris')
+    expect(named?.[4]).toBe('DateTime:Asia/Tokyo')
   })
 
   test.each(
@@ -1721,7 +1749,7 @@ describe('a DateTime column with no zone in the spec', () => {
   })
 
   test('is written in that zone by the later operations of the spec', () => {
-    const [, , action] = inParis(
+    const action = inParis(
       { op: 'add_column', tableId: 'T', column: { colId: 'At', type: 'DateTime' } },
       retype('Name', 'DateTime'),
       {
@@ -1729,13 +1757,13 @@ describe('a DateTime column with no zone in the spec', () => {
         tableId: 'T',
         records: [{ At: '2026-01-31T09:30', Name: '2026-01-31T09:30', Bare: '2026-01-31T09:30' }]
       }
-    )
+    ).at(-1)
     const digits = '1769817600T09:30'
     expect(action?.[3]).toEqual({ At: [digits], Name: [digits], Bare: [1769817600 + 34200] })
   })
 })
 
-describe('a data column changed between Date and DateTime has its values converted first', () => {
+describe('a data column whose type changes has its values converted by Grist', () => {
   const dateFormat = '{"dateFormat":"DD/MM/YYYY"}'
   const STORED = docSchema({
     T: {
@@ -1745,8 +1773,12 @@ describe('a data column changed between Date and DateTime has its values convert
       EmptyZone: 'DateTime:',
       Computed: { type: 'Date', isFormula: true, formula: '$Day' },
       Stamp: { type: 'DateTime:UTC', isFormula: false, formula: 'NOW()', recomputes: true },
-      Other: 'Text'
-    }
+      Other: 'Text',
+      Tags: 'ChoiceList',
+      Who: { type: 'Ref:People', visibleCol: 7 }
+    },
+    People: { Name: { type: 'Text', colRef: 7 }, Age: { type: 'Int', colRef: 8 } },
+    Cities: { Name: { type: 'Text', colRef: 9 } }
   })
   const modify = (colId: string, changes: Partial<ColumnSpec>) =>
     compileOps(
@@ -1761,12 +1793,25 @@ describe('a data column changed between Date and DateTime has its values convert
     ['Local', 'Date', 'DateTime:Asia/Tokyo', 'Date', ''],
     ['Bare', 'Date', 'DateTime:UTC', 'Date', ''],
     ['EmptyZone', 'Date', 'DateTime:UTC', 'Date', ''],
-    ['Stamp', 'Date', 'DateTime:UTC', 'Date', '']
+    ['Stamp', 'Date', 'DateTime:UTC', 'Date', ''],
+    ['Day', 'Text', 'Date', 'Text', dateFormat],
+    ['Tags', 'Text', undefined, 'Text', ''],
+    ['Other', 'Ref:Cities', undefined, 'Ref:Cities', '']
   ])('%s to %s', (colId, type, from, to, options) => {
     expect(modify(colId, { type })).toEqual([
-      ['ModifyColumn', 'T', colId, { type: from }],
+      ['ModifyColumn', 'T', colId, from ? { type: from } : {}],
       ['ConvertFromColumn', 'T', colId, colId, to, options, 0]
     ])
+  })
+
+  test('matched on the column a reference is to show, or shows already, and otherwise on row ids', () => {
+    const matched = (colId: string, changes: Partial<ColumnSpec>) =>
+      modify(colId, changes).find(([name]) => name === 'ConvertFromColumn')?.[6]
+    expect(matched('Other', { type: 'Ref:People', visibleCol: 'Age' })).toBe(8)
+    expect(matched('Who', { type: 'Ref:Cities', visibleCol: 'Name' })).toBe(9)
+    expect(matched('Who', { type: 'RefList:People' })).toBe(7)
+    expect(matched('Who', { type: 'Ref:Cities' })).toBe(0)
+    expect(matched('Who', { type: 'Text' })).toBe(0)
   })
 
   test('in a batch of its own, so its cells can be read after the earlier operations and before it', () => {
@@ -1818,25 +1863,27 @@ describe('a data column changed between Date and DateTime has its values convert
     expect(last(add, retype)).toBe('ModifyColumn')
   })
 
-  test('and a column the schema does not show is refused a date type, since it may hold dates', () => {
-    expect(() => modify('Hidden', { type: 'DateTime' })).toThrow(
-      /^operation 0 \(modify_column\): Column "T\.Hidden" does not exist \(check the id\), or access rules hide it .*Fix: have a user who can read the whole table make the change, or change the rule\.$/
-    )
-    expect(modify('Hidden', { type: 'Text' })).toHaveLength(1)
+  test('and any change to a column the schema does not show is refused', () => {
+    for (const changes of [
+      { type: 'DateTime' },
+      { type: 'Text' },
+      { label: 'Next' },
+      { formula: '1' },
+      { widgetOptions: { alignment: 'right' } }
+    ])
+      expect(() => modify('Hidden', changes)).toThrow(
+        /^operation 0 \(modify_column\): Column "T\.Hidden" does not exist \(check the id\), or access rules hide it from this API key's user, .*have a user who can read the column make the change\.$/
+      )
   })
 
-  test('with the options the column ends with, also when it stops being a formula', () => {
+  test('to the options the column ends with, which are stored last, also when it stops being a formula', () => {
     const widgetOptions = '{"dateFormat":"YYYY-DD-MM"}'
     expect(
       modify('Day', { type: 'DateTime', label: 'Due', widgetOptions: { dateFormat: 'YYYY-DD-MM' } })
     ).toEqual([
-      [
-        'ModifyColumn',
-        'T',
-        'Day',
-        { type: 'Date', label: 'Due', widgetOptions, untieColIdFromLabel: true }
-      ],
-      ['ConvertFromColumn', 'T', 'Day', 'Day', 'DateTime:Europe/Paris', widgetOptions, 0]
+      ['ModifyColumn', 'T', 'Day', { type: 'Date', label: 'Due', untieColIdFromLabel: true }],
+      ['ConvertFromColumn', 'T', 'Day', 'Day', 'DateTime:Europe/Paris', widgetOptions, 0],
+      ['ModifyColumn', 'T', 'Day', { widgetOptions }]
     ])
     expect(modify('Computed', { type: 'DateTime', isFormula: false })).toEqual([
       ['ModifyColumn', 'T', 'Computed', { type: 'Date', isFormula: false }],
@@ -1844,11 +1891,12 @@ describe('a data column changed between Date and DateTime has its values convert
     ])
   })
 
-  test('a formula column, or a change that keeps the kind of date, is one action', () => {
+  test('a formula column, a change to Any, or one that keeps the type or the table, is one action', () => {
     expect(modify('Computed', { type: 'DateTime' })).toHaveLength(1)
     expect(modify('Day', { type: 'DateTime', isFormula: true, formula: 'NOW()' })).toHaveLength(1)
     expect(modify('Local', { type: 'DateTime:UTC' })).toHaveLength(1)
-    expect(modify('Day', { type: 'Text' })).toHaveLength(1)
+    expect(modify('Day', { type: 'Any' })).toHaveLength(1)
+    expect(modify('Who', { type: 'Ref:People' })).toHaveLength(1)
     expect(modify('Day', { label: 'Due' })).toHaveLength(1)
   })
 
@@ -2134,6 +2182,38 @@ describe('ids and types the engine would rewrite or store broken: input schema',
     for (const type of ['DateTime:UTC', 'Ref:People', 'RefList:People', 'Attachments', 'Any']) {
       expect(issues(column({ colId: 'X', type }))).toEqual([])
     }
+  })
+
+  test('a time zone must be one Grist knows, in its exact spelling, and only DateTime and references take a suffix', () => {
+    const refusal = (type: string) => issues(column({ colId: 'X', type }))[0]
+    for (const zone of [
+      'GMT',
+      'Etc/UTC',
+      'US/Eastern',
+      'Asia/Calcutta',
+      'Asia/Kolkata',
+      'Europe/Kiev'
+    ])
+      expect(refusal(`DateTime:${zone}`)).toBeUndefined()
+    expect(refusal('DateTime:europe/london')).toMatch(
+      /does not know in that spelling\. Fix: write it as "DateTime:Europe\/London"\.$/
+    )
+    expect(refusal('DateTime:Europe/Kyiv')).toMatch(/write it as "DateTime:Europe\/Kiev"\.$/)
+    const unknown =
+      /names a time zone that Grist, or this server, does not know in that spelling\. Fix: use an IANA zone name in its exact spelling/
+    for (const zone of ['Europe/Lodnon', '+05:00', 'America/Ciudad_Juarez', 'US/Pacific-New'])
+      expect(refusal(`DateTime:${zone}`)).toMatch(unknown)
+    // Older versions of Bun know these.
+    const { DateTimeFormat } = Intl
+    const older = spyOn(Intl, 'DateTimeFormat').mockImplementation(((_locale, options) => ({
+      resolvedOptions: () => ({ ...new DateTimeFormat().resolvedOptions(), ...options })
+    })) as typeof DateTimeFormat)
+    for (const zone of ['PST', 'BST', 'IST', 'SystemV/PST8'])
+      expect(refusal(`DateTime:${zone}`)).toMatch(unknown)
+    expect(refusal('DateTime:EST')).toBeUndefined()
+    older.mockRestore()
+    for (const type of ['Text:x', 'Int:5', 'Attachments:foo', 'Date:UTC'])
+      expect(refusal(type)).toMatch(/takes nothing after its name\. Fix: write it as "\w+"\.$/)
   })
 })
 

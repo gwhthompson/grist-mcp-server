@@ -43,6 +43,7 @@ import {
   CompileError,
   type Operation as CompileOp,
   compileOps,
+  convertsDays,
   type DocSchema,
   encodeFilter,
   READS_WHOLE_COLUMN,
@@ -101,6 +102,53 @@ const GRIST_TYPES = new Set([
   'RefList',
   'Attachments'
 ])
+
+/** Zones that some versions of Bun know and Grist, whose list is of 2021, does not. */
+const UNKNOWN_TO_GRIST = new Set(
+  (
+    'America/Ciudad_Juarez America/Coyhaique Canada/East-Saskatchewan Factory US/Pacific-New ACT AET AGT ' +
+    'ART AST BET BST CAT CNT CST CTT EAT ECT IET IST JST MIT NET NST PLT PNT PRT PST SST VST'
+  ).split(' ')
+)
+/** Offsets such as +05:00, and a family of zones Bun has since dropped. */
+const UNKNOWN_TO_GRIST_RE = /^[+-]|^SystemV\//
+
+/** The exact spelling Grist knows a zone by; the runtime reads a name in any letter case. */
+function zoneSpelling(zone: string): string | undefined {
+  if (zone.toLowerCase() === 'europe/kyiv') return 'Europe/Kiev'
+  try {
+    const { timeZone } = new Intl.DateTimeFormat('en', { timeZone: zone }).resolvedOptions()
+    const unknown = UNKNOWN_TO_GRIST.has(timeZone) || UNKNOWN_TO_GRIST_RE.test(timeZone)
+    return unknown ? undefined : timeZone
+  } catch {
+    return undefined
+  }
+}
+
+/** Why Grist cannot use a column type; undefined when it can. */
+function typeRefusal(type: string): string | undefined {
+  const base = baseType(type)
+  const suffix = type.slice(base.length + 1)
+  if (!GRIST_TYPES.has(base)) {
+    return (
+      'Unknown column type. Use one of Text, Numeric, Int, Bool, Date, DateTime (optionally with ' +
+      'a zone, e.g. DateTime:Europe/London), Choice, ChoiceList, Ref:TableId, RefList:TableId, ' +
+      'Attachments, Any.'
+    )
+  }
+  if (base === 'Ref' || base === 'RefList' || type === base || type === 'DateTime:')
+    return undefined
+  if (base !== 'DateTime')
+    return `Type "${type}" takes nothing after its name. Fix: write it as "${base}".`
+  const known = zoneSpelling(suffix)
+  if (known === suffix) return undefined
+  return (
+    `Type "${type}" names a time zone that Grist, or this server, does not know in that spelling. Fix: ` +
+    (known === undefined
+      ? 'use an IANA zone name in its exact spelling, such as DateTime:Europe/London or DateTime:UTC.'
+      : `write it as "DateTime:${known}".`)
+  )
+}
 
 const DOC_ID_RE = /^[1-9A-HJ-NP-Za-km-z]{22}$/
 const TABLE_ID_RE = /^[A-Z][A-Za-z0-9_]*$/
@@ -219,16 +267,13 @@ const ColumnDef = z.strictObject({
       'Grist type: Text, Numeric, Int, Bool, Date, DateTime, Choice, ChoiceList, ' +
         'Ref:TableId, RefList:TableId, Attachments, Any. Omitted, it is Text (or Any for a formula). ' +
         'Required on a new column that sets visibleCol or choices. A DateTime with no zone gets the ' +
-        "document's (a column that is a DateTime already keeps its own); name one as " +
+        "document's (a column that is a DateTime already keeps its own); name one exactly, as " +
         'DateTime:Europe/London. The table a Ref/RefList names must already exist (or be created by an ' +
         'earlier add_table op); for two tables that reference each other, add both tables first, then ' +
         'add each reference column with add_column.'
     )
-    .refine((v) => GRIST_TYPES.has(baseType(v)), {
-      error:
-        'Unknown column type. Use one of Text, Numeric, Int, Bool, Date, DateTime (optionally with ' +
-        'a zone, e.g. DateTime:Europe/London), Choice, ChoiceList, Ref:TableId, RefList:TableId, ' +
-        'Attachments, Any.'
+    .refine((v) => typeRefusal(v) === undefined, {
+      error: ({ input }) => typeRefusal(input as string)
     })
     .optional(),
   label: z
@@ -264,7 +309,7 @@ const ColumnDef = z.strictObject({
         '{dateFormat:"DD/MM/YYYY"}, {widget:"HyperLink"|"Markdown"|"Switch"|"CheckBox"}, {wrap:true}, ' +
         '{alignment:"right"}, cell/header styles (fillColor, textColor, fontBold, headerFillColor …), ' +
         'choiceOptions:{<choice>:{fillColor,textColor,fontBold}}. On modify_column these MERGE over ' +
-        'the stored options (set a key to null to delete it); a change of base type starts clean. ' +
+        'the stored options, also when the type changes (null deletes a key). ' +
         'Must NOT contain visibleCol (top-level field) or rulesOptions (use `rules`).'
     )
     .optional(),
@@ -547,13 +592,16 @@ const operation = z.union([
     tableId: TableId,
     colId: ColId,
     changes: ColumnDef.partial().describe(
-      'Fields to change; the rest stay as they are. type is needed only to change the type. Between ' +
-        "Date and DateTime each date in a data column keeps its day in the column's zone: a Date becomes " +
-        'midnight there (except, in a few zones, on a day the clocks change), and a DateTime loses ' +
-        'its time. Text in a cell stays. The dates are rewritten, so trigger formulas that depend on the ' +
-        'column, or on any edit of the row, run. On-demand tables are not converted. The conversion is ' +
-        "refused if access rules can hide any of the table from you. The column's page filters keep " +
-        "their old values: set them again, on a DateTime with the zone's offset."
+      'Fields to change; the rest stay as they are. type is needed only to change the type. A new type ' +
+        "other than Any converts a data column's values as Grist's interface does, from the text each " +
+        'cell shows: a ChoiceList becomes "VIP, New", a Ref the value it shows. In the same op give a ' +
+        'new Ref or RefList its visibleCol, or the text is matched with row ids, and a new Date or ' +
+        'DateTime the dateFormat its text is in, unless that is ISO. A cell Grist cannot read as the ' +
+        'new type holds its text, and the step counts the ones you can read. Trigger formulas of other ' +
+        'columns that depend on this one, or on any edit of the row, can run. Between Date and ' +
+        "DateTime each date keeps its day in the column's zone, a DateTime loses its time, and text " +
+        'stays. On-demand tables are not converted. Page filters on the column keep their old values: ' +
+        'set them again.'
     )
   }),
   z.strictObject({
@@ -940,7 +988,7 @@ export const ApplySpecOutputSchema = z.object({
     .describe(
       'apply mode: the steps that finished, in the order they committed, with engine-resolved ' +
         'ids. The operation at failedOpIndex is listed too when its main write committed and a ' +
-        'follow-up write (rules, trigger settings, a reverse column) failed. When it is not listed, ' +
+        'follow-up write (rules, trigger settings, a reverse column, unread text) failed. When it is not listed, ' +
         'some of its writes may still have committed; the rollback and the undoToken cover those too.'
     ),
   undoToken: z
@@ -1003,8 +1051,13 @@ export const ApplySpecOutputSchema = z.object({
         .describe('The operation that would fail and why, in the words apply would use.'),
       formulaErrors: z.array(FormulaErrorSchema),
       formulaCheckIncomplete: FormulaCheckIncomplete,
-      // Present only when the throwaway fork could not be deleted afterwards.
-      note: z.string().optional()
+      note: z
+        .string()
+        .optional()
+        .describe(
+          'Which type changes left cells that hold text and no value of the new type, and how many; or ' +
+            'why the fork could not be deleted.'
+        )
     })
     .optional()
     .describe(
@@ -1132,6 +1185,7 @@ function buildDocSchema(meta: Record<string, TableDataAction>): DocSchema {
   const formulas = metaColumn(columns, 'formula')
   const recalcWhen = metaColumn(columns, 'recalcWhen')
   const recalcDeps = metaColumn(columns, 'recalcDeps')
+  const visibleCols = metaColumn(columns, 'visibleCol')
   for (let i = 0; i < colIds.length; i++) {
     const tableId = tableIdByRef.get(parentIds[i] as number)
     const colId = colIds[i]
@@ -1145,6 +1199,8 @@ function buildDocSchema(meta: Record<string, TableDataAction>): DocSchema {
       formula: typeof formula === 'string' ? formula : '',
       recomputes: recalcWhen[i] === RECALC_WHEN.manual || Array.isArray(recalcDeps[i]),
       recalcWhen: recalcWhen[i] as number,
+      colRef: columns[2][i],
+      visibleCol: visibleCols[i] as number,
       ...(typeof stored === 'string' && stored ? { widgetOptions: stored } : {})
     })
   }
@@ -1827,6 +1883,8 @@ interface ApplySession {
   timezone: string
   /** What every write did to formula cells. */
   formulas: FormulaCheck
+  /** The type changes that left text behind, for validate mode, which reports no steps. */
+  unread: string[]
   /** Whether every operation has run. */
   walked: boolean
 }
@@ -1849,6 +1907,7 @@ function openSession(
     schema: buildDocSchema(doc.meta),
     timezone: String(doc.meta._grist_DocInfo?.[3].timezone?.[0] || 'UTC'),
     formulas,
+    unread: [],
     walked: false,
     apply: async (actions) => {
       beforeWrite?.()
@@ -1901,14 +1960,27 @@ async function assertReadsWholeTable(session: ApplySession, tableId: string): Pr
   }
 }
 
+/** ApplyDocActions stores a value as it is; a plain update would read "2026-02-01" as a date. */
+function writeAsIs(
+  tableId: string,
+  colId: string,
+  cells: Array<{ rowId?: number; cell: unknown }>
+): UserAction {
+  const values = { [colId]: cells.map(({ cell }) => cell) }
+  const update = ['BulkUpdateRecord', tableId, cells.map(({ rowId }) => rowId), values]
+  return ['ApplyDocActions', [update]]
+}
+
 /**
  * ConvertFromColumn moves the dates of a column, but it also reads any text there as a date, loosely
- * ("15 Mar 23" becomes 2026-03-15). So its call ends by writing back each cell that held no number.
+ * ("15 Mar 23" becomes 2026-03-15). So its call ends by writing back each cell that held no number. It
+ * starts with the same write, because an undo runs backwards and so stores that text last.
  */
 async function keepingTexts(session: ApplySession, actions: UserAction[]): Promise<UserAction[]> {
   const [modify, convert] = actions
   if (!modify || convert?.[0] !== 'ConvertFromColumn') return actions
-  const [, tableId, colId, info] = modify as [string, string, string, object]
+  const [, tableId, colId, info] = modify as [string, string, string, { type?: string }]
+  if (!convertsDays(info.type ?? '', convert[4] as string)) return actions
   const table = session.schema.get(tableId)
   // Grist converts no cell of an on-demand table.
   if (table?.onDemand) return actions
@@ -1918,14 +1990,12 @@ async function keepingTexts(session: ApplySession, actions: UserAction[]): Promi
     cell === null || typeof cell === 'number' ? [] : [{ rowId: rowIds[i], cell }]
   )
   if (texts.length === 0) return actions
-  // ApplyDocActions stores a value as it is; a plain update would read "2026-02-01" as a date.
-  const values = { [colId]: texts.map(({ cell }) => cell) }
-  const update = ['BulkUpdateRecord', tableId, texts.map(({ rowId }) => rowId), values]
-  const writeBack: UserAction = ['ApplyDocActions', [update]]
+  const writeBack = writeAsIs(tableId, colId, texts)
   if (table?.columns.get(colId)?.recalcWhen !== RECALC_WHEN.manual)
-    return [modify, convert, writeBack]
+    return [writeBack, modify, convert, writeBack]
   // The column's own trigger would replace the converted dates once another action follows.
   return [
+    writeBack,
     ['ModifyColumn', tableId, colId, { ...info, recalcWhen: RECALC_WHEN.never }],
     convert,
     writeBack,
@@ -1944,9 +2014,69 @@ async function applyOrFail(
     return await session.apply(await keepingTexts(session, actions))
   } catch (err) {
     const { message } = err as Error
-    const detail = message.includes('require values must be unique') ? REPEATED_KEY : message
+    let detail = message.includes('require values must be unique') ? REPEATED_KEY : message
+    if (actions[0]?.[0] === 'ApplyDocActions' && message.endsWith('update access rules'))
+      detail += '. Fix: have a user who can change every cell of the column make the change.'
     throw new OpFailure(opIndex, op, detail, lastOpIndex)
   }
+}
+
+async function textCells(
+  session: ApplySession,
+  tableId: string,
+  colId: string
+): Promise<Array<{ rowId?: number; cell: string }>> {
+  const [, , rowIds, cells] = await session.doc.fetchTable(tableId)
+  return (cells[colId] ?? []).flatMap((cell, i) =>
+    typeof cell === 'string' ? [{ rowId: rowIds[i], cell }] : []
+  )
+}
+
+/** Int and Numeric are left out, because Grist reads any such text as their type. */
+const MAKES_TEXT_A_NUMBER = /^(?:Bool|Date|DateTime|Ref:.+)$/
+
+/**
+ * Grist does not store again the text it cannot read as the new type, so SQLite makes the text "3" the
+ * number 3, which in a reference is a link to row 3, at the next write to the row. The change itself can
+ * make that write. Stored before the change, the text is what an undo, which runs backwards, stores
+ * last. keepUnreadText stores it after the change.
+ */
+async function storeNumberTexts(
+  session: ApplySession,
+  opIndex: number,
+  [, convert]: UserAction[]
+): Promise<Set<number | undefined>> {
+  if (convert?.[0] !== 'ConvertFromColumn') return new Set()
+  const [, tableId, colId, , type] = convert as [string, string, string, string, string]
+  const table = session.schema.get(tableId)
+  const types = [table?.columns.get(colId)?.type ?? '', type] as const
+  if (table?.onDemand || convertsDays(...types)) return new Set()
+  if (!types.some((either) => MAKES_TEXT_A_NUMBER.test(either))) return new Set()
+  const texts = await textCells(session, tableId, colId)
+  const numbers = texts.filter(({ cell }) => cell.trim() !== '' && !Number.isNaN(Number(cell)))
+  if (numbers.length > 0)
+    await applyOrFail(session, opIndex, 'modify_column', [writeAsIs(tableId, colId, numbers)])
+  return new Set(numbers.map(({ rowId }) => rowId))
+}
+
+/** Grist's answer to a type change does not say that it left text it cannot read as the new type. */
+async function keepUnreadText(
+  session: ApplySession,
+  step: AppliedStep,
+  sent: UserAction[],
+  numberRows: Set<number | undefined>
+): Promise<void> {
+  const [, tableId, colId, , type] = (sent.find(([name]) => name === 'ConvertFromColumn') ??
+    []) as string[]
+  if (!tableId || !colId || !type || type === 'Text' || type === 'Choice') return
+  const texts = await textCells(session, tableId, colId)
+  if (texts.length === 0) return
+  const numbers = texts.filter(({ rowId }) => numberRows.has(rowId))
+  if (numbers.length > 0)
+    await applyOrFail(session, step.opIndex, step.op, [writeAsIs(tableId, colId, numbers)])
+  const unread = `${texts.length} cell(s) hold text and no ${type} value`
+  step.summary += ` (${unread})`
+  session.unread.push(`Operation ${step.opIndex} (${step.op}): ${unread}.`)
 }
 
 async function applyBatch(
@@ -1958,6 +2088,8 @@ async function applyBatch(
   /** Parallel to the actions sent so far: the answer of the call each one rode, and its own value. */
   const answers: ApplyResult[] = []
   const retValues: unknown[] = []
+  const firstIndex = indexes[opIndexes[0] as number] as number
+  const numberRows = await storeNumberTexts(session, firstIndex, actions)
   while (answers.length < actions.length) {
     const from = answers.length
     const last = endsCall.indexOf(true, from)
@@ -1987,7 +2119,14 @@ async function applyBatch(
       const rets = retValues.filter((_, k) => opIndexes[k] === local)
       const sent = actions[opIndexes.indexOf(local)] as UserAction
       const solo = opIndexes.every((other) => other === local)
-      session.applied.push(describeOp(op, opIndex, sent, result, rets, solo))
+      const step = describeOp(op, opIndex, sent, result, rets, solo)
+      session.applied.push(step)
+      await keepUnreadText(
+        session,
+        step,
+        actions.filter((_, k) => opIndexes[k] === local),
+        numberRows
+      )
       // Display, rules, trigger and reverse wiring run AFTER the column exists — every one of
       // them needs an id the engine only hands out on the write.
       for (const w of columnWirings(op, rets)) {
@@ -2452,17 +2591,22 @@ async function runValidate(
       () => null,
       (err) => failureText(asOpFailure(err), session.walked)
     )
-    return { structuralError, formulas: await session.formulas.report(fork) }
+    return {
+      structuralError,
+      formulas: await session.formulas.report(fork),
+      unread: session.unread
+    }
   })
-  const { structuralError, formulas } = result
+  const { structuralError, formulas, unread } = result
   const { formulaErrors, formulaCheckIncomplete } = formulas
   const found = structuralError !== null || formulaErrors.length > 0
   const ok = !found && formulaCheckIncomplete === undefined
+  const notes = [...unread, ...(note ? [note] : [])].join(' ')
   return {
     success: true,
     mode: 'validate',
     docId,
-    validation: { ok, structuralError, ...formulas, ...(note ? { note } : {}) },
+    validation: { ok, structuralError, ...formulas, ...(notes ? { note: notes } : {}) },
     message: ok
       ? `Validation passed: ${operations.length} operation(s) applied cleanly on a fork; no structural or formula errors.`
       : (found

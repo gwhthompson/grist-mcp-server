@@ -297,7 +297,7 @@ describe('formatting merge at the tool level (the clobber fix)', () => {
     })
   }, 60_000)
 
-  test('a null deletes a key; a type change starts clean', async () => {
+  test('a null deletes a key; a type change keeps the rest', async () => {
     await apply([
       {
         op: 'modify_column',
@@ -321,13 +321,12 @@ describe('formatting merge at the tool level (the clobber fix)', () => {
         changes: { type: 'Choice', choices: ['A', 'B'] }
       }
     ])
-    expect(options(await column('Orders', 'Customer'))).toEqual({ choices: ['A', 'B'] })
+    expect(options(await column('Orders', 'Customer'))).toEqual({ wrap: true, choices: ['A', 'B'] })
   }, 60_000)
 
   test('a type change keeps the conditional STYLES aligned with the rules that survive it', async () => {
-    // The engine leaves a column's `rules` RefList in place across a type change; the styles live
-    // in widgetOptions.rulesOptions, which the clean-start reset used to drop — rules that kept
-    // evaluating and painted nothing, reported as success. Only rulesOptions crosses the reset.
+    // The engine leaves a column's `rules` RefList in place across a type change; without the styles
+    // in widgetOptions.rulesOptions they would evaluate and paint nothing.
     const added = await apply([
       {
         op: 'add_column',

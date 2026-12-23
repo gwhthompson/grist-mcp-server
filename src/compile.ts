@@ -86,8 +86,7 @@ export interface ColumnSpec {
   visibleCol?: string
   /**
    * On add: the column's whole widgetOptions. On modify: MERGED over the column's current options
-   * (a key set to null is deleted) — unless `type` changes to a different base type, which starts
-   * from the given options alone, as the Grist UI does.
+   * (a key set to null is deleted), also when `type` changes, as in Grist's interface.
    */
   widgetOptions?: Record<string, unknown>
   /** Conditional cell styles, the COMPLETE list. Wired by the orchestrator: AddEmptyRule needs the colRef. */
@@ -142,6 +141,9 @@ export interface ColumnInfo {
   /** A trigger formula that a change to an existing row recomputes (recalcWhen "manual", recalcDeps). */
   recomputes?: boolean
   recalcWhen?: number
+  colRef?: number
+  /** On a reference: the colRef of the column it shows. */
+  visibleCol?: number
 }
 /** colId → ColumnInfo, for one table. */
 export type TableColumns = ReadonlyMap<string, ColumnInfo>
@@ -370,10 +372,18 @@ function encodeDate(value: string, type: string): CellValue {
   const midnight = isoToEpochSeconds(value.slice(0, 10))
   if (baseType(type) === 'Date') return midnight
   if (UTC_TYPES.has(type) || ISO_RE.exec(value)?.[2] !== undefined) return seconds
-  // Only Grist can apply the column's zone, and it reads no fraction after the digits.
-  return EPOCH_DIGITS_RE.test(String(midnight)) && !value.includes('.')
-    ? `${midnight}T${value.slice(11) || '00:00'}`
-    : value
+  // Only Grist can apply the column's zone, and it reads ISO text day first in a YYYY-DD-MM column, unless
+  // the time has a fraction. It does not read a month's name on 1 January 1970, which cannot swap.
+  if (midnight === null || value.includes('.')) return value
+  const time = value.slice(11) || '00:00'
+  if (EPOCH_DIGITS_RE.test(String(midnight))) return `${midnight}T${time}`
+  if (value.slice(5, 7) === value.slice(8, 10)) return value
+  const day = new Date(midnight * 1000).toLocaleDateString('en-US', {
+    month: 'long',
+    day: 'numeric',
+    timeZone: 'UTC'
+  })
+  return `${day} ${value.slice(0, 4)} ${time}`
 }
 
 /** Wire-encode one natural value: a list takes the `["L", …]` form, a date the one `encodeDate` gives. */
@@ -747,6 +757,13 @@ function widgetOptionsJson(
         'Move it out: {colId:"Owner", type:"Ref:People", visibleCol:"Email"}.'
     )
   }
+  if ('rulesOptions' in given) {
+    throw new Error(
+      `Column "${colId}": rulesOptions is not a widgetOptions key you can set, because its styles have to ` +
+        "match the column's conditional rules one for one. Fix: set the rules and their styles together " +
+        'in the top-level "rules", e.g. rules:[{formula:"$Amount > 1000", style:{fillColor:"#FD8182"}}].'
+    )
+  }
   // Merge over the base (the column's current options on modify): a null deletes the key, which
   // is the only way to drop a setting without restating every other one.
   const options: Record<string, unknown> = { ...base }
@@ -886,21 +903,46 @@ function colInfo(
   if (spec.formula !== undefined) info.formula = spec.formula
   if (spec.isFormula !== undefined) info.isFormula = spec.isFormula
   else if (spec.formula) info.isFormula = !(current?.formula && current.isFormula === false)
-  // A change of base type (Numeric → Text) makes the stored options meaningless, so it starts
-  // clean — exactly what the Grist UI does. Same type (or no type) merges. The one key that
-  // survives the reset is rulesOptions: the conditional-formatting STYLES, index-aligned with the
-  // column's `rules` RefList, which the type change leaves in place. Dropping them leaves rules
-  // that evaluate and paint nothing (live-proven on 1.7.17).
-  const keepsType = spec.type === undefined || baseType(spec.type) === baseType(current?.type ?? '')
-  const stored = current ? parseWidgetOptions(current.widgetOptions) : {}
-  const base = keepsType
-    ? stored
-    : stored.rulesOptions !== undefined
-      ? { rulesOptions: stored.rulesOptions }
-      : {}
-  const options = widgetOptionsJson(spec.widgetOptions, spec.choices, colId, base)
+  const stored = parseWidgetOptions(current?.widgetOptions)
+  const kept =
+    current && convertsValues(current, info) ? keptOptions(current, info, schema) : stored
+  const options = widgetOptionsJson(spec.widgetOptions, spec.choices, colId, kept)
   if (options !== undefined) info.widgetOptions = options
+  else if (JSON.stringify(kept) !== JSON.stringify(stored))
+    info.widgetOptions = JSON.stringify(kept)
   return info
+}
+
+/**
+ * Whether Grist's interface would convert the column's values: those of a data column whose type or
+ * referenced table changes. ModifyColumn alone casts them in Python, which makes a list the text
+ * "('VIP', 'New')" and keeps a row id that names another row in the new table.
+ */
+function convertsValues(current: ColumnInfo, sent: Partial<ColumnInfo>): boolean {
+  const { type, isFormula } = { ...current, ...sent }
+  // Grist gives an untyped formula's values the new type itself, and storing them first makes them text.
+  const untyped = current.isFormula && current.type === 'Any'
+  if (isFormula || untyped || type === 'Any' || type === current.type) return false
+  return REF_TYPE_RE.test(type) || baseType(type) !== baseType(current.type)
+}
+
+/** The options a converted column starts from in Grist's interface (TypeConversion.ts). */
+function keptOptions(
+  current: ColumnInfo,
+  { type }: Partial<ColumnInfo>,
+  schema: DocSchema
+): Record<string, unknown> {
+  const own = parseWidgetOptions(current.widgetOptions)
+  const target = schema.get(REF_TYPE_RE.exec(current.type)?.[1] ?? '')
+  const shown = [...(target?.columns.values() ?? [])].find(
+    ({ colRef }) => colRef !== undefined && colRef === current.visibleCol
+  )
+  return {
+    ...own,
+    ...parseWidgetOptions(shown?.widgetOptions),
+    rulesOptions: own.rulesOptions,
+    ...(type === 'Bool' && { widget: undefined })
+  }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -950,31 +992,53 @@ function addedColInfo(c: ColumnSpec, schema: DocSchema, timezone: string): Recor
 
 /** Why a change between Date and DateTime is refused to a user who cannot read all of the table. */
 export const READS_WHOLE_COLUMN =
-  'A change to Date or DateTime has to read every cell of the column, because Grist can turn text in ' +
+  'A change between Date and DateTime has to read every cell of the column, because Grist can turn text in ' +
   'it into dates and the tool puts that text back. Fix: have a user who can read the whole table make ' +
   'the change, or change the rule.'
 
-/** A column the schema does not show may be a Date or a DateTime already, with cells to convert. */
-function assertNoHiddenDates(
-  op: Extract<Operation, { op: 'modify_column' }>,
-  current: ColumnInfo | undefined
-): void {
-  if (current || !DATE_TYPES.has(baseType(op.changes.type ?? ''))) return
-  throw new Error(
-    `Column "${op.tableId}.${op.colId}" does not exist (check the id), or access rules hide it from this API key's ` +
-      `user. ${READS_WHOLE_COLUMN}`
-  )
+/** Whether a change of type is between Date and DateTime, which keeps each cell of text as it is. */
+export function convertsDays(from: string, to: string): boolean {
+  return DATE_TYPES.has(baseType(from)) && DATE_TYPES.has(baseType(to))
 }
 
-/**
- * Between Date and DateTime, Grist's interface converts the values of a data column to the same day in
- * the column's zone. ModifyColumn alone keeps the number, which can be another day there.
- */
-function convertsDays(current: ColumnInfo, sent: Partial<ColumnInfo>): boolean {
-  const from = baseType(current.type)
-  const { type, isFormula } = { ...current, ...sent }
-  const to = baseType(type)
-  return from !== to && DATE_TYPES.has(from) && DATE_TYPES.has(to) && !isFormula
+/** The metadata of a summary table marks the columns it groups by as data, and only those. */
+function assertNotGrouped(schema: DocSchema, tableId: string, colId: string): void {
+  for (const [summaryId, { summaryOf, columns }] of schema) {
+    if (summaryOf !== tableId || columns.get(colId)?.isFormula !== false) continue
+    throw new Error(
+      `Column "${tableId}.${colId}" cannot become Attachments: the summary table "${summaryId}" groups by ` +
+        'it, Grist cannot group by an Attachments column, and the attempt would make it fail later ' +
+        'writes to the table. Fix: add a new Attachments column, or first remove the widgets that show ' +
+        'the summary.'
+    )
+  }
+}
+
+/** Grist's own conversion of the values, with the arguments its interface gives it. */
+function emitConversion(
+  { tableId, colId, changes: { visibleCol } }: Extract<Operation, { op: 'modify_column' }>,
+  { type = '', widgetOptions, ...settings }: Partial<ColumnInfo>,
+  current: ColumnInfo,
+  schema: DocSchema
+): UserAction[] {
+  const target = REF_TYPE_RE.exec(type)?.[1] ?? ''
+  const stored = REF_TYPE_RE.exec(current.type)?.[1] === target ? current.visibleCol : undefined
+  const shown = visibleCol ? schema.get(target)?.columns.get(visibleCol)?.colRef : stored
+  // Grist converts dates only when their type names its zone. No other type is sent back, because Grist may
+  // have typed an empty column since, from its first value.
+  const zoned = DATE_TYPES.has(baseType(current.type)) && {
+    type: UTC_TYPES.has(current.type) ? 'DateTime:UTC' : current.type
+  }
+  const options = widgetOptions ?? current.widgetOptions ?? ''
+  return [
+    ['ModifyColumn', tableId, colId, { ...settings, ...zoned }],
+    // A reference finds its row by the column it shows, or by row id (0).
+    ['ConvertFromColumn', tableId, colId, colId, type, options, shown ?? 0],
+    // Last, because Grist reads each value in the format the column has.
+    ...(widgetOptions === undefined
+      ? []
+      : [['ModifyColumn', tableId, colId, { widgetOptions }] as UserAction])
+  ]
 }
 
 function emitSchema(
@@ -1008,19 +1072,20 @@ function emitSchema(
             `"${op.changes.colId}" — use a rename_column op for that.`
         )
       }
-      assertNoHiddenDates(op, current)
+      if (!current) {
+        throw new Error(
+          `Column "${op.tableId}.${op.colId}" does not exist (check the id), or access rules hide it from this ` +
+            "API key's user, and a change to settings the tool cannot read could wipe them. Fix: correct " +
+            'the id, or have a user who can read the column make the change.'
+        )
+      }
       const info = colInfo(op.changes, op.colId, schema, timezone, current)
+      if (info.type === 'Attachments') assertNotGrouped(schema, op.tableId, op.colId)
       // A label change alone would also rename the column id to match it; this keeps the id.
       if (op.changes.label !== undefined) info.untieColIdFromLabel = true
-      if (!current || !convertsDays(current, info))
-        return [['ModifyColumn', op.tableId, op.colId, info]]
-      const zoned = UTC_TYPES.has(current.type) ? 'DateTime:UTC' : current.type
-      const options = info.widgetOptions ?? current.widgetOptions ?? ''
-      return [
-        // Grist converts the values of a data column whose type names its zone.
-        ['ModifyColumn', op.tableId, op.colId, { ...info, type: zoned }],
-        ['ConvertFromColumn', op.tableId, op.colId, op.colId, info.type, options, 0]
-      ]
+      return convertsValues(current, info)
+        ? emitConversion(op, info, current, schema)
+        : [['ModifyColumn', op.tableId, op.colId, info]]
     }
     case 'rename_column':
       return [['RenameColumn', op.tableId, op.colId, op.newColId]]
@@ -1271,24 +1336,34 @@ function assertColumnIdFree(
  * judged against, and merge over, what the engine will hold. Read off the wire form rather than the
  * op, so projection and emission can never disagree.
  */
-function projectEmitted(
-  schema: WorkingSchema,
-  op: SchemaOperation,
-  [action, convert]: UserAction[]
-): void {
+function projectEmitted(schema: WorkingSchema, op: SchemaOperation, actions: UserAction[]): void {
+  const [action] = actions
   const cols = schema.get(op.tableId)?.columns
   if (!action || !cols) return
   const store = (colId: string, sent: Partial<ColumnInfo>) => {
     const before = cols.get(colId)
     if (!before) return
-    const { type, isFormula, formula, widgetOptions, recomputes } = { ...before, ...sent }
-    cols.set(colId, { type, isFormula, formula, widgetOptions, recomputes })
+    const { type, isFormula, formula, widgetOptions, recomputes, colRef, visibleCol } = {
+      ...before,
+      ...sent
+    }
+    cols.set(colId, {
+      type,
+      isFormula,
+      formula,
+      widgetOptions,
+      recomputes,
+      colRef,
+      visibleCol
+    })
   }
   if (op.op === 'add_table') {
     for (const c of action[2] as Array<Partial<ColumnInfo> & { id: string }>) store(c.id, c)
   } else if (op.op === 'add_column' || op.op === 'modify_column') {
-    store(action[2] as string, action[3] as Partial<ColumnInfo>)
-    if (convert) store(action[2] as string, { type: convert[4] as string })
+    for (const [name, , colId, sent, type, , visibleCol] of actions) {
+      const converted = { type, visibleCol } as Partial<ColumnInfo>
+      store(colId as string, name === 'ConvertFromColumn' ? converted : (sent as object))
+    }
   }
 }
 
@@ -1439,7 +1514,10 @@ export function compileOps(ops: Operation[], schema: DocSchema, timezone: string
     }
     current.actions.push(...actions)
     current.opIndexes.push(...actions.map(() => index))
-    current.endsCall.push(...actions.map((action) => hasToEndCall(action, working)))
+    // A conversion ends its call too: a later action there would run the column's own trigger over it.
+    current.endsCall.push(
+      ...actions.map((action) => action[0] === 'ConvertFromColumn' || hasToEndCall(action, working))
+    )
     if (converts) current = undefined
   }
   return batches

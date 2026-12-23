@@ -93,16 +93,19 @@ describe('what Grist stores for the forms a date is sent in', () => {
     return cells(tableId, columns)
   }
 
-  test('9 or 10 digits and a time are that day and time in the column’s zone, on every format', async () => {
+  test('9 or 10 digits, or the name of the month, and a time are that day and time in the column’s zone, on every format', async () => {
     const expected = {
       '1769904000T09:30': '2026-02-01T08:30Z',
       '1783296000T09:30:15': '2026-07-06T07:30:15Z',
       '1738368000T00:00': '2025-01-31T23:00Z',
       '100051200T09:30': '1973-03-04T08:30Z',
-      '9999936000T24:00': '2286-11-20T23:00Z'
+      '9999936000T24:00': '2286-11-20T23:00Z',
+      'February 1 1960 09:30': '1960-02-01T08:30Z',
+      'June 5 1940 00:00': '1940-06-04T23:00Z',
+      'December 1 2286 24:00': '2286-12-01T23:00Z'
     }
     const zoned = COLUMNS.filter(({ type }) => type === 'Paris')
-    expect(await send('Digits', zoned, Object.keys(expected))).toEqual(
+    expect(await send('Forms', zoned, Object.keys(expected))).toEqual(
       Object.values(expected).map((moment) =>
         Object.fromEntries(zoned.map(({ id }) => [id, epoch(moment)]))
       )
@@ -132,6 +135,8 @@ describe('an ISO date is stored as that date on every format', () => {
       '2026-02-01T08:30:00.250Z'
     ],
     '1970-01-01T09:30': ['1970-01-01', '1970-01-01T09:30Z', '1970-01-01T08:30Z'],
+    '1960-02-01': ['1960-02-01', '1960-02-01T00:00Z', '1960-01-31T23:00Z'],
+    '2300-07-08T09:30': ['2300-07-08', '2300-07-08T09:30Z', '2300-07-08T08:30Z'],
     // Paris skips the first of these times and has the second twice.
     '2026-03-29T02:30': ['2026-03-29', '2026-03-29T02:30Z', '2026-03-29T01:30Z'],
     '2026-10-25T02:30': ['2026-10-25', '2026-10-25T02:30Z', '2026-10-25T00:30Z']
@@ -412,7 +417,9 @@ describe('a column changed between Date and DateTime keeps its day', () => {
       expect(await at()).toEqual(before)
 
       const { applied, formulaErrors, undoToken } = await apply(operations)
-      expect(applied?.[0]?.summary).toBe(`Modified column ${tableId}.At`)
+      expect(applied?.[0]?.summary).toBe(
+        `Modified column ${tableId}.At (1 cell(s) hold text and no ${stored} value)`
+      )
       expect(applied?.[1]?.matched).toBe(1)
       expect(formulaErrors).toEqual([])
       expect(await at()).toEqual([converted, null, 'soon'])
@@ -474,7 +481,10 @@ describe('a column changed between Date and DateTime keeps its day', () => {
       const { validation } = await runApplySpec(env, { docId, operations, mode: 'validate' })
       expect(validation).toMatchObject({ ok: true, formulaErrors: [] })
       const { applied, formulaErrors, undoToken } = await apply(operations)
-      expect(applied?.map(({ summary }) => summary)).toEqual([`Modified column ${tableId}.At`])
+      expect(applied).toHaveLength(1)
+      expect(applied?.[0]?.summary).toStartWith(
+        `Modified column ${tableId}.At (14 cell(s) hold text and no Date`
+      )
       expect(formulaErrors).toEqual([])
       expect(await typedColumn('At', tableId)).toEqual([date, null, ...NOT_DATES])
       await undo(undoToken)
@@ -790,7 +800,7 @@ describe('a column changed between Date and DateTime keeps its day', () => {
     expect(calls).toEqual([
       ['ModifyColumn', 'ModifyColumn', 'ModifyColumn'],
       ['BulkAddOrUpdateRecord'],
-      ['ModifyColumn', 'ConvertFromColumn', 'ApplyDocActions']
+      ['ApplyDocActions', 'ModifyColumn', 'ConvertFromColumn', 'ApplyDocActions']
     ])
     const [first = 0, ...others] = report.undoToken?.actionNums ?? []
     expect(others).toEqual([first + 1])
@@ -831,6 +841,7 @@ describe('a column changed between Date and DateTime keeps its day', () => {
     const { calls, note } = await stoppedAt('applyUserActions', 2)
     expect(calls[0]).toEqual([check])
     expect((calls[1]?.[0] as unknown[][]).map(([name]) => name)).toEqual([
+      'ApplyDocActions',
       'ModifyColumn',
       'ConvertFromColumn',
       'ApplyDocActions'
@@ -845,7 +856,7 @@ describe('a column changed between Date and DateTime keeps its day', () => {
       `Access rules can hide part of table "${tableId}" from this API key's user, and Grist does not say which part.`
     const CHECK = [['BulkAddOrUpdateRecord']]
     const why =
-      ' A change to Date or DateTime has to read every cell of the column, because Grist can turn text ' +
+      ' A change between Date and DateTime has to read every cell of the column, because Grist can turn text ' +
       'in it into dates and the tool puts that text back. Fix: have a user who can read the whole table ' +
       'make the change, or change the rule. nothing to undo.'
     const REFUSED: Record<string, [string, string, string, string, string[][]]> = {
@@ -858,7 +869,7 @@ describe('a column changed between Date and DateTime keeps its day', () => {
         'Day',
         EDITOR,
         '-R',
-        `Column "Column.Day" does not exist (check the id), or access rules hide it from this API key's user.${why}`,
+        'Column "Column.Day" does not exist (check the id), or access rules hide it from this API key\'s user',
         []
       ],
       // Any other answer to the check stops the change in Grist's own words.

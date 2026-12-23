@@ -12,7 +12,7 @@ bun run package [target]   # Binaries + .mcpb per platform → release/ (scripts
 bun run grist              # Docker management (see below)
 ```
 
-**Bun-only.** Bun ≥1.3 is the runtime for dev, tests, scripts AND the product: `dist/bin.js` (from `src/bin.ts`) carries a `bun` shebang and refuses to run under Node with an explanation. Distribution is `bunx grist-mcp-server` (npm) or a `bun build --compile` binary wrapped in a per-platform `.mcpb` (Claude Desktop). `bun.lock` is the only lockfile.
+**Bun-only.** Bun ≥1.3 is the runtime for dev, tests, scripts AND the product: `dist/bin.js` (from `src/bin.ts`) carries a `bun` shebang and refuses to run under Node with an explanation. Building the macOS arm64 binary needs Bun 1.4.1 or newer, because older versions write an invalid signature into it. Distribution is `bunx grist-mcp-server` (npm) or a `bun build --compile` binary wrapped in a per-platform `.mcpb` (Claude Desktop). `bun.lock` is the only lockfile.
 
 **MCP SDK v2** (`@modelcontextprotocol/server`, `@modelcontextprotocol/client` for tests). `serveStdio(createServer)` is the entry and serves both protocol eras (2025 `initialize`, 2026-07-28 `server/discover`) from the one factory. Tool handlers get `(params, ctx)`; `ctx.mcpReq.signal` is the cancellation signal.
 
@@ -61,7 +61,7 @@ management, no teardown). Tests require `dangerouslyDisableSandbox: true` in Bas
 - `tests/mcp-surface.test.ts` - the advertised MCP surface over the in-memory transport (no Docker)
 - `scripts/package.ts` - release packaging (compile per target + mcpb pack)
 - `.claude/research/v6-plan-approved.md` + `v6-probe-results.md` - architecture plan + live wire-fact locks
-- Grist API reference: Invoke `grist-reference` skill
+- Grist behaviour and how to read its source: Invoke `grist-reference` skill
 
 ---
 
@@ -84,8 +84,9 @@ text, turns a throw into an `isError` result prefixed by the tool name, and atta
 reads it: an apply the client stops waiting for stops before its next write and is rolled back on
 its still-open socket. Validate and undo mode and `grist_create_document` run to completion. `call()` writes the
 recovery facts of an undelivered report (`RECOVERY_KEYS`), or the error, to stderr; for validate mode,
-which commits nothing, only an error. No write has a timeout, so one hung on an unresponsive
-Grist holds the process until a second SIGTERM or a SIGKILL, and either kills a write part-way.
+which commits nothing, only an error. An apply or an undo has no timeout, so one hung on an unresponsive
+Grist holds the process until a second SIGTERM or a SIGKILL, and either kills a write part-way;
+`grist_create_document` times out after 30 seconds, and the document may exist.
 The undo token is single-use and must be exactly one bundle. `runUndo` checks both in the
 document's last 100 actions and refuses when the token's newest action is older than those or
 access rules hide the history. Not caught: a token cut or merged at a point older than the window
@@ -101,6 +102,18 @@ directly; only index.ts speaks MCP. WS is THE doc lane (one socket per tool call
 fork DELETE). Every engine write in apply-spec goes through the session recorder —
 `lint:apply` enforces this.
 
+A record action on an ordinary table ends its engine call in a document with a recalculating trigger column, because Grist
+keeps a value given to one only until the call's next action and, after a refusal, recalculates the rows
+the call had reached; and in any document when it adds rows to a table with a trigger formula, which
+Grist, after a refusal, would run later on the next rows with the same ids. A type conversion, and a removal whose undo would
+run a trigger formula, have a call of their own because the tool reads the cells first; consecutive
+writes to on-demand tables share calls as far as they can, because Grist undoes several such calls in
+the wrong order, and no other write joins them, because Grist can fail a call that holds both.
+Each call is one action in the document's history, and one token covers them all. The recorder refuses
+a spec's 1,001st write, and the spec is rolled back, because Grist can drop all but a document's last
+1,000 actions. An apply is sent once more when Grist fails it with "no active bundle" and the `openDoc`
+log shows that it was not stored; an undo is never sent again.
+
 Apply and validate run one walk, `runSpec`, so what one refuses the other refuses, but for whether
 the caller may make the change: they own the fork, so a viewer, or an editor a rule blocks,
 can get `ok: true` and be refused by apply. `runApply` wraps it in the undo bundle and the rollback; `runValidate`
@@ -109,7 +122,7 @@ runs it on a throwaway fork (`onFork`) with neither. The recorder hands every wr
 error and reads back only the columns whose formula it changed. Grist can store a write
 and send `{ error }` in place of its changes, so a missing `changes` never means a failed write, only an
 incomplete check.
-Validate with no operations reads every table into the same check. A check that could not see everything sets
+Validate with no operations reads every table but the on-demand ones into the same check. A check that could not see everything sets
 `formulaCheckIncomplete`, and then validate is never `ok`.
 
 **Tool naming:** `grist_{verb}_{noun}`
@@ -220,5 +233,5 @@ Include: what failed, why, and how to fix it.
 ## Documentation
 
 - Tool descriptions: the schema `.describe()` texts + `*_TOOL` metadata in each tool file
-- API quirks: Invoke `grist-reference` skill (see references/grist-api-behavior.md)
+- Grist behaviour that its own docs leave out: Invoke `grist-reference` skill
 - Build generates manifest.json and README tools table from the tool files (scripts/generate.mjs)

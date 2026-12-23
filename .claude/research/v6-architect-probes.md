@@ -67,8 +67,8 @@ are why the child-side reference must stay the default; `linkVia` names a column
 - Chart: parentKey `chart`, `chartType` ∈ bar | pie | donut | area | line | scatter |
   kaplan_meier, `options` JSON keys: multiseries, isXAxisUndefined, stacked, orientation (v|h),
   invertYAxis, logYAxis, donutHoleSize, showTotal, textSize, lineConnectGaps, lineMarkers,
-  errorBars ("" | symmetric | separate). Field 0 = X axis (unless isXAxisUndefined), field 1 =
-  series splitter under multiseries, the rest = series.
+  errorBars ("" | symmetric | separate). Field 0 = X axis (unless isXAxisUndefined); under
+  multiseries field 0 splits the series and field 1 = X axis; the rest = series.
 - Custom: parentKey `custom`, `options.customView` = JSON string
   `{mode:"url", url, access: none|"read table"|full, widgetId:"", pluginId:"", sectionId:""}`.
 - Page order: `_grist_Pages.pagePos` (float PositionNumber); a value between neighbours moves it.

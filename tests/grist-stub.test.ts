@@ -3,23 +3,27 @@
  * canned statuses and bodies, with the real server driven in-process over the
  * in-memory transport. Covers the status hints the MCP layer adds, the REST
  * error path, the document tool's non-404 rethrow, the SQL lane's non-JSON
- * refusal, the typed-cell decoder's unknown-tag passthrough, and the WS lane's
- * cleanup after a clientConnect timeout — none of which a healthy Docker Grist
- * can be made to produce. No Docker.
+ * refusal, the typed-cell decoder's unknown-tag passthrough, a redirect, and the
+ * WS lane's cleanup after a clientConnect timeout, none of which a healthy
+ * Docker Grist can be made to produce. No Docker.
  */
 
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { Client, InMemoryTransport } from '@modelcontextprotocol/client'
 import { getEnv } from '../src/env.js'
 import { createServer } from '../src/index.js'
+import { runQuery } from '../src/tools/query.js'
 import { WsConnection } from '../src/ws.js'
 
 /** Per-path canned answers; a test sets what it needs. */
 const NO_ORG_IN_URL = { status: 400, body: '{"error":"No organization chosen"}' }
-const answers = new Map<string, { status: number; body: string; contentType?: string }>([
-  ['/orgs/current', NO_ORG_IN_URL]
-])
-/** The stub accepts WS upgrades but never sends clientConnect; this fires when a client closes. */
+const answers = new Map<
+  string,
+  { status: number; body: string; contentType?: string; location?: string }
+>([['/orgs/current', NO_ORG_IN_URL]])
+/** The stub accepts WS upgrades, and is silent on them unless a test opens documents. */
+let opensDocuments = false
+/** Fires when a client closes its socket. */
 let onWsClose = (): void => {}
 
 let stub: ReturnType<typeof Bun.serve>
@@ -35,12 +39,19 @@ beforeAll(async () => {
       const hit = answers.get(path) ?? { status: 599, body: `no stub for ${path}` }
       return new Response(hit.body, {
         status: hit.status,
-        headers: { 'content-type': hit.contentType ?? 'application/json' }
+        headers: {
+          'content-type': hit.contentType ?? 'application/json',
+          ...(hit.location === undefined ? {} : { location: hit.location })
+        }
       })
     },
     websocket: {
-      message() {
-        // silent: the handshake never completes
+      open(ws) {
+        if (opensDocuments) ws.send(JSON.stringify({ type: 'clientConnect' }))
+      },
+      message(ws, frame) {
+        const { reqId } = JSON.parse(String(frame)) as { reqId: number }
+        ws.send(JSON.stringify({ reqId, data: { docFD: 0 } }))
       },
       close() {
         onWsClose()
@@ -126,6 +137,51 @@ describe('HTTP status hints (index.ts describeError)', () => {
   })
 })
 
+describe('a redirect is refused, because following one loses the API key or the body', () => {
+  test.each([
+    301, 302, 303, 307, 308
+  ])('%i to another server names it, and nothing is sent there', async (status) => {
+    let reached = 0
+    const elsewhere = Bun.serve({
+      port: 0,
+      fetch: () => {
+        reached++
+        return Response.json([])
+      }
+    })
+    const target = `http://127.0.0.1:${elsewhere.port}`
+    answers.set('/orgs/current', { status, body: '', location: `${target}/api/orgs/current` })
+    const t = await text('grist_get_workspaces', {})
+    answers.set('/orgs/current', NO_ORG_IN_URL)
+    elsewhere.stop(true)
+    expect(t).toBe(
+      `grist_get_workspaces failed: GET http://127.0.0.1:${stub.port}/api/orgs/current is redirected ` +
+        `(${status}) to ${target}/api/orgs/current. A redirect is not followed, because it can lose ` +
+        `the API key or the request body. Set GRIST_URL to ${target}.`
+    )
+    expect(reached).toBe(0)
+  })
+
+  test('a relative Location is read against the request; one that is not the API path names no address', async () => {
+    const path = `/docs/${DOC}/tables/T/records/list`
+    answers.set(path, { status: 302, body: '', location: `/grist/api${path}` })
+    expect(await text('grist_query', { docId: DOC, tableId: 'T' })).toContain(
+      `Set GRIST_URL to http://127.0.0.1:${stub.port}/grist.`
+    )
+    for (const target of [
+      'https://sso.example.com/login',
+      `https://sso.example.com/login?next=/api${path}`,
+      `https://grist.example.com/#/api${path}`
+    ]) {
+      answers.set(path, { status: 302, body: '', location: target })
+      expect(await text('grist_query', { docId: DOC, tableId: 'T' })).toContain(
+        `to ${target}. A redirect is not followed, because it can lose the API key or the request body. ` +
+          'Set GRIST_URL to an address where the Grist API answers without a redirect.'
+      )
+    }
+  })
+})
+
 describe('get_workspaces lists the orgs whose documents open at GRIST_URL', () => {
   const orgsOf = async () => {
     const result = await client.callTool({ name: 'grist_get_workspaces', arguments: {} })
@@ -153,6 +209,27 @@ describe('get_workspaces lists the orgs whose documents open at GRIST_URL', () =
     answers.set('/orgs/current', NO_ORG_IN_URL)
   })
 
+  test('"No documents" is said of the whole list, not of a page whose documents are on the next one', async () => {
+    answers.set('/orgs', { status: 200, body: '[{"id":4,"name":"Paged"}]' })
+    const [empty, stocked] = ['[]', `[{"id":"${DOC}","name":"Crm"}]`].map(
+      (docs, id) => `{"id":${id},"name":"W","access":"owners","docs":${docs}}`
+    )
+    const stepsOf = async (workspaces: string) => {
+      answers.set('/orgs/4/workspaces', { status: 200, body: workspaces })
+      const result = await client.callTool({
+        name: 'grist_get_workspaces',
+        arguments: { limit: 1 }
+      })
+      return (result.structuredContent as { nextSteps: string[] }).nextSteps
+    }
+    const nextPage = 'Use offset=1 to get more workspaces'
+    expect(await stepsOf(`[${empty},${stocked}]`)).toEqual([nextPage])
+    expect(await stepsOf(`[${empty},${empty}]`)).toEqual([
+      'No documents in these workspaces yet: use grist_create_document to create one',
+      nextPage
+    ])
+  })
+
   test('an org the server does not have names the URL; any other failure is reported, not read as "no org"', async () => {
     answers.set('/orgs/current', { status: 404, body: '{"error":"organization not found"}' })
     expect(await text('grist_get_workspaces', {})).toContain(
@@ -174,9 +251,25 @@ describe('tool-specific error paths', () => {
     expect(t).toContain('The Grist server failed')
   })
 
+  test('sql lane: rows from a document it could not wait for come with a note that says so', async () => {
+    const records = [{ fields: { N: 7 } }]
+    const noSockets = Bun.serve({ port: 0, fetch: () => Response.json({ records }) })
+    const env = { baseUrl: `http://127.0.0.1:${noSockets.port}`, apiKey: 'x' }
+    const report = await runQuery(env, { docId: DOC, sql: 'select N from T' })
+    noSockets.stop(true)
+    expect(report.records).toEqual([{ N: 7 }])
+    expect(report.note).toBe(
+      'The document could not be opened over a WebSocket, so this read did not wait for it to finish ' +
+        'opening. If nobody had it open, NOW() and TODAY() may show their last values: run the ' +
+        'statement again a moment later for current ones.'
+    )
+  })
+
   test('sql lane: a 400 whose body is not JSON is surfaced as-is, not read as a refusal', async () => {
     answers.set(`/docs/${DOC}/sql`, { status: 400, body: '<html>bad gateway</html>' })
+    opensDocuments = true
     const t = await text('grist_query', { docId: DOC, sql: 'select 1' })
+    opensDocuments = false
     expect(t).toContain('→ 400')
     expect(t).not.toContain('ONE SELECT')
   })
@@ -221,6 +314,21 @@ describe('env + transport edges (pure)', () => {
     await expect(
       WsConnection.connect({ baseUrl: 'http://127.0.0.1:1', apiKey: 'x' })
     ).rejects.toThrow(/WS connection error/)
+  }, 20_000)
+
+  test('ws: a server that redirects says a WebSocket follows none', async () => {
+    const redirecting = Bun.serve({
+      port: 0,
+      fetch: () => Response.redirect('https://grist.example.com/', 301)
+    })
+    const baseUrl = `http://127.0.0.1:${redirecting.port}`
+    const refusal = await WsConnection.connect({ baseUrl, apiKey: 'x' }).catch(String)
+    redirecting.stop(true)
+    expect(refusal).toEndWith(
+      'Expected 101 status code. Check that GRIST_URL is the address Grist itself answers at and that any ' +
+        'proxy in front of it passes WebSockets. A WebSocket does not follow a redirect, such as from ' +
+        'http:// to https://.'
+    )
   }, 20_000)
 
   test('ws: a clientConnect timeout closes the socket and stops listening to its signal', async () => {

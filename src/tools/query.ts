@@ -13,6 +13,7 @@ import { z } from 'zod'
 import { EMPTY_LIST, isoToEpochSeconds, listMemberSql, wholeListSql } from '../compile.js'
 import type { GristEnv } from '../env.js'
 import { RestError, rest } from '../rest.js'
+import { withDoc } from '../ws.js'
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Input schema. scripts/lint-strict-mode-schemas.ts allows no top-level union and
@@ -39,9 +40,9 @@ const WHERE_EXCEPTIONS =
   'A value a read shows may still not find its cell, which can store something else: a Date with a ' +
   'time, NaN or infinity (shown as null), a ChoiceList left empty by a formula, a change of type or ' +
   'the text "[]", a time finer than a millisecond (NOW() gives one; the read cuts it), an error, or a ' +
-  'record, date or list a formula returns in a column of type Any. In an on-demand table null finds ' +
-  'nothing. So update_where and delete_where refuse any filter but `id` on a column of type Any, ' +
-  'plain text and numbers included, and in an on-demand table.'
+  'record, date, list or other Python object a formula returns in a column of type Any. In an ' +
+  'on-demand table null finds nothing. So update_where and delete_where refuse any filter but `id` ' +
+  'on a column of type Any, plain text and numbers included, and in an on-demand table.'
 
 const LOCAL_TIME =
   'A date or time without Z or an offset is UTC to a filter on a DateTime column, though a write takes ' +
@@ -178,24 +179,40 @@ interface TypedRecord {
   fields: Record<string, unknown>
 }
 
-/** Decode one typed cell. The other GristData.ts tags (l/O/P/U/V/C) never reach this endpoint. */
+/** The ISO form of epoch seconds in the years 0000 to 9999, the ones a write reads back; null outside them. */
+const isoTime = (seconds: unknown): string | null =>
+  typeof seconds === 'number' && seconds >= -62167219200 && seconds < 253402300800
+    ? new Date(seconds * 1000).toISOString()
+    : null
+
+const INTEGER = /^-?\d+$/
+const integerOrText = (text: string): number | string =>
+  INTEGER.test(text) && Number.isSafeInteger(Number(text)) ? Number(text) : text
+
+/** Decode one typed cell, and the values inside a list or dict; an unknown tag passes through. */
 function decodeTypedCell(value: unknown): unknown {
   if (!Array.isArray(value) || value.length === 0) return value
   const [tag, ...args] = value
   switch (tag) {
-    case 'L': // list: ChoiceList / Attachments
-      return args
+    case 'L': // list: ChoiceList, or a list in a column of type Any
+      return args.map(decodeTypedCell)
+    case 'O': // dict: ["O", {key: value}]
+      return Object.fromEntries(
+        Object.entries(args[0] ?? {}).map(([key, item]) => [key, decodeTypedCell(item)])
+      )
+    case 'U': // text for a value Grist cannot send: an integer over 32 bits, a Decimal
+      return integerOrText(args[0])
+    case 'C': // hidden by access rules: ["C"], which as a value would be the list ["C"]
+      return { error: 'Censored', message: 'Access rules hide this cell from you.' }
     case 'd': // Date: ["d", epochSeconds]
-      return typeof args[0] === 'number'
-        ? new Date(args[0] * 1000).toISOString().slice(0, 10)
-        : value
+      return isoTime(args[0])?.slice(0, 10) ?? args[0]
     case 'D': // DateTime: ["D", epochSeconds, timezone]
-      return typeof args[0] === 'number' ? new Date(args[0] * 1000).toISOString() : value
+      return isoTime(args[0]) ?? args[0]
     case 'R': // Reference: ["R", tableId, rowId] — 0 means "not set"
       return typeof args[1] === 'number' ? args[1] : value
     case 'r': // ReferenceList: ["r", tableId, rowIds]
       return Array.isArray(args[1]) ? args[1] : value
-    case 'E': // formula error: ["E", name, message?] — an object, so it cannot read as data
+    case 'E': // formula error: ["E", name, message?]
       return {
         error: String(args[0] ?? 'Error'),
         ...(typeof args[1] === 'string' ? { message: args[1] } : {})
@@ -226,10 +243,21 @@ function engineRefusal(err: unknown): string {
   }
 }
 
+/** Grist reads "Amount desc" as "Amount" and sorts up, so any other form is refused before it is sent. */
+const SORT_KEY =
+  /^-?\w+(?::(?:emptyLast|naturalSort|orderByChoice)(?:;(?:emptyLast|naturalSort|orderByChoice))*)?$/
 const SORT_REFUSAL = /^(?:unknown key|invalid column id) (.*)/s
 /** Python's repr of the key: a key holding both kinds of quote comes with backslashes. */
 const WHERE_REFUSAL = /\[Sandbox\] KeyError (['"])(.*)\1$/s
 const BACKSLASH_ESCAPE = /\\(.)/gs
+
+const badSortKey = (key: string, tableId: string) =>
+  new Error(
+    `"sort" names ${JSON.stringify(key)}, which ${tableId} does not have. Sort by column ids ` +
+      '(case-sensitive), each optionally prefixed with "-" for descending and followed by ' +
+      '":emptyLast", ":naturalSort" or ":orderByChoice", several joined by ";", e.g. ["-Amount", ' +
+      '"Name:emptyLast;naturalSort"]; list them with grist_get_schema.'
+  )
 
 async function runRecordsLane(
   env: GristEnv,
@@ -244,14 +272,19 @@ async function runRecordsLane(
     Object.entries(where).map(([colId, value]) => [colId, [value].flat().flatMap(storedForms)])
   )
 
+  // Grist reads "A,B" as "A" and drops the rest without an error.
+  const sortKeys = sort.flatMap((key) => key.split(','))
+  const unreadable = sortKeys.find((key) => !SORT_KEY.test(key))
+  if (unreadable !== undefined) throw badSortKey(unreadable, tableId)
+
   const response = await rest<{ records: TypedRecord[] }>(
     env,
     'POST',
     `/docs/${docId}/tables/${tableId}/records/list`,
     {
       filter,
-      // Grist reads "A,B" as "A" and drops the rest without an error, and sorts [] by manualSort.
-      ...(sort.length > 0 ? { sort: sort.flatMap((key) => key.split(',')) } : {}),
+      // Grist sorts [] by manualSort.
+      ...(sortKeys.length > 0 ? { sort: sortKeys } : {}),
       // The endpoint has no offset; the one row past the page says whether more exist.
       limit: safeOffset + cappedLimit + 1,
       hidden: columns.length > 0,
@@ -260,12 +293,7 @@ async function runRecordsLane(
   ).catch(async (err: unknown) => {
     const refusal = engineRefusal(err)
     const sortKey = SORT_REFUSAL.exec(refusal)?.[1]
-    if (sortKey !== undefined)
-      throw new Error(
-        `"sort" names ${JSON.stringify(sortKey)}, which ${tableId} does not have. Sort by column ids ` +
-          '(case-sensitive), each optionally prefixed with "-" for descending, e.g. ["-Amount", ' +
-          '"Name"]; list them with grist_get_schema.'
-      )
+    if (sortKey !== undefined) throw badSortKey(sortKey, tableId)
     const whereKey = WHERE_REFUSAL.exec(refusal)?.[2]?.replace(BACKSLASH_ESCAPE, '$1')
     if (whereKey === undefined || !Object.hasOwn(where, whereKey)) throw err
     const columnList = tableId.startsWith('_grist_')
@@ -388,6 +416,12 @@ async function runSqlLane(
   sqlArgs: unknown[] | undefined
 ): Promise<QueryOutput> {
   const statement = sql.trim()
+  // /sql reads a document that is still opening, where NOW() and TODAY() hold their last values. This is
+  // the one request that waits for it for everyone who may run SQL: a records read of a metatable does not.
+  const waited = await withDoc(env, docId, (doc) => doc.fetchPythonCode()).then(
+    () => true,
+    () => false
+  )
   // Grist runs `select * from (…)`: a final ";" breaks it, and the newline ends a closing `--` comment.
   const response = await rest<{ records: Array<{ fields: Record<string, unknown> }> }>(
     env,
@@ -411,6 +445,14 @@ async function runSqlLane(
     records,
     rowCount: records.length,
     hasMore,
+    ...(waited
+      ? {}
+      : {
+          note:
+            'The document could not be opened over a WebSocket, so this read did not wait for it to finish ' +
+            'opening. If nobody had it open, NOW() and TODAY() may show their last values: run the ' +
+            'statement again a moment later for current ones.'
+        }),
     message:
       `Returned ${records.length} row(s) from SQL over ${docId}` +
       (hasMore ? ` (truncated at ${MAX_LIMIT}; add LIMIT/OFFSET to page)` : '')

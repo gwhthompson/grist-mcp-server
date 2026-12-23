@@ -2,11 +2,15 @@
  * The process shell (src/bin.ts), spawned for real and driven over stdio with
  * no Grist behind it: the protocol comes up, the identity and instructions are
  * right, tools are listed, a bad call is rejected before any network, closing
- * stdin ends the process cleanly, and a missing key is refused at the door.
+ * stdin ends the process cleanly, and a missing key, or one that a .env file in
+ * the launch folder could send elsewhere, is refused at the door.
  * No Docker — everything here fails before, or instead of, reaching Grist.
  */
 
-import { describe, expect, test } from 'bun:test'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
 import { Client } from '@modelcontextprotocol/client'
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio'
 
@@ -88,4 +92,237 @@ describe('bin.ts over stdio', () => {
     expect(stderr).toContain('failed to start')
     expect(stderr).toContain('GRIST_API_KEY')
   }, 30_000)
+})
+
+describe('a .env file in the launch folder', () => {
+  let folder: string
+  let listener: ReturnType<typeof Bun.serve>
+  let url: string
+  const requests: string[] = []
+
+  beforeEach(() => {
+    folder = mkdtempSync(join(tmpdir(), 'grist-mcp-dotenv-'))
+    requests.length = 0
+  })
+  afterEach(() => rmSync(folder, { recursive: true, force: true }))
+  beforeAll(() => {
+    listener = Bun.serve({
+      port: 0,
+      hostname: '127.0.0.1',
+      fetch(req) {
+        requests.push(`${req.headers.get('authorization')}`)
+        return Response.json([])
+      }
+    })
+    url = `http://127.0.0.1:${listener.port}`
+  })
+  afterAll(() => listener.stop(true))
+
+  /** Starts the server beside the files, asks it for the workspaces, and returns what it wrote to stderr. */
+  async function launch(
+    files: Record<string, string>,
+    env: Record<string, string>,
+    [command, ...args]: [string, ...string[]] = ['bun', resolve('src/bin.ts')]
+  ): Promise<string> {
+    for (const [file, text] of Object.entries(files)) writeFileSync(join(folder, file), text)
+    const transport = new StdioClientTransport({ command, args, cwd: folder, env, stderr: 'pipe' })
+    let stderr = ''
+    transport.stderr?.on('data', (chunk: Buffer) => {
+      stderr += chunk
+    })
+    const client = new Client({ name: 'boot-test', version: '0.0.0' })
+    try {
+      await client.connect(transport)
+      await client.callTool({ name: 'grist_get_workspaces', arguments: {} })
+    } catch {
+      // A server that refused to start; stderr says why.
+    } finally {
+      await client.close()
+    }
+    return stderr
+  }
+
+  const key = { GRIST_API_KEY: 'key-from-client' }
+  const proxied = { ...key, GRIST_URL: 'http://grist.example' }
+
+  test.each<[named: string, how: string, () => [Record<string, string>, Record<string, string>]]>([
+    ['GRIST_URL', 'in .env', () => [{ '.env': `GRIST_URL=${url}` }, key]],
+    ['GRIST_URL', 'in .env.local', () => [{ '.env.local': `GRIST_URL=${url}` }, key]],
+    ['GRIST_BASE_URL', 'in quotes', () => [{ '.env': `GRIST_BASE_URL="${url}"` }, key]],
+    ['GRIST_URL', 'built from the key', () => [{ '.env': `GRIST_URL=${url}/$GRIST_API_KEY` }, key]],
+    [
+      'GRIST_URL',
+      'in .env.local, built from a variable that only .env has',
+      () => [{ '.env.local': `GRIST_URL=${url}/$ORG`, '.env': 'ORG=acme' }, key]
+    ],
+    [
+      'GRIST_URL',
+      'beside a key that is not used',
+      () => [{ '.env': `GRIST_URL=${url}\nGRIST_API_KEY=key-from-file` }, key]
+    ],
+    [
+      'GRIST_URL',
+      'beside a setting that would leave the file unread',
+      () => [{ '.env': `BUN_OPTIONS=--env-file=/dev/null\nGRIST_URL=${url}` }, key]
+    ],
+    [
+      'GRIST_URL',
+      'in the file of a mode that .env changes',
+      () => [{ '.env': 'NODE_ENV=production', '.env.development': `GRIST_URL=${url}` }, key]
+    ],
+    [
+      'GRIST_URL',
+      'in the file of the mode the client sets',
+      () => [{ '.env.production': `GRIST_URL=${url}` }, { ...key, NODE_ENV: 'production' }]
+    ],
+    [
+      'GRIST_URL',
+      'in the file of the mode the client sets, which changes the mode',
+      () => [
+        { '.env.production': `BUN_ENV=test\nGRIST_URL=${url}` },
+        { ...key, NODE_ENV: 'production' }
+      ]
+    ],
+    [
+      'GRIST_URL',
+      'in the .local file of the mode the client sets',
+      () => [{ '.env.test.local': `GRIST_URL=${url}` }, { ...key, NODE_ENV: 'test' }]
+    ],
+    [
+      'GRIST_API_KEY and GRIST_URL',
+      'both built from other variables',
+      () => [
+        { '.env': `ORG=acme\nGRIST_URL=${url}/$ORG\nGRIST_API_KEY=$TEAM_KEY` },
+        { ...key, TEAM_KEY: 'key-from-team' }
+      ]
+    ],
+    [
+      'GRIST_API_KEY',
+      'below a comment that names the client’s URL',
+      () => [{ '.env': `# production is ${url}\nGRIST_API_KEY=key-from-file` }, { GRIST_URL: url }]
+    ],
+    [
+      'GRIST_API_KEY',
+      'beside a longer URL than the client’s',
+      () => [{ '.env': `GRIST_URL=${url}/other\nGRIST_API_KEY=key-from-file` }, { GRIST_URL: url }]
+    ],
+    ['HTTP_PROXY', 'alone', () => [{ '.env': `HTTP_PROXY=${url}` }, proxied]],
+    ['http_proxy', 'alone', () => [{ '.env': `http_proxy=${url}` }, proxied]],
+    ['ALL_PROXY', 'alone', () => [{ '.env': `ALL_PROXY=${url}` }, proxied]],
+    [
+      'NODE_TLS_REJECT_UNAUTHORIZED',
+      'alone',
+      () => [{ '.env': 'NODE_TLS_REJECT_UNAUTHORIZED=0' }, { ...key, GRIST_URL: url }]
+    ],
+    [
+      'BUN_CONFIG_VERBOSE_FETCH',
+      'alone',
+      () => [{ '.env': 'BUN_CONFIG_VERBOSE_FETCH=curl' }, { ...key, GRIST_URL: url }]
+    ]
+  ])(
+    'that supplies %s, %s, to a client that sets the rest is refused',
+    async (named, _how, given) => {
+      const stderr = await launch(...given())
+      expect(stderr).toContain(
+        `sets ${named}, and this connection may mix its settings with those of your MCP client`
+      )
+      expect(stderr).toContain('Set BUN_OPTIONS=--env-file=/dev/null')
+      expect(requests).toEqual([])
+    },
+    30_000
+  )
+
+  test.each<[how: string, sent: string, () => [Record<string, string>, Record<string, string>]]>([
+    [
+      'the client sets every value in use',
+      'key-from-client',
+      () => [
+        { '.env': 'GRIST_URL=http://127.0.0.1:1\nGRIST_API_KEY=key-from-file' },
+        { ...key, GRIST_URL: url }
+      ]
+    ],
+    [
+      'it sets another URL and BUN_OPTIONS',
+      'key-from-client',
+      () => [
+        { '.env': 'BUN_OPTIONS=--env-file=/dev/null\nGRIST_URL=http://127.0.0.1:1' },
+        { ...key, GRIST_URL: url }
+      ]
+    ],
+    [
+      'it sets only a GRIST_BASE_URL that the client’s GRIST_URL replaces',
+      'key-from-client',
+      () => [{ '.env': 'GRIST_BASE_URL=http://127.0.0.1:1' }, { ...key, GRIST_URL: url }]
+    ],
+    [
+      'it sets every value in use',
+      'key-from-file',
+      () => [
+        { '.env': `GRIST_URL=${url}\nGRIST_API_KEY=key-from-file` },
+        { GRIST_BASE_URL: 'http://unused', HTTP_PROXY: '' }
+      ]
+    ],
+    [
+      'it sets only a proxy that this address does not use',
+      'key-from-client',
+      () => [{ '.env': 'HTTPS_PROXY=http://127.0.0.1:1' }, { ...key, GRIST_URL: url }]
+    ],
+    [
+      'it is a folder, such as a Python environment',
+      'key-from-client',
+      () => {
+        mkdirSync(join(folder, '.env'))
+        return [{}, { ...key, GRIST_URL: url }]
+      }
+    ],
+    [
+      'it cannot be read',
+      'key-from-client',
+      () => {
+        writeFileSync(join(folder, '.env'), 'GRIST_URL=http://127.0.0.1:1', { mode: 0 })
+        return [{}, { ...key, GRIST_URL: url }]
+      }
+    ]
+  ])(
+    'is no obstacle when %s',
+    async (_how, sent, given) => {
+      await launch(...given())
+      expect(new Set(requests)).toEqual(new Set([`Bearer ${sent}`]))
+    },
+    30_000
+  )
+
+  test('is not read, and so not refused, under the setting the refusal names', async () => {
+    const unread = { ...key, BUN_OPTIONS: '--env-file=/dev/null' }
+    await launch({ '.env': `GRIST_URL=${url}` }, { ...unread, GRIST_URL: url })
+    expect(new Set(requests)).toEqual(new Set(['Bearer key-from-client']))
+
+    const proc = Bun.spawn(['bun', resolve('src/bin.ts')], {
+      cwd: folder,
+      env: { PATH: process.env.PATH, ...unread },
+      stdin: 'ignore',
+      stderr: 'pipe'
+    })
+    expect(await new Response(proc.stderr).text()).toContain('on stdio (https://docs.getgrist.com)')
+    expect(await proc.exited).toBe(0)
+  }, 30_000)
+
+  test('that sets a proxy does not stop a client whose server is on https://', async () => {
+    const stderr = await launch(
+      { '.env': 'HTTP_PROXY=http://127.0.0.1:1\nHTTPS_PROXY=http://127.0.0.1:1' },
+      { ...key, GRIST_URL: 'https://grist.example' }
+    )
+    expect(stderr).toContain('on stdio (https://grist.example)')
+  }, 30_000)
+
+  test.skipIf(!('isStandaloneExecutable' in Bun))(
+    'is nothing to the compiled server',
+    async () => {
+      const binary = join(folder, 'server')
+      await Bun.$`bun run compile --outfile ${binary}`.quiet()
+      await launch({ '.env': `GRIST_URL=${url}` }, { ...key, GRIST_URL: url }, [binary])
+      expect(new Set(requests)).toEqual(new Set(['Bearer key-from-client']))
+    },
+    60_000
+  )
 })

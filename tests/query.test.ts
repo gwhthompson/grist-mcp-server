@@ -7,9 +7,11 @@ import { join } from 'node:path'
 import { listMemberSql } from '../src/compile.js'
 import { type GristEnv, getEnv } from '../src/env.js'
 import { RestError, rest } from '../src/rest.js'
+import { ApplySpecSchema } from '../src/tools/apply-spec.js'
 import { QuerySchema, runQuery } from '../src/tools/query.js'
 import {
   addRecords,
+  asEditor,
   createTable,
   createTestDoc,
   createTestWorkspace,
@@ -188,6 +190,49 @@ describe('records lane: a wrong id names itself', () => {
     TIMEOUT
   )
 
+  test.each([
+    'Amount desc',
+    'Amount DESC',
+    'Amount:desc',
+    'Amount.desc',
+    'Amount;desc',
+    'Amount-desc',
+    'Customer:naturalSort:emptyLast'
+  ])('sort "%s", which Grist would read as ascending or not at all, is refused', async (key) => {
+    await expect(query({ tableId: 'Invoices', sort: ['Customer', key] })).rejects.toThrow(
+      `"sort" names "${key}", which Invoices does not have. Sort by column ids (case-sensitive), each ` +
+        'optionally prefixed with "-" for descending and followed by ":emptyLast", ":naturalSort" or ' +
+        '":orderByChoice", several joined by ";", e.g. ["-Amount", "Name:emptyLast;naturalSort"]; list ' +
+        'them with grist_get_schema.'
+    )
+  })
+
+  test(
+    'every sort form Grist reads still sorts',
+    async () => {
+      const size = { choices: ['S', 'M', 'L'] }
+      await createTable(env, docId, 'Sizes', [
+        { id: 'Label', fields: { type: 'Text' } },
+        { id: 'Size', fields: { type: 'Choice', widgetOptions: JSON.stringify(size) } }
+      ])
+      await addRecords(env, docId, 'Sizes', [
+        { Label: 'a10', Size: 'L' },
+        { Label: 'a2', Size: 'S' },
+        { Label: '', Size: 'M' }
+      ])
+      const order = async (...sort: string[]) =>
+        (await query({ tableId: 'Sizes', sort })).records.map((r) => r.id)
+      expect(await order('Label')).toEqual([3, 1, 2])
+      expect(await order('-Label')).toEqual([2, 1, 3])
+      expect(await order('-id')).toEqual([3, 2, 1])
+      expect(await order('Label:naturalSort')).toEqual([3, 2, 1])
+      expect(await order('Label:emptyLast')).toEqual([1, 2, 3])
+      expect(await order('Label:emptyLast;naturalSort')).toEqual([2, 1, 3])
+      expect(await order('-Size:orderByChoice')).toEqual([1, 3, 2])
+    },
+    TIMEOUT
+  )
+
   test(
     'a misspelt column in `columns` is refused with the table’s columns; `id` is always allowed',
     async () => {
@@ -287,6 +332,156 @@ describe('records lane — typed decode (closed tag set)', () => {
       const r = await query({ tableId: 'Invoices', where: { Owner: 'Alice' } })
       expect(r.rowCount).toBe(0)
       expect(r.note).toMatch(/STORED value/)
+    },
+    TIMEOUT
+  )
+})
+
+describe('records lane: values a caller could take for something else', () => {
+  test(
+    'a cell access rules hide is marked as hidden, and no write takes the marker for a value',
+    async () => {
+      const id = await createTestDoc(env, wsId)
+      const cells: Record<string, [type: string, value: unknown]> = {
+        Words: ['Text', 'secret'],
+        Amount: ['Numeric', 1.5],
+        Count: ['Int', 7],
+        Done: ['Bool', true],
+        Due: ['Date', 1769817600],
+        At: ['DateTime:UTC', 1769851800],
+        Pick: ['Choice', 'A'],
+        Tags: ['ChoiceList', ['L', 'VIP']],
+        Owner: ['Ref:People', 1],
+        Watchers: ['RefList:People', ['L', 1]],
+        Files: ['Attachments', null],
+        Free: ['Any', 'secret']
+      }
+      const colIds = Object.keys(cells)
+      await createTable(env, id, 'People', [{ id: 'Name', fields: { type: 'Text' } }])
+      await createTable(env, id, 'Deals', [
+        { id: 'Hidden', fields: { type: 'Bool' } },
+        ...Object.entries(cells).map(([colId, [type]]) => ({ id: colId, fields: { type } }))
+      ])
+      const values = Object.fromEntries(colIds.map((colId) => [colId, cells[colId]?.[1]]))
+      await addRecords(env, id, 'Deals', [
+        { Hidden: true, ...values },
+        { Hidden: false, Tags: ['L', 'C'] }
+      ])
+      await rest(env, 'POST', `/docs/${id}/apply`, [
+        ['AddRecord', '_grist_ACLResources', -1, { tableId: 'Deals', colIds: colIds.join(',') }],
+        [
+          'AddRecord',
+          '_grist_ACLRules',
+          null,
+          {
+            resource: -1,
+            aclFormula: 'user.Access != OWNER and rec.Hidden',
+            permissionsText: '-R'
+          }
+        ]
+      ])
+      const [hidden, shown] = await asEditor(async () => {
+        return (await runQuery(env, { docId: id, tableId: 'Deals' })).records
+      })
+      const marker = { error: 'Censored', message: 'Access rules hide this cell from you.' }
+      expect(hidden).toEqual({
+        id: 1,
+        Hidden: true,
+        ...Object.fromEntries(colIds.map((colId) => [colId, marker]))
+      })
+      expect(shown?.Tags).toEqual(['C'])
+      for (const colId of colIds) {
+        const fields = { [colId]: hidden?.[colId] }
+        for (const operation of [
+          { op: 'update_records', tableId: 'Deals', updates: [{ id: 1, fields }] },
+          { op: 'add_records', tableId: 'Deals', records: [fields] },
+          { op: 'upsert_records', tableId: 'Deals', records: [{ require: { id: 1 }, fields }] },
+          { op: 'upsert_records', tableId: 'Deals', records: [{ require: fields, fields: {} }] },
+          { op: 'update_where', tableId: 'Deals', where: { id: 1 }, set: fields }
+        ]) {
+          const { error } = ApplySpecSchema.safeParse({ docId: id, operations: [operation] })
+          expect(error?.message).toContain(
+            'marks a hidden or failed cell, is not a value. Send text'
+          )
+        }
+      }
+    },
+    TIMEOUT
+  )
+
+  test(
+    'seconds no date can show come back as the stored number, which finds its row',
+    async () => {
+      await createTable(env, docId, 'Stamps', [
+        { id: 'Day', fields: { type: 'Date' } },
+        { id: 'At', fields: { type: 'DateTime:UTC' } },
+        { id: 'DayNaN', fields: { type: 'Date', isFormula: true, formula: 'float("nan")' } },
+        { id: 'AtInf', fields: { type: 'DateTime:UTC', isFormula: true, formula: 'float("inf")' } }
+      ])
+      // The first and last second that show, one past each, milliseconds for seconds, and past any date.
+      const stamps = [-62167219200, 253402300799, -62167219201, 253402300800, 1783123200000, 9e15]
+      await addRecords(
+        env,
+        docId,
+        'Stamps',
+        stamps.map((seconds) => ({ Day: seconds, At: seconds }))
+      )
+      const { records } = await query({ tableId: 'Stamps' })
+      expect(records.map(({ Day, At }) => [Day, At])).toEqual([
+        ['0000-01-01', '0000-01-01T00:00:00.000Z'],
+        ['9999-12-31', '9999-12-31T23:59:59.000Z'],
+        ...stamps.slice(2).map((seconds) => [seconds, seconds])
+      ])
+      expect(records.map(({ DayNaN, AtInf }) => [DayNaN, AtInf])).toEqual(
+        stamps.map(() => [null, null])
+      )
+      for (const colId of ['Day', 'At']) {
+        const found = await query({ tableId: 'Stamps', where: { [colId]: 1783123200000 } })
+        expect(found.records.map((r) => r.id)).toEqual([5])
+      }
+    },
+    TIMEOUT
+  )
+
+  test(
+    'values nested in a column of type Any are decoded like those of any other column',
+    async () => {
+      const formulas = {
+        Matrix: '[[1, 2], [3]]',
+        Dates: '[DATE(2026, 1, 31), DTIME("2026-01-31T09:30", "UTC")]',
+        Records: '[People.lookupOne(Name="Bob"), People.all]',
+        Dict: '{"due": DATE(2026, 1, 31), "tags": ["L", "C"], "none": None}',
+        Tagged: '("L", "a")',
+        Letter: '("C",)',
+        Big: '3000000000',
+        Bigger: '10 ** 20',
+        Blank: 'type("Blank", (), {"__repr__": lambda self: ""})()',
+        Broken: '[1 / 0]'
+      }
+      await createTable(
+        env,
+        docId,
+        'Nested',
+        Object.entries(formulas).map(([id, formula]) => ({
+          id,
+          fields: { type: 'Any', isFormula: true, formula }
+        }))
+      )
+      await addRecords(env, docId, 'Nested', [{}])
+      const { records } = await query({ tableId: 'Nested' })
+      expect(records[0]).toEqual({
+        id: 1,
+        Matrix: [[1, 2], [3]],
+        Dates: ['2026-01-31', '2026-01-31T09:30:00.000Z'],
+        Records: [2, [1, 2]],
+        Dict: { due: '2026-01-31', tags: ['L', 'C'], none: null },
+        Tagged: ['L', 'a'],
+        Letter: ['C'],
+        Big: 3000000000,
+        Bigger: '100000000000000000000',
+        Blank: '',
+        Broken: { error: 'ZeroDivisionError' }
+      })
     },
     TIMEOUT
   )
@@ -448,6 +643,40 @@ describe('sql lane', () => {
         { Name: 'Alice', invoices: 1, total: 100 }
       ])
       expect(r.hasMore).toBe(false)
+    },
+    TIMEOUT
+  )
+
+  test(
+    'waits for a document that is opening, also for a user whose metatable reads do not',
+    async () => {
+      const id = await createTestDoc(env, wsId)
+      await createTable(env, id, 'Clock', [
+        { id: 'Time', fields: { type: 'Text', isFormula: true, formula: 'NOW().isoformat()' } }
+      ])
+      await createTable(env, id, 'Secret', [{ id: 'A', fields: { type: 'Text' } }])
+      await addRecords(env, id, 'Clock', [{}])
+      const rule = (resource: number, aclFormula: string, permissionsText: string) => [
+        'AddRecord',
+        '_grist_ACLRules',
+        null,
+        { resource, aclFormula, permissionsText }
+      ]
+      await rest(env, 'POST', `/docs/${id}/apply`, [
+        ['AddRecord', '_grist_ACLResources', -1, { tableId: '*SPECIAL', colIds: 'FullCopies' }],
+        rule(-1, 'user.Access == EDITOR', '+R'),
+        ['AddRecord', '_grist_ACLResources', -2, { tableId: 'Secret', colIds: '*' }],
+        rule(-2, 'user.Access != OWNER', 'none')
+      ])
+      const times = new Set<unknown>()
+      for (let reload = 0; reload < 4; reload++) {
+        await rest(env, 'POST', `/docs/${id}/force-reload`, {})
+        const sql = 'select Time from Clock'
+        const { records, note } = await asEditor(() => runQuery(env, { docId: id, sql }))
+        expect(note).toBeUndefined()
+        times.add(records[0]?.Time)
+      }
+      expect(times.size).toBe(4)
     },
     TIMEOUT
   )

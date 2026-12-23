@@ -202,11 +202,13 @@ describe('nextSteps hints', () => {
     )
   }, 30_000)
 
-  test('points at grist_create_document when the page holds no docs', async () => {
+  test('points at grist_create_document when no listed workspace holds a doc', async () => {
     const result = await getWorkspaces(env, { nameContains: emptyWsName })
 
     expect(result.items).toHaveLength(1)
-    expect(result.nextSteps).toEqual(['No documents yet — use grist_create_document to create one'])
+    expect(result.nextSteps).toEqual([
+      'No documents in these workspaces yet: use grist_create_document to create one'
+    ])
   }, 30_000)
 
   test('adds the pagination hint only while more remain', async () => {

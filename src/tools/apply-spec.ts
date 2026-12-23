@@ -159,13 +159,20 @@ const ColId = z
       'write into the row order. Choose another id.'
   })
 
-const Cell = z.union([
-  z.null().describe('Empty cell'),
-  z.string().describe('Text, or ISO date/datetime for Date/DateTime columns'),
-  z.number().describe('Number, timestamp, or row ID for Ref columns'),
-  z.boolean().describe('True or false'),
-  z.array(z.union([z.string(), z.number()])).describe('Array for ChoiceList/RefList/Attachments')
-])
+const Cell = z.union(
+  [
+    z.null().describe('Empty cell'),
+    z.string().describe('Text, or ISO date/datetime for Date/DateTime columns'),
+    z.number().describe('Number, timestamp, or row ID for Ref columns'),
+    z.boolean().describe('True or false'),
+    z.array(z.union([z.string(), z.number()])).describe('Array for ChoiceList/RefList/Attachments')
+  ],
+  {
+    error:
+      'An object, such as the {"error": …} that marks a hidden or failed cell, is not a value. Send text, ' +
+      'a number, true, false, null or a list of texts and numbers, or leave it out.'
+  }
+)
 
 const RecordFields = z
   .record(z.string(), Cell)
@@ -637,7 +644,8 @@ const operation = z.union([
         'does not store ("Alice" or null for a Ref, "5" for a number, 1 for a Bool, a time for a ' +
         'Date), a DateTime without Z or an offset, an empty list of ' +
         'values, and anything but null on a ChoiceList, RefList or Attachments column. To change ' +
-        'those rows, list them with grist_query, then use update_records or remove_records.'
+        'those rows, list them with grist_query, then use update_records or remove_records. ' +
+        "The matching rows are read before the write, so another user's edit in between is not seen."
     ),
     set: RecordFields,
     maxRows: z

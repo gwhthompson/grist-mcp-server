@@ -142,8 +142,8 @@ export async function getWorkspaces(
     nextSteps.push(
       `Use grist_get_schema with docId="${firstDoc.docId}" to inspect "${firstDoc.name}"`
     )
-  } else if (items.length > 0) {
-    nextSteps.push('No documents yet — use grist_create_document to create one')
+  } else if (items.length > 0 && matched.every((ws) => ws.docCount === 0)) {
+    nextSteps.push('No documents in these workspaces yet: use grist_create_document to create one')
   }
   if (nextOffset !== null) nextSteps.push(`Use offset=${nextOffset} to get more workspaces`)
 

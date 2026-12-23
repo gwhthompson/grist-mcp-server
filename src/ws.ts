@@ -168,7 +168,13 @@ export class WsConnection {
         })
         ws.addEventListener('error', (event) => {
           clearTimeout(timer)
-          reject(new Error(`WS connection error${event.message ? `: ${event.message}` : ''}`))
+          reject(
+            new Error(
+              `WS connection error${event.message ? `: ${event.message}` : ''}. Check that GRIST_URL is ` +
+                'the address Grist itself answers at and that any proxy in front of it passes WebSockets. ' +
+                'A WebSocket does not follow a redirect, such as from http:// to https://.'
+            )
+          )
         })
         ws.addEventListener('close', ({ code, reason }) => {
           clearTimeout(timer)

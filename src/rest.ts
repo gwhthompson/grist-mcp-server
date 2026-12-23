@@ -23,6 +23,20 @@ export class RestError extends Error {
 
 const REST_TIMEOUT_MS = 30_000
 
+const QUERY_OR_FRAGMENT = /[?#]/
+
+function redirected(request: string, path: string, status: number, target: string): Error {
+  const api = `/api${path}`
+  const gristUrl =
+    target.endsWith(api) && !QUERY_OR_FRAGMENT.test(target)
+      ? target.slice(0, -api.length)
+      : 'an address where the Grist API answers without a redirect'
+  return new Error(
+    `${request} is redirected (${status}) to ${target}. A redirect is not followed, because it can lose ` +
+      `the API key or the request body. Set GRIST_URL to ${gristUrl}.`
+  )
+}
+
 export async function rest<T>(
   env: GristEnv,
   method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE',
@@ -40,6 +54,7 @@ export async function rest<T>(
         ...(body !== undefined ? { 'Content-Type': 'application/json' } : {})
       },
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      redirect: 'manual',
       signal: requestSignal(env, REST_TIMEOUT_MS)
     })
     text = await res.text()
@@ -53,6 +68,15 @@ export async function rest<T>(
       )
     }
     throw err
+  }
+  const location = res.headers.get('location')
+  if (res.status >= 300 && res.status < 400 && location) {
+    throw redirected(
+      `${method} ${url}`,
+      path,
+      res.status,
+      URL.parse(location, url)?.href ?? location
+    )
   }
   if (res.status === 413) {
     throw new Error(
@@ -68,8 +92,7 @@ export async function rest<T>(
   } catch {
     throw new Error(
       `${method} ${url} answered ${res.status} ` +
-        `(${res.headers.get('content-type') ?? 'no content type'})` +
-        `${res.redirected ? ` after a redirect to ${res.url}` : ''} with a body that is not JSON: ` +
+        `(${res.headers.get('content-type') ?? 'no content type'}) with a body that is not JSON: ` +
         `${JSON.stringify(text.slice(0, 80))}. Something other than the Grist API answered, such ` +
         'as a sign-in page or a proxy in front of Grist: check that GRIST_URL is the Grist server ' +
         'and that requests reach it directly.'

@@ -144,6 +144,10 @@ export interface ColumnInfo {
   colRef?: number
   /** On a reference: the colRef of the column it shows. */
   visibleCol?: number
+  /** Its trigger formula runs on every row an add or an undo puts in the table, over a value given (recalcDeps). */
+  runsOnNewRows?: boolean
+  /** Its recalcDeps name the column itself, so the formula is there to replace the values given. */
+  cleansItself?: boolean
 }
 /** colId → ColumnInfo, for one table. */
 export type TableColumns = ReadonlyMap<string, ColumnInfo>
@@ -157,12 +161,14 @@ export interface TableInfo {
 export type DocSchema = ReadonlyMap<string, TableInfo>
 
 export interface CompiledBatch {
-  kind: 'schema' | 'data'
+  kind: 'schema' | 'data' | 'onDemand'
   actions: UserAction[]
   /** Parallel to `actions`: the index of the Operation that emitted each action. */
   opIndexes: number[]
   /** Parallel to `actions`: whether the engine call has to end after this one. */
   endsCall: boolean[]
+  /** What follows has to be compiled against a column's type or trigger settings that only Grist knows. */
+  rereadsSchema?: boolean
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -176,8 +182,11 @@ const UTC_TYPES = new Set(['DateTime', 'DateTime:', 'DateTime:UTC'])
 const REF_TYPE_RE = /^(?:Ref|RefList):(.+)$/
 /** GristObjCode markers — a value read back FROM Grist, never valid input. */
 const GRIST_OBJ_CODE = /^[ELRrOPUVSCDd]$/
-/** Bool words Grist coerces (case-insensitive, trimmed). Anything else → silent AltText. */
+/** The Bool words Grist reads, in any case but with no spaces around them. */
 const BOOL_WORDS = new Set(['true', 'false', 'yes', 'no', '1', '0', ''])
+/** The years 0000 to 9999, the ones a read shows; the end is exclusive. */
+const DATE_SECONDS_MIN = -62167219200
+const DATE_SECONDS_END = 253402300800
 const INT32_MIN = -(2 ** 31)
 /** Exclusive upper bound: a value === 2**31 already overflows. */
 const INT32_MAX = 2 ** 31
@@ -209,50 +218,59 @@ function rejectNumeric(colId: string, value: unknown, base: string): void {
         'column for values this large.'
     )
   }
+  if (base === 'Int' && typeof value === 'number' && !isInt(value)) {
+    throw new Error(
+      `Column "${colId}" has type Int but received ${value}, and Grist would drop the fraction. Fix: pass ` +
+        `a whole number, or change the column to Numeric; the text "${value}" would lose its fraction too.`
+    )
+  }
 }
 
 function rejectBool(colId: string, value: unknown): void {
-  if (typeof value === 'string' && !BOOL_WORDS.has(value.trim().toLowerCase())) {
+  if (!BOOL_WORDS.has(String(value).toLowerCase())) {
     throw new Error(
-      `Column "${colId}" has type Bool but received the string ${JSON.stringify(value)}. Grist ` +
-        'recognizes only true/false/yes/no/1/0 (any case) for Bool. Anything else is stored as hidden ' +
-        'AltText. Fix: pass a boolean (true/false) or 0/1.'
+      `Column "${colId}" has type Bool but received ${JSON.stringify(value)}. Grist reads only ` +
+        'true/false/yes/no/1/0 for Bool (text in any case, with no spaces around it). It would store ' +
+        'any other text as hidden AltText and any other number as true. Fix: pass a boolean ' +
+        '(true/false) or 0/1.'
     )
   }
 }
 
 function rejectRef(colId: string, value: unknown, columnType: string): void {
-  if (value && value !== true && !isRowId(value)) {
+  if (value !== 0 && value !== '' && !isRowId(value)) {
     throw new Error(
       `Column "${colId}" is a reference (${columnType}) but received ${JSON.stringify(value)}. A Grist ` +
         'reference stores the numeric row id of the target row, from 1 to 2147483647, or 0 for none. ' +
-        'There is NO lookup by display value on write, and Grist can store anything else as hidden ' +
-        "AltText. Fix: pass the target's numeric row id, or " +
+        'There is NO lookup by display value on write, and Grist reads true as row 1 and can store ' +
+        "anything else as hidden AltText. Fix: pass the target's numeric row id, or " +
         `use upsert_records with require:{<keyColumn>: ${JSON.stringify(value)}} to match by a key column.`
     )
   }
 }
 
-/** Grist stores true as row 1 and, outside a list, 0, "" and false as the empty list. */
+/** Outside a list, Grist stores 0 and "" as the empty list. */
 function rejectRefList(colId: string, value: unknown, columnType: string): void {
-  const items: unknown[] = Array.isArray(value) ? value : [value].filter(Boolean)
-  if (items.some((item) => item !== true && !isRowId(item))) {
+  if (value === 0 || value === '') return
+  if (!(Array.isArray(value) ? value : [value]).every(isRowId)) {
     throw new Error(
       `Column "${colId}" is a reference list (${columnType}) but received ` +
         `${JSON.stringify(value)}. A reference list stores an array of numeric row ids, each from 1 to ` +
-        '2147483647. There is NO lookup by display value on write, and Grist refuses a list that holds ' +
-        'anything else or turns it into text, in some cases only once the document is reopened. Fix: ' +
-        'pass an array of numeric row ids (e.g. [1, 2]), or [] for an empty cell.'
+        '2147483647. There is NO lookup by display value on write, and Grist reads true as row 1 and ' +
+        'refuses a list that holds anything else or turns it into text, in some cases only once the ' +
+        'document is reopened. Fix: pass an array of numeric row ids (e.g. [1, 2]), or [] for an ' +
+        'empty cell.'
     )
   }
 }
 
-/** Grist stores 0 and false as an empty cell, and reads a text as the choices it spells. */
+/** Grist reads a text as the choices it spells. */
 function rejectChoiceList(colId: string, value: unknown): void {
-  if (!value || typeof value === 'string' || Array.isArray(value)) return
+  if (typeof value === 'string' || Array.isArray(value)) return
   throw new Error(
     `Column "${colId}" has type ChoiceList but received ${JSON.stringify(value)}. A ChoiceList stores a ` +
-      'list of texts, and Grist would store this as hidden AltText. Fix: pass an array of texts, ' +
+      `list of texts, and Grist would store this as ${value ? 'hidden AltText' : 'an empty cell'}. Fix: ` +
+      'pass an array of texts, ' +
       `["${value}"], or [] for an empty cell.`
   )
 }
@@ -262,7 +280,7 @@ const EMPTY_LIST_TEXT_RE = /^[\s,"[\]]*$/
 
 function rejectListKey(colId: string, value: unknown, columnType: string): void {
   const base = baseType(columnType)
-  const isEmpty = !value || (typeof value === 'string' && EMPTY_LIST_TEXT_RE.test(value))
+  const isEmpty = value === null || (typeof value === 'string' && EMPTY_LIST_TEXT_RE.test(value))
   if (!LIST_TYPES.has(base) || (base === 'ChoiceList' && isEmpty)) return
   throw new Error(
     `Column "${colId}" (${columnType}) received ${JSON.stringify(value)} in "require", but it stores a ` +
@@ -325,6 +343,12 @@ function rejectUnrealDate(colId: string, value: unknown, base: string): void {
         '"2026-01-31" or "2026-01-31T09:30:00Z".'
     )
   }
+  if (typeof value === 'string' || isDateSeconds(value)) return
+  throw new Error(
+    `Column "${colId}" has type ${base} but received ${JSON.stringify(value)}. The only number it holds is ` +
+      'epoch seconds (not milliseconds) in the years 0000 to 9999. Fix: pass ISO text, like ' +
+      '"2026-01-31" or "2026-01-31T09:30:00Z", epoch seconds, or null for an empty cell.'
+  )
 }
 
 /**
@@ -351,8 +375,8 @@ function assertStorableArray(colId: string, value: unknown, column: ColumnInfo):
   if (GRIST_OBJ_CODE.test(marker)) {
     throw new Error(
       `Column "${colId}" received ${JSON.stringify(value)}, which is a Grist wire sentinel ` +
-        `(marker "${marker}") — a value read back FROM Grist (e.g. ["E",…] error or ["C"] censored), ` +
-        'not an input. Provide a real value.'
+        `(marker "${marker}") — a value read back FROM Grist (e.g. ["E",…] error), not an input. ` +
+        'Provide a real value. (A cell hidden by access rules reads back as {"error":"Censored",…}.)'
     )
   }
   throw new Error(
@@ -467,6 +491,8 @@ function encodeFields(
 const isInt = (value: unknown): value is number =>
   typeof value === 'number' && Number.isInteger(value) && value >= INT32_MIN && value < INT32_MAX
 const isRowId = (value: unknown): boolean => isInt(value) && value >= 1
+const isDateSeconds = (value: unknown): boolean =>
+  typeof value === 'number' && value >= DATE_SECONDS_MIN && value < DATE_SECONDS_END
 const isNumberOrNull = (value: unknown): boolean => value === null || typeof value === 'number'
 
 interface StoredKind {
@@ -1096,8 +1122,17 @@ function emitSchema(
 
 function emitUpsert(
   op: Extract<Operation, { op: 'upsert_records' }>,
-  cols: TableColumns
+  cols: TableColumns,
+  onDemand = false
 ): UserAction[] {
+  if (onDemand) {
+    throw new Error(
+      `Table "${op.tableId}" is an on-demand table, and Grist does not look at its rows for a match, so an ` +
+        'upsert could add a second row beside the one it should update, or change another row. Fix: find ' +
+        'the matching row ids with grist_query, then use update_records for those rows and add_records ' +
+        'for the rest.'
+    )
+  }
   if (op.records.some((r) => Object.keys(r.require).length === 0)) {
     throw new Error(
       `upsert_records on "${op.tableId}": every record needs a non-empty "require" — the key ` +
@@ -1142,13 +1177,23 @@ function emitUpsert(
 function emitData(op: DataOperation, schema: DocSchema): UserAction[] {
   // Neither needs column types — resolving them would reject a table the caller never reads.
   if (op.op === 'remove_records') {
-    return op.rowIds.length > 0 ? [['BulkRemoveRecord', op.tableId, op.rowIds]] : []
+    // Grist records a repeated row twice in its undo, which then fails on the second.
+    const rowIds = [...new Set(op.rowIds)]
+    return rowIds.length > 0 ? [['BulkRemoveRecord', op.tableId, rowIds]] : []
   }
   if (op.op === 'delete_where') {
     return op.matchedRowIds.length > 0 ? [['BulkRemoveRecord', op.tableId, op.matchedRowIds]] : []
   }
 
   const cols = tableColumns(schema, op.tableId)
+  const source = schema.get(op.tableId)?.summaryOf
+  if (source !== undefined && (op.op === 'add_records' || op.op === 'upsert_records')) {
+    throw new Error(
+      `Table "${op.tableId}" is a summary of table "${source}": Grist makes its rows from the rows of ` +
+        `"${source}", and drops one added to it without an error. Fix: write the record to "${source}", ` +
+        'and the summary follows.'
+    )
+  }
   switch (op.op) {
     case 'add_records': {
       const encoded = op.records.map((r) => encodeFields(r, cols, op.tableId))
@@ -1176,7 +1221,7 @@ function emitData(op: DataOperation, schema: DocSchema): UserAction[] {
       })
     }
     case 'upsert_records':
-      return emitUpsert(op, cols)
+      return emitUpsert(op, cols, schema.get(op.tableId)?.onDemand)
     case 'update_where': {
       const encoded = encodeFields(op.set, cols, op.tableId)
       if (op.matchedRowIds.length === 0) return []
@@ -1343,19 +1388,8 @@ function projectEmitted(schema: WorkingSchema, op: SchemaOperation, actions: Use
   const store = (colId: string, sent: Partial<ColumnInfo>) => {
     const before = cols.get(colId)
     if (!before) return
-    const { type, isFormula, formula, widgetOptions, recomputes, colRef, visibleCol } = {
-      ...before,
-      ...sent
-    }
-    cols.set(colId, {
-      type,
-      isFormula,
-      formula,
-      widgetOptions,
-      recomputes,
-      colRef,
-      visibleCol
-    })
+    const { type, isFormula, formula, widgetOptions, visibleCol } = { ...before, ...sent }
+    cols.set(colId, { ...before, type, isFormula, formula, widgetOptions, visibleCol })
   }
   if (op.op === 'add_table') {
     for (const c of action[2] as Array<Partial<ColumnInfo> & { id: string }>) store(c.id, c)
@@ -1414,23 +1448,30 @@ function projectOp(working: WorkingSchema, op: SchemaOperation, timezone: string
   return actions
 }
 
+/** The values a record action gives, by column. An upsert writes its key columns too, on a new row. */
+export const givenCells = ([name, , target, fields]: UserAction): Record<string, CellValue[]> => ({
+  ...(name === 'BulkAddOrUpdateRecord' && (target as object)),
+  ...(fields as object)
+})
+
 /**
  * An empty column (a formula column with no formula) becomes a data column with the first value
  * written to it. One with no type (Any) also takes its type from that action, so a record op may
  * write it in one action only: split over two, "1001" then "N/A" stores text in a Numeric column.
+ * Returns whether Grist gives a column its type that way.
  */
 function settleEmptyColumns(
   schema: WorkingSchema,
   { op, tableId }: DataOperation,
   actions: UserAction[]
-): void {
+): boolean {
   const isUpsert = op === 'upsert_records'
-  // The third item of an upsert is its key columns; of the other record actions, their row ids.
-  const written = actions.map(([, , keys, fields]) =>
-    Object.entries<CellValue[]>({ ...(isUpsert && (keys as object)), ...(fields as object) })
+  const written = actions.map((action) =>
+    Object.entries(givenCells(action))
       .filter(([, values]) => values.some((v) => (v ?? '') !== ''))
       .map(([colId]) => colId)
   )
+  let typesColumn = false
   const cols = schema.get(tableId)?.columns
   for (const colId of new Set(written.flat())) {
     const info = cols?.get(colId)
@@ -1446,19 +1487,65 @@ function settleEmptyColumns(
           (isUpsert ? '.' : ', or give every record the same columns.')
       )
     }
+    typesColumn ||= info.type === 'Any'
     cols?.set(colId, { ...info, isFormula: false })
   }
+  return typesColumn
 }
+
+/** Grist types an Any formula column that becomes a data column by the values it holds. */
+const isTypedByGrist = (schema: DocSchema, op: SchemaOperation): boolean =>
+  op.op === 'modify_column' &&
+  op.changes.isFormula === false &&
+  schema.get(op.tableId)?.columns.get(op.colId)?.type === 'Any'
+
+/** Grist keeps the trigger settings of a column with no trigger formula, and a formula puts them to use again. */
+const startsTrigger = (op: Operation): boolean =>
+  op.op === 'modify_column' && (Boolean(op.changes.formula) || op.changes.isFormula === false)
 
 /**
  * Grist keeps a value given to a recomputing trigger column only until the next action of the same
- * engine call, so the action that gives it has to be the call's last. New rows are not affected.
+ * engine call. After it refuses a call, it recomputes such a column on every row, in any table, that an
+ * earlier action of the call had changed.
  */
-function hasToEndCall([name, tableId, , given]: UserAction, schema: DocSchema): boolean {
-  if (name !== 'BulkUpdateRecord' && name !== 'BulkAddOrUpdateRecord') return false
-  const cols = schema.get(tableId as string)?.columns
-  return Object.keys(given as object).some((id) => cols?.get(id)?.recomputes)
+export const recomputesColumns = (schema: DocSchema): boolean =>
+  [...schema.values()].some(({ columns }) => [...columns.values()].some((c) => c.recomputes))
+
+/**
+ * Whether Grist computes trigger cells for the rows an action adds. After it refuses a later action of the
+ * same call, it still computes them for the next rows with those ids, even deleted rows that an undo restores.
+ */
+export const fillsNewRows = (schema: DocSchema, [name, tableId]: UserAction): boolean =>
+  name.startsWith('BulkAdd') &&
+  [...(schema.get(tableId as string)?.columns.values() ?? [])].some(
+    ({ isFormula, formula }) => !isFormula && formula
+  )
+
+/**
+ * Grist works out every action of a call on on-demand tables from the rows as they were before the call. So
+ * a second add to one table would reuse the row ids of the first, and an undo would bring back twice, which
+ * Grist refuses, a row that two actions remove. The second of such a pair starts a new call.
+ */
+function splitOnDemandCalls(batch: CompiledBatch): CompiledBatch {
+  if (batch.kind !== 'onDemand') return batch
+  const seen = new Set<unknown>()
+  for (const [i, [name, tableId, rowIds]] of batch.actions.entries()) {
+    const added = name === 'BulkAddRecord' ? [tableId] : []
+    const removed = name === 'BulkRemoveRecord' ? (rowIds as number[]) : []
+    const claims = [...added, ...removed.map((rowId) => `${tableId} ${rowId}`)]
+    if (claims.some((claim) => seen.has(claim))) {
+      batch.endsCall[i - 1] = true
+      seen.clear()
+    }
+    for (const claim of claims) seen.add(claim)
+  }
+  return batch
 }
+
+export const triggersOnNewRows = (schema: DocSchema, tableId: string): string[] =>
+  [...(schema.get(tableId)?.columns ?? [])].flatMap(([colId, column]) =>
+    column.runsOnNewRows ? [colId] : []
+  )
 
 /** A failed compile, carrying the failing op's position structurally — no message parsing. */
 export class CompileError extends Error {
@@ -1481,7 +1568,12 @@ export class CompileError extends Error {
  *
  * Consecutive ops of the same kind merge into one batch; a schema↔data change starts a new one,
  * which is what keeps `BulkAddOrUpdateRecord` out of any apply that also carries schema actions.
- * A ConvertFromColumn has a batch of its own, so the caller can read the cells it is about to convert.
+ * A ConvertFromColumn, and a removal from a table with a trigger that an undo would run again, have a
+ * batch of their own, so the caller can read the cells first. An op that leaves Grist to type a column
+ * ends its batch. In a document with a recomputing trigger column every record action has an engine call
+ * of its own; elsewhere, an action that adds rows to a table with a trigger formula ends its call.
+ * Consecutive writes to on-demand tables share calls as far as they can, because Grist undoes several such
+ * calls in the wrong order, and no other write joins one, because Grist can fail a call that holds both.
  * Ops that resolve to nothing (no matched rows, no records) emit no actions and appear in no
  * batch — the caller reports those from its own inputs. `timezone` is the document's own.
  */
@@ -1490,35 +1582,49 @@ export function compileOps(ops: Operation[], schema: DocSchema, timezone: string
     [...schema].map(([tableId, table]) => [tableId, { ...table, columns: new Map(table.columns) }])
   )
   const batches: CompiledBatch[] = []
+  const separateCalls = recomputesColumns(schema)
   let current: CompiledBatch | undefined
 
   for (const [index, op] of ops.entries()) {
     const schemaOp = isSchemaOp(op)
     let actions: UserAction[]
+    let typesColumn: boolean
     try {
       // Compile is all-or-nothing, so mutating `working` ahead of a throw discards with the rest.
-      if (schemaOp) actions = projectOp(working, op, timezone)
-      else {
+      if (schemaOp) {
+        actions = projectOp(working, op, timezone)
+        typesColumn = isTypedByGrist(working, op)
+      } else {
         actions = emitData(op, working)
-        settleEmptyColumns(working, op, actions)
+        typesColumn = settleEmptyColumns(working, op, actions)
       }
     } catch (err) {
       throw new CompileError(index, op.op, (err as Error).message, err)
     }
     if (actions.length === 0) continue
-    const kind = schemaOp ? 'schema' : 'data'
-    const converts = actions.some(([name]) => name === 'ConvertFromColumn')
-    if (current === undefined || current.kind !== kind || converts) {
+    const onDemand = working.get(op.tableId)?.onDemand
+    const kind = schemaOp ? 'schema' : onDemand ? 'onDemand' : 'data'
+    const readsFirst = actions.some(
+      ([name, tableId]) =>
+        name === 'ConvertFromColumn' ||
+        (name === 'BulkRemoveRecord' && triggersOnNewRows(working, tableId as string).length > 0)
+    )
+    if (current === undefined || current.kind !== kind || readsFirst) {
       current = { kind, actions: [], opIndexes: [], endsCall: [] }
       batches.push(current)
     }
     current.actions.push(...actions)
     current.opIndexes.push(...actions.map(() => index))
-    // A conversion ends its call too: a later action there would run the column's own trigger over it.
     current.endsCall.push(
-      ...actions.map((action) => action[0] === 'ConvertFromColumn' || hasToEndCall(action, working))
+      ...actions.map(
+        (action) =>
+          // A later action of the call would run the column's own trigger over the converted values.
+          action[0] === 'ConvertFromColumn' ||
+          (kind === 'data' && (separateCalls || fillsNewRows(working, action)))
+      )
     )
-    if (converts) current = undefined
+    if (typesColumn || startsTrigger(op)) current.rereadsSchema = true
+    if (readsFirst || typesColumn) current = undefined
   }
-  return batches
+  return batches.map(splitOnDemandCalls)
 }

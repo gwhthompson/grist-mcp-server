@@ -267,6 +267,30 @@ describe('a type change converts the values as Grist’s interface does', () => 
     }
   }, 120_000)
 
+  test('and it does not refuse the records written after it, though a text of their own that Grist cannot read does', async () => {
+    await tableOf('Later', { type: 'Text' }, ['yes', '5'])
+    const operations = [
+      modify('Later', 'A', { type: 'Bool' }),
+      {
+        op: 'update_records' as const,
+        tableId: 'Later',
+        updates: [{ id: 1, fields: { A: false } }]
+      },
+      { op: 'add_records' as const, tableId: 'Later', records: [{ A: 'yes' }] }
+    ]
+    expect((await apply(operations)).success).toBe(true)
+    expect(await cells('Later')).toEqual([false, '5', true])
+
+    await tableOf('LaterText', { type: 'Text' }, ['soon', '4'])
+    const refused = await apply([
+      modify('LaterText', 'A', { type: 'Numeric' }),
+      { op: 'add_records', tableId: 'LaterText', records: [{ A: '1,5' }] }
+    ])
+    expect(refused).toMatchObject({ failedOpIndex: 1, reverted: { reverted: true } })
+    expect(refused.message).toContain('Grist could not read "1,5" as one')
+    expect(await cells('LaterText')).toEqual(['soon', '4'])
+  }, 60_000)
+
   test('a user whom access rules bar from writing that text again is refused before anything changes', async () => {
     await tableOf('Barred', { type: 'Text' }, ['yes', '5'])
     await tableOf('BarredBlank', { type: 'Text' }, ['yes', ''])

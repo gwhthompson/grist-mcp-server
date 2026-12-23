@@ -191,19 +191,16 @@ describe('a write the client stops waiting for is rolled back', () => {
       'add_records',
       'update_where'
     ])
-    // The recovery facts alone: no failedOpIndex, and nothing of a step but which operation it was.
+    // The recovery facts alone: no text that can hold a cell value, and of a step only which operation it was.
     expect(Object.keys(report).sort()).toEqual([
       'applied',
       'docId',
-      'message',
       'partial',
       'reverted',
       'success'
     ])
     expect(Object.keys(report.applied[1]).sort()).toEqual(['actionNum', 'op', 'opIndex'])
-    expect(report.message).toMatch(
-      /^The call stopped before operation 3 \(update_where\) finished: the client stopped waiting/
-    )
+    expect(Object.keys(report.reverted).sort()).toEqual(['actionNum', 'attempted', 'reverted'])
     expect(await tableIds(docId)).toEqual(['Table1'])
   }, 60_000)
 

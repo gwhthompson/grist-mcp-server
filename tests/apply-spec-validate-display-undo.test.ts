@@ -15,10 +15,11 @@
 import { afterAll, beforeAll, describe, expect, spyOn, test } from 'bun:test'
 import { type GristEnv, getEnv } from '../src/env.js'
 import { rest } from '../src/rest.js'
-import { runApplySpec } from '../src/tools/apply-spec.js'
-import { type ApplyResult, DocHandle, WsConnection, withDoc } from '../src/ws.js'
+import { type ApplySpecParams, runApplySpec } from '../src/tools/apply-spec.js'
+import { type ApplyResult, DocHandle, type UserAction, WsConnection, withDoc } from '../src/ws.js'
 import {
   addRecords,
+  asEditor,
   createTable,
   createTestDoc,
   createTestWorkspace,
@@ -52,17 +53,19 @@ const colIdsOf = async (docId: string, tableId: string): Promise<string[]> =>
     )
   ).map((c) => c.colId)
 
+type SpecOperations = Exclude<ApplySpecParams['operations'], string | undefined>
 type Token = { actionNums: number[]; actionHashes: string[] }
 
-/** One access rule on a whole table, as the Grist UI stores it. */
+/** One access rule on a whole table, or on one of its columns, as the Grist UI stores it. */
 async function addAccessRule(
   docId: string,
   tableId: string,
   aclFormula: string,
-  permissionsText: string
+  permissionsText: string,
+  colIds = '*'
 ): Promise<void> {
   await rest(env, 'POST', `/docs/${docId}/apply`, [
-    ['AddRecord', '_grist_ACLResources', -1, { tableId, colIds: '*' }],
+    ['AddRecord', '_grist_ACLResources', -1, { tableId, colIds }],
     ['AddRecord', '_grist_ACLRules', null, { resource: -1, aclFormula, permissionsText }]
   ])
 }
@@ -71,6 +74,37 @@ const historyOf = (docId: string) => withDoc(env, docId, (doc) => doc.recentHist
 
 const undo = (docId: string, undoToken: Token | undefined) =>
   runApplySpec(env, { docId, mode: 'undo', undoToken })
+
+/** A document with one table, whose Twice is $N * 2 on every change of N, with rows that hold something else. */
+async function doubling(name: string): Promise<string> {
+  const own = await createTestDoc(env, wsId, name)
+  await runApplySpec(env, {
+    docId: own,
+    operations: [
+      { op: 'add_table', tableId: 'T', columns: [{ colId: 'N', type: 'Int' }] },
+      {
+        op: 'add_column',
+        tableId: 'T',
+        column: {
+          colId: 'Twice',
+          type: 'Int',
+          formula: '$N * 2',
+          isFormula: false,
+          recalcDeps: ['N']
+        }
+      },
+      {
+        op: 'add_records',
+        tableId: 'T',
+        records: [
+          { N: 1, Twice: 7 },
+          { N: 2, Twice: 8 }
+        ]
+      }
+    ]
+  })
+  return own
+}
 
 beforeAll(async () => {
   await ensureGrist()
@@ -218,6 +252,901 @@ describe('mid-spec failure reverts committed operations in one compensating undo
     expect(result.message).not.toMatch(/\.\./)
     // The whole segment compiles before anything is applied, so op 0 never reached the engine.
     expect(await tableIds(docId)).not.toContain('NeverBorn')
+  }, 60_000)
+})
+
+describe('a write lost with the connection is reported as one that may be on the document', () => {
+  const LOST_WRITE =
+    'The connection to Grist closed before it answered a write, so that write may be on the document. ' +
+    'No undoToken covers it, and one given here is refused if that write was stored. Read the document ' +
+    'before you retry.'
+  const LOST_ROLLBACK =
+    'The connection to Grist closed before it answered the rollback, so the rollback may have been made. ' +
+    'Read the document before you retry. Passing the undoToken back is safe: it is refused if the ' +
+    'rollback was made.'
+
+  /** Run `work` with the socket cut as soon as Grist has stored the `nth` call of `method`. */
+  async function cutAfter<T>(method: string, nth: number, work: () => Promise<T>): Promise<T> {
+    const { call } = WsConnection.prototype
+    let calls = 0
+    const spy = spyOn(WsConnection.prototype, 'call').mockImplementation(async function (
+      this: WsConnection,
+      name,
+      ...args
+    ) {
+      if (name !== method || ++calls !== nth) return await call.call(this, name, ...args)
+      await call.call(this, name, ...args)
+      const lost = call.call(this, 'fetchTable', 0, 'T')
+      this.close()
+      return await lost
+    })
+    return await work().finally(() => spy.mockRestore())
+  }
+
+  const add = { op: 'add_records' as const, tableId: 'T', records: [{ N: 5 }] }
+  const change = {
+    op: 'update_where' as const,
+    tableId: 'T',
+    where: { N: 1 },
+    set: { N: 2 }
+  }
+  const stored = async (docId: string) =>
+    (await sql<{ N: number }>(docId, 'SELECT N FROM T ORDER BY id')).map((r) => r.N)
+
+  async function docWithRow(name: string): Promise<string> {
+    const docId = await createTestDoc(env, wsId, name)
+    await createTable(env, docId, 'T', intColumns('N'))
+    await addRecords(env, docId, 'T', [{ N: 1 }])
+    return docId
+  }
+
+  test('the first write: partial, no token, and never "nothing to undo"', async () => {
+    const docId = await docWithRow('DocLostFirst')
+    const result = await cutAfter('applyUserActions', 1, () =>
+      runApplySpec(env, { docId, operations: [add] })
+    )
+    expect(await stored(docId)).toEqual([1, 5])
+    expect(result).toMatchObject({ success: false, partial: true, unconfirmedWrite: LOST_WRITE })
+    expect(result.undoToken).toBeUndefined()
+    expect(result.reverted).toEqual({
+      attempted: false,
+      reverted: false,
+      note: 'nothing was rolled back'
+    })
+    expect(result.message).toBe(
+      `Operation 0 (add_records) failed: WebSocket closed before response. nothing was rolled back. ${LOST_WRITE}`
+    )
+  }, 60_000)
+
+  test('a later write: the token of the writes before it is refused', async () => {
+    const docId = await docWithRow('DocLostSecond')
+    const result = await cutAfter('applyUserActions', 2, () =>
+      runApplySpec(env, { docId, operations: [change, add] })
+    )
+    expect(await stored(docId)).toEqual([2, 5])
+    expect(result).toMatchObject({ success: false, failedOpIndex: 1, unconfirmedWrite: LOST_WRITE })
+    expect(result.message).toContain(LOST_WRITE)
+    await expect(undo(docId, result.undoToken)).rejects.toThrow(/refused/)
+  }, 60_000)
+
+  test('the rollback: the spec is gone, the report says so, and the token is refused', async () => {
+    const docId = await doubling('DocLostRollback')
+    const missing = {
+      op: 'update_records' as const,
+      tableId: 'T',
+      updates: [{ id: 99, fields: { N: 3 } }]
+    }
+    const result = await cutAfter('applyUserActionsById', 1, () =>
+      runApplySpec(env, { docId, operations: [change, missing] })
+    )
+    expect(await stored(docId)).toEqual([1, 2])
+    expect(result).toMatchObject({ success: false, unconfirmedWrite: LOST_ROLLBACK })
+    expect(result.message).toContain(
+      'Any change the committed applies made may still be on the doc'
+    )
+    await expect(undo(docId, result.undoToken)).rejects.toThrow(/refused/)
+  }, 60_000)
+
+  test('mode:"undo": told to pass the token again, which is refused because the undo was made', async () => {
+    const docId = await docWithRow('DocLostUndo')
+    const { undoToken } = await runApplySpec(env, { docId, operations: [add] })
+    await expect(cutAfter('applyUserActionsById', 1, () => undo(docId, undoToken))).rejects.toThrow(
+      'The connection to Grist closed before it answered the undo, so the undo may have been made. ' +
+        'Pass the same token again: it is refused if the undo was made.'
+    )
+    expect(await stored(docId)).toEqual([1])
+    await expect(undo(docId, undoToken)).rejects.toThrow(/refused/)
+  }, 60_000)
+})
+
+describe('an undo or rollback of a deletion brings back what the trigger columns held', () => {
+  let docId: string
+  const cells = () => sql<Record<string, unknown>>(docId, 'SELECT * FROM Sold ORDER BY id')
+
+  beforeAll(async () => {
+    docId = await createTestDoc(env, wsId, 'DocTriggers')
+    const trigger = (colId: string, type: string, formula: string, recalcDeps: string[]) => ({
+      op: 'add_column' as const,
+      tableId: 'Sold',
+      column: { colId, type, formula, isFormula: false, recalcDeps }
+    })
+    await runApplySpec(env, {
+      docId,
+      operations: [
+        { op: 'add_table', tableId: 'Product', columns: [{ colId: 'Price', type: 'Numeric' }] },
+        { op: 'add_records', tableId: 'Product', records: [{ Price: 1.5 }, { Price: 0 }] },
+        {
+          op: 'add_table',
+          tableId: 'Sold',
+          columns: [
+            { colId: 'Item', type: 'Ref:Product' },
+            { colId: 'Qty', type: 'Int' }
+          ]
+        },
+        trigger('PriceAtSale', 'Numeric', '$Item.Price', ['Item']),
+        trigger('Updated', 'DateTime:Europe/London', 'NOW()', ['Item', 'Qty']),
+        {
+          op: 'add_records',
+          tableId: 'Sold',
+          records: [
+            { Item: 1, Qty: 1, Updated: 1700000000 },
+            { Item: 2, Qty: 2, Updated: 1700000001 },
+            { Item: 1, Qty: 3, Updated: 1700000002 }
+          ]
+        },
+        { op: 'update_where', tableId: 'Product', where: { Price: [0, 1.5] }, set: { Price: 9 } }
+      ]
+    })
+  }, 90_000)
+
+  const missing = {
+    op: 'update_records' as const,
+    tableId: 'Sold',
+    updates: [{ id: 99, fields: { Qty: 3 } }]
+  }
+  const specs: Array<[string, SpecOperations]> = [
+    ['remove_records', [{ op: 'remove_records', tableId: 'Sold', rowIds: [1, 2, 77] }]],
+    [
+      'remove_records of a repeated row id',
+      [{ op: 'remove_records', tableId: 'Sold', rowIds: [1, 1] }]
+    ],
+    ['delete_where', [{ op: 'delete_where', tableId: 'Sold', where: { Qty: [2, 3] } }]],
+    [
+      'an edit of a dependency, then the deletion',
+      [
+        { op: 'update_records', tableId: 'Sold', updates: [{ id: 1, fields: { Qty: 8 } }] },
+        { op: 'remove_records', tableId: 'Sold', rowIds: [1, 3] },
+        { op: 'add_records', tableId: 'Sold', records: [{ Item: 1, Qty: 1 }] }
+      ]
+    ]
+  ]
+  test.each(specs)(
+    '%s',
+    async (_name, operations) => {
+      const before = await cells()
+      expect(before.map((r) => [r.PriceAtSale, r.Updated])).toEqual([
+        [1.5, 1700000000],
+        [0, 1700000001],
+        [1.5, 1700000002]
+      ])
+      const applied = await runApplySpec(env, { docId, operations })
+      expect(applied.success).toBe(true)
+      expect(await cells()).not.toEqual(before)
+      const older = await runApplySpec(env, {
+        docId,
+        operations: [
+          { op: 'update_records', tableId: 'Product', updates: [{ id: 1, fields: { Price: 10 } }] }
+        ]
+      })
+      expect((await undo(docId, older.undoToken)).success).toBe(true)
+      expect((await undo(docId, applied.undoToken)).success).toBe(true)
+      expect(await cells()).toEqual(before)
+      await expect(undo(docId, applied.undoToken)).rejects.toThrow(/already records an undo/)
+
+      const failed = await runApplySpec(env, { docId, operations: [...operations, missing] })
+      expect(failed.reverted?.reverted).toBe(true)
+      expect(await cells()).toEqual(before)
+    },
+    60_000
+  )
+
+  test('rows a user may delete but not write to are deleted, and the report says what an undo recalculates', async () => {
+    await createTable(env, docId, 'Clerk', intColumns('N'))
+    await runApplySpec(env, {
+      docId,
+      operations: [
+        {
+          op: 'add_column',
+          tableId: 'Clerk',
+          column: {
+            colId: 'Twice',
+            type: 'Int',
+            formula: '$N * 2',
+            isFormula: false,
+            recalcDeps: ['N']
+          }
+        },
+        { op: 'add_records', tableId: 'Clerk', records: [{ N: 1, Twice: 7 }] }
+      ]
+    })
+    await addAccessRule(docId, 'Clerk', 'user.Access != OWNER', '-U')
+    const asClerk = (operations: SpecOperations) =>
+      asEditor(() => runApplySpec(env, { docId, operations }))
+
+    const refused = await asClerk([
+      { op: 'add_records', tableId: 'Clerk', records: [{ N: 2, Twice: 9 }] }
+    ])
+    expect(refused.message).toContain(
+      'update access rules. Grist runs the trigger formula of Twice over the value a new row is given, so ' +
+        "the tool writes the value again, which access rules refuse to this API key's user. Fix: leave Twice out of the records."
+    )
+    expect(await sql(docId, 'SELECT N, Twice FROM Clerk')).toEqual([{ N: 1, Twice: 7 }])
+
+    const removed = await asClerk([{ op: 'delete_where', tableId: 'Clerk', where: { N: 1 } }])
+    expect(removed.applied?.[0]?.summary).toBe(
+      'delete_where Clerk: deleted 1 row(s). An undo or rollback brings these rows back with Twice ' +
+        'calculated anew by the trigger formula, because Grist lets you delete these rows but not write to them'
+    )
+    expect((await undo(docId, removed.undoToken)).success).toBe(true)
+    expect(await sql(docId, 'SELECT N, Twice FROM Clerk')).toEqual([{ N: 1, Twice: 2 }])
+  }, 60_000)
+
+  test('a trigger value hidden from its writer is not written again, and the report is incomplete', async () => {
+    const own = await createTestDoc(env, wsId, 'DocVeiled')
+    await createTable(env, own, 'Veiled', intColumns('N'))
+    await runApplySpec(env, {
+      docId: own,
+      operations: [
+        {
+          op: 'add_column',
+          tableId: 'Veiled',
+          column: {
+            colId: 'Twice',
+            type: 'Int',
+            formula: '$N * 2',
+            isFormula: false,
+            recalcDeps: ['N']
+          }
+        }
+      ]
+    })
+    await addAccessRule(own, 'Veiled', 'user.Access != OWNER and rec.N == 2', '-R', 'Twice')
+    const added = await asEditor(() =>
+      runApplySpec(env, {
+        docId: own,
+        operations: [
+          {
+            op: 'add_records',
+            tableId: 'Veiled',
+            records: [
+              { N: 2, Twice: 9 },
+              { N: 3, Twice: 9 }
+            ]
+          }
+        ]
+      })
+    )
+    expect(added.success).toBe(true)
+    expect(added.formulaCheckIncomplete).toBe(
+      "access rules hide part of this document from this API key's user, so an error, a text Grist could " +
+        'not read, or a value a trigger formula replaced can be missing here'
+    )
+    expect(await sql(own, 'SELECT N, Twice FROM Veiled')).toEqual([
+      { N: 2, Twice: 4 },
+      { N: 3, Twice: 9 }
+    ])
+  }, 60_000)
+
+  const HELD = [
+    { N: 1, Twice: 7 },
+    { N: 2, Twice: 8 }
+  ]
+  const twice = (own: string) => sql(own, 'SELECT N, Twice FROM T ORDER BY id')
+  const removeBoth = { op: 'remove_records' as const, tableId: 'T', rowIds: [1, 2] }
+  const SECOND_ROW = 'user.Access != OWNER and rec.N == 2'
+
+  test.each([
+    ['delete', '-D', 'nothing to undo'],
+    ['update nor delete', '-UD', 'nothing to undo']
+  ])(
+    'a deletion refused for a row that the user may not %s changes nothing',
+    async (_, permissions, note) => {
+      const own = await doubling('DocBarredRow')
+      await addAccessRule(own, 'T', SECOND_ROW, permissions)
+      const refused = await asEditor(() =>
+        runApplySpec(env, { docId: own, operations: [removeBoth] })
+      )
+      expect(refused.message).toBe(
+        `Operation 0 (remove_records) failed: Blocked by row delete access rules. ${note}.`
+      )
+      expect(await twice(own)).toEqual(HELD)
+    },
+    60_000
+  )
+
+  test('a deletion refused for one row, by a user who may write to none: the report says what Grist recalculated', async () => {
+    const own = await doubling('DocBarredBoth')
+    await addAccessRule(own, 'T', SECOND_ROW, '-D')
+    await addAccessRule(own, 'T', 'user.Access != OWNER', '-U', 'Twice')
+    const refused = await asEditor(() =>
+      runApplySpec(env, { docId: own, operations: [removeBoth] })
+    )
+    expect(refused.message).toBe(
+      'Operation 0 (remove_records) failed: Blocked by row delete access rules. nothing was rolled back. ' +
+        'Grist made the deletion before it refused it, and put the rows back with Twice calculated anew by ' +
+        'the trigger formula.'
+    )
+    expect(await twice(own)).toEqual([
+      { N: 1, Twice: 2 },
+      { N: 2, Twice: 4 }
+    ])
+  }, 60_000)
+
+  test('a deletion that Grist fails because of the refusal just before it is sent again', async () => {
+    const own = await doubling('DocInherited')
+    await addAccessRule(own, 'T', SECOND_ROW, '-D')
+    await addAccessRule(own, 'T', 'user.Access != OWNER', '-U', 'Twice')
+    const rows = Array.from({ length: 40 }, () => ({ N: 5 }))
+    const rowIds = await addRecords(env, own, 'T', rows)
+    // Grist fails about one in four of them, by a matter of milliseconds.
+    const messages = await asEditor(async () => {
+      const seen: string[] = []
+      for (const rowId of rowIds) {
+        const removal = { op: 'remove_records' as const, tableId: 'T', rowIds: [rowId] }
+        seen.push((await runApplySpec(env, { docId: own, operations: [removal] })).message)
+      }
+      return seen
+    })
+    expect(messages.filter((message) => !message.startsWith('Committed 1 operation'))).toEqual([])
+    expect(await twice(own)).toHaveLength(2)
+  }, 60_000)
+
+  test('a document over its data limit takes the deletion alone', async () => {
+    const own = await doubling('DocDeleteOnly')
+    const { applyUserActions } = DocHandle.prototype
+    const spy = spyOn(DocHandle.prototype, 'applyUserActions').mockImplementation(async function (
+      this: DocHandle,
+      actions
+    ) {
+      if (actions.some(([name]) => name !== 'BulkRemoveRecord'))
+        throw new Error('Document is in delete-only mode')
+      return await applyUserActions.call(this, actions)
+    })
+    const removed = await runApplySpec(env, { docId: own, operations: [removeBoth] }).finally(() =>
+      spy.mockRestore()
+    )
+    expect(removed.applied?.[0]?.summary).toContain('Twice calculated anew by the trigger formula')
+    expect(await twice(own)).toEqual([])
+  }, 60_000)
+
+  test('no trigger formula runs in an on-demand table, or once it is cleared, so its rows are added and deleted as any other', async () => {
+    const add = { op: 'add_records' as const, tableId: 'T', records: [{ N: 3, Twice: 9 }] }
+    const settings: UserAction[] = [
+      ['UpdateRecord', '_grist_Tables', 2, { onDemand: true }],
+      ['ModifyColumn', 'T', 'Twice', { formula: '' }]
+    ]
+    for (const setting of settings) {
+      const own = await doubling('DocNoTrigger')
+      await rest(env, 'POST', `/docs/${own}/apply`, [setting])
+      await rest(env, 'POST', `/docs/${own}/force-reload`)
+      await addAccessRule(own, 'T', 'user.Access != OWNER', '-U')
+      const result = await asEditor(() =>
+        runApplySpec(env, { docId: own, operations: [removeBoth, add] })
+      )
+      expect(result.message).toStartWith('Committed 2 operation(s)')
+      expect(result.applied?.[0]?.summary).not.toContain('calculated anew')
+      expect(await twice(own)).toEqual([{ N: 3, Twice: 9 }])
+    }
+  }, 90_000)
+
+  test('one token undoes an add and a deletion of the same row in an on-demand table, beside a write to another table', async () => {
+    const own = await doubling('DocOnDemandUndo')
+    await createTable(env, own, 'Log', textColumns('K'))
+    const before = await twice(own)
+    await rest(env, 'POST', `/docs/${own}/apply`, [
+      ['UpdateRecord', '_grist_Tables', 2, { onDemand: true }]
+    ])
+    await rest(env, 'POST', `/docs/${own}/force-reload`)
+    const { undoToken } = await runApplySpec(env, {
+      docId: own,
+      operations: [
+        { op: 'add_records', tableId: 'T', records: [{ N: 3 }] },
+        { op: 'remove_records', tableId: 'T', rowIds: [3] },
+        { op: 'add_records', tableId: 'Log', records: [{ K: 'a' }] }
+      ]
+    })
+    await undo(own, undoToken)
+    expect(await twice(own)).toEqual(before)
+    expect(await sql(own, 'SELECT K FROM Log')).toEqual([])
+
+    const { undoToken: second } = await runApplySpec(env, {
+      docId: own,
+      operations: [
+        { op: 'remove_records', tableId: 'T', rowIds: [1] },
+        { op: 'remove_records', tableId: 'T', rowIds: [1] },
+        { op: 'add_records', tableId: 'T', records: [{ N: 4 }, { N: 5, Twice: 1 }] },
+        { op: 'add_records', tableId: 'T', records: [{ N: 6 }] }
+      ]
+    })
+    expect(await twice(own)).toEqual([
+      ...before.slice(1),
+      { N: 4, Twice: 0 },
+      { N: 5, Twice: 1 },
+      { N: 6, Twice: 0 }
+    ])
+    await undo(own, second)
+    expect(await twice(own)).toEqual(before)
+  }, 60_000)
+})
+
+describe('a refused write leaves the trigger columns of the rows its spec had changed as they were', () => {
+  const update = (tableId: string, id: number, fields: Record<string, string | number>) => ({
+    op: 'update_records' as const,
+    tableId,
+    updates: [{ id, fields }]
+  })
+  const missing = update('T', 999, { K: 'z' })
+  const trigger = (colId: string, formula: string, recalc: object) => ({
+    op: 'add_column' as const,
+    tableId: 'T',
+    column: { colId, type: 'Numeric', formula, isFormula: false, ...recalc }
+  })
+  let docId: string
+  const cells = async () => ({
+    P: await sql(docId, 'SELECT * FROM P ORDER BY id'),
+    T: await sql(docId, 'SELECT * FROM T ORDER BY id')
+  })
+  /** Grist runs a trigger formula that a refused call left waiting at the next write anyone makes. */
+  const anotherWrite = () =>
+    rest(env, 'POST', `/docs/${docId}/apply`, [['AddRecord', 'Log', null, { K: 'x' }]])
+
+  beforeAll(async () => {
+    docId = await createTestDoc(env, wsId, 'DocRefused')
+    await runApplySpec(env, {
+      docId,
+      operations: [
+        { op: 'add_table', tableId: 'P', columns: [{ colId: 'X', type: 'Numeric' }] },
+        { op: 'add_table', tableId: 'Log', columns: [{ colId: 'K', type: 'Text' }] },
+        {
+          op: 'add_table',
+          tableId: 'T',
+          columns: [
+            { colId: 'K', type: 'Text' },
+            { colId: 'N', type: 'Numeric' },
+            { colId: 'Item', type: 'Ref:P' },
+            { colId: 'Now', type: 'Any', formula: '$Item.X' }
+          ]
+        },
+        trigger('Price', '($N or 0) * 9', { recalcDeps: ['N'] }),
+        trigger('Bought', '$Item.X * 100', { recalcDeps: ['Item'] }),
+        trigger('Seen', '$Now * 1000', { recalcDeps: ['Now'] }),
+        trigger('Edits', '(value or 0) + 1', { recalcWhen: 'manual' }),
+        { op: 'add_records', tableId: 'P', records: [{ X: 1 }, { X: 2 }] },
+        {
+          op: 'add_records',
+          tableId: 'T',
+          records: [
+            { K: 'a', N: 1, Item: 1 },
+            { K: 'b', N: 2, Item: 2 }
+          ]
+        }
+      ]
+    })
+    const held = { Price: [0.5, 1.5], Bought: [0.5, 1.5], Seen: [0.5, 1.5], Edits: [5, 6] }
+    await withDoc(env, docId, (doc) =>
+      doc.applyUserActions([['ApplyDocActions', [['BulkUpdateRecord', 'T', [1, 2], held]]]])
+    )
+  }, 90_000)
+
+  const shapes: Array<[string, SpecOperations]> = [
+    [
+      'two updates in one operation',
+      [
+        {
+          op: 'update_records',
+          tableId: 'T',
+          updates: [
+            { id: 1, fields: { N: 50 } },
+            { id: 999, fields: { K: 'z' } }
+          ]
+        }
+      ]
+    ],
+    ['two update operations', [update('T', 1, { N: 50 }), missing]],
+    ['an update in another table', [update('T', 1, { N: 50 }), update('P', 999, { X: 5 })]],
+    [
+      'an upsert first',
+      [
+        {
+          op: 'upsert_records',
+          tableId: 'T',
+          records: [{ require: { K: 'a' }, fields: { N: 50 } }]
+        },
+        missing
+      ]
+    ],
+    [
+      'a referenced row removed first',
+      [{ op: 'remove_records', tableId: 'P', rowIds: [1] }, missing]
+    ],
+    ['a referenced row changed first', [update('P', 1, { X: 7 }), missing]]
+  ]
+  test.each(shapes)(
+    '%s',
+    async (_, operations) => {
+      const before = await cells()
+      const refused = await runApplySpec(env, { docId, operations })
+      expect(refused).toMatchObject({ success: false, reverted: { reverted: true } })
+      expect(refused.message).toContain('non-existent record #999')
+      await anotherWrite()
+      expect(await cells()).toEqual(before)
+    },
+    60_000
+  )
+
+  /** Edits row 1 and row 2 in turn, each naming a column of its own, so that no two share an action. */
+  const alternating = (count: number): SpecOperations => [
+    {
+      op: 'update_records',
+      tableId: 'T',
+      updates: Array.from({ length: count }, (_, i) => ({
+        id: 2 - (i % 2),
+        fields: Object.fromEntries([i % 2 ? ['N', i + 100] : ['K', `edit ${i}`]])
+      }))
+    }
+  ]
+
+  test('one token undoes every call of a spec, and brings back a trigger value that a later upsert was matched on', async () => {
+    const before = await cells()
+    const upsertOnPrice = {
+      op: 'upsert_records' as const,
+      tableId: 'T',
+      records: [{ require: { Price: 77 }, fields: { K: 'new' } }]
+    }
+    for (const operations of [
+      [update('T', 2, { N: 50 }), upsertOnPrice],
+      [...alternating(40), ...alternating(30)]
+    ]) {
+      const applied = await runApplySpec(env, { docId, operations })
+      expect(applied.success).toBe(true)
+      expect(applied.undoToken?.actionNums.length).toBeGreaterThan(1)
+      expect((await undo(docId, applied.undoToken)).success).toBe(true)
+      await anotherWrite()
+      expect(await cells()).toEqual(before)
+    }
+  }, 60_000)
+
+  test('a client that stops waiting between two of the calls gets every one rolled back', async () => {
+    const before = await cells()
+    const controller = new AbortController()
+    const { applyUserActions } = DocHandle.prototype
+    let calls = 0
+    const spy = spyOn(DocHandle.prototype, 'applyUserActions').mockImplementation(async function (
+      this: DocHandle,
+      actions
+    ) {
+      if (++calls === 20) controller.abort()
+      return await applyUserActions.call(this, actions)
+    })
+    const stopped = await runApplySpec(
+      env,
+      { docId, operations: alternating(40) },
+      controller.signal
+    ).finally(() => spy.mockRestore())
+    expect(stopped).toMatchObject({ success: false, reverted: { reverted: true } })
+    expect(calls).toBe(20)
+    await anotherWrite()
+    expect(await cells()).toEqual(before)
+  }, 60_000)
+
+  test('a spec of more writes than the document’s history keeps is refused while it can still be rolled back', async () => {
+    const before = await cells()
+    const refused = await runApplySpec(env, { docId, operations: alternating(1001) })
+    expect(refused).toMatchObject({ success: false, reverted: { reverted: true } })
+    expect(refused.message).toStartWith(
+      'Operation 0 (update_records) failed: the spec needs more than 1000 writes, and Grist keeps only ' +
+        "the last 1000 in a document's history, so a longer spec cannot be relied on to undo. Fix: split " +
+        'the spec, or put records that name the same columns next to each other in one operation, which ' +
+        'sends them in one write.'
+    )
+    expect(await cells()).toEqual(before)
+  }, 60_000)
+
+  test('nor does an upsert that Grist refuses after adding its new rows', async () => {
+    const own = await createTestDoc(env, wsId, 'DocPartWay')
+    const setUp: UserAction[] = [
+      ['AddTable', 'Seat', [{ id: 'Row', type: 'Text', isFormula: false }]],
+      [
+        'AddTable',
+        'Guest',
+        [
+          { id: 'Name', type: 'Text', isFormula: false },
+          { id: 'Seat', type: 'Ref:Seat', isFormula: false }
+        ]
+      ],
+      ['BulkAddRecord', 'Seat', [null], { Row: ['A'] }],
+      ['BulkAddRecord', 'Guest', [null], { Name: ['Ann'] }],
+      ['AddReverseColumn', 'Guest', 'Seat'],
+      ['ModifyColumn', 'Seat', 'Guest', { type: 'Ref:Guest' }]
+    ]
+    await rest(env, 'POST', `/docs/${own}/apply`, setUp)
+    const refusedUpsert = (added: string, matched = 'Ann'): SpecOperations => [
+      {
+        op: 'upsert_records',
+        tableId: 'Guest',
+        records: [added, matched].map((Name) => ({ require: { Name }, fields: { Seat: 1 } }))
+      }
+    ]
+    const upsert = refusedUpsert('Bob')
+    const refused = 'Operation 0 (upsert_records) failed: [Sandbox] UniqueReferenceError UNIQUE '
+    const before = await runApplySpec(env, { docId: own, operations: upsert })
+    expect(before.message).toBe(`${refused}reference constraint violated. nothing to undo.`)
+
+    await runApplySpec(env, {
+      docId: own,
+      operations: [
+        {
+          op: 'add_column',
+          tableId: 'Seat',
+          column: {
+            colId: 'Taken',
+            type: 'Int',
+            formula: '$Guest.id',
+            isFormula: false,
+            recalcDeps: ['Guest']
+          }
+        },
+        { op: 'update_records', tableId: 'Seat', updates: [{ id: 1, fields: { Taken: 7 } }] }
+      ]
+    })
+    const after = await runApplySpec(env, { docId: own, operations: upsert })
+    expect(after.message).toStartWith(
+      `${refused}reference constraint violated. Grist applied the rollback`
+    )
+    await rest(env, 'POST', `/docs/${own}/apply`, [['UpdateRecord', 'Guest', 1, { Name: 'An' }]])
+    expect(await sql(own, 'SELECT Taken FROM Seat')).toEqual([{ Taken: 7 }])
+
+    const fee = { colId: 'Fee', type: 'Int', formula: '9', isFormula: false }
+    await runApplySpec(env, {
+      docId: own,
+      operations: [
+        { op: 'remove_column', tableId: 'Seat', colId: 'Taken' },
+        { op: 'add_column', tableId: 'Guest', column: fee },
+        update('Guest', 1, { Name: 'Ann' }),
+        { op: 'add_records', tableId: 'Guest', records: [{ Name: 'Cy', Fee: 5 }] }
+      ]
+    })
+    const removal = { op: 'remove_records' as const, tableId: 'Guest', rowIds: [2] }
+    await runApplySpec(env, { docId: own, operations: [removal, ...upsert] })
+    await rest(env, 'POST', `/docs/${own}/apply`, [['UpdateRecord', 'Guest', 1, { Name: 'Al' }]])
+    expect(await sql(own, 'SELECT Fee FROM Guest WHERE id = 2')).toEqual([{ Fee: 5 }])
+
+    await runApplySpec(env, { docId: own, operations: upsert })
+    const corrected = { Name: 'Bob', Fee: 6 }
+    await runApplySpec(env, {
+      docId: own,
+      operations: [{ op: 'add_records', tableId: 'Guest', records: [corrected] }]
+    })
+    expect(await sql(own, 'SELECT Fee FROM Guest WHERE id = 3')).toEqual([{ Fee: 6 }])
+
+    const controller = new AbortController()
+    const real = DocHandle.prototype.applyUserActions
+    const spy = spyOn(DocHandle.prototype, 'applyUserActions').mockImplementation(async function (
+      this: DocHandle,
+      actions
+    ) {
+      return await real.call(this, actions).finally(() => controller.abort())
+    })
+    const cancelled = await runApplySpec(
+      env,
+      { docId: own, operations: refusedUpsert('Dee', 'Al') },
+      controller.signal
+    ).finally(() => spy.mockRestore())
+    expect(cancelled.message).toEndWith('so check those rows after it.')
+
+    const { call } = WsConnection.prototype
+    const overlap = spyOn(WsConnection.prototype, 'call').mockImplementation(function (
+      this: WsConnection,
+      method,
+      ...args
+    ) {
+      return method === 'applyUserActionsById'
+        ? Promise.reject(new Error('Cannot start a bundle while one is already in progress'))
+        : call.call(this, method, ...args)
+    })
+    const stranded = await runApplySpec(env, {
+      docId: own,
+      operations: [
+        { op: 'add_column', tableId: 'Guest', column: { colId: 'Left', type: 'Text' } },
+        ...refusedUpsert('Eve', 'Al')
+      ]
+    }).finally(() => overlap.mockRestore())
+    expect(stranded.reverted?.reverted).toBe(false)
+    expect(stranded.undoToken?.actionNums).toHaveLength(1)
+  }, 60_000)
+
+  test('nor does a refused spec that adds rows, where trigger formulas run on new rows only, leave one to run on a row with the same id', async () => {
+    const own = await createTestDoc(env, wsId, 'DocNewRowsOnly')
+    const price = { colId: 'Price', type: 'Numeric', formula: '9', isFormula: false }
+    await runApplySpec(env, {
+      docId: own,
+      operations: [
+        { op: 'add_table', tableId: 'T', columns: [{ colId: 'K', type: 'Text' }, price] },
+        {
+          op: 'add_records',
+          tableId: 'T',
+          records: [
+            { K: 'a', Price: 0.5 },
+            { K: 'b', Price: 1.5 }
+          ]
+        }
+      ]
+    })
+    const prices = () => sql(own, 'SELECT Price FROM T ORDER BY id')
+    const held = [{ Price: 0.5 }, { Price: 1.5 }]
+    const add = (fields: Record<string, string | number>) => ({
+      op: 'add_records' as const,
+      tableId: 'T',
+      records: [fields]
+    })
+    const removals: SpecOperations = [
+      { op: 'remove_records', tableId: 'T', rowIds: [2] },
+      { op: 'delete_where', tableId: 'T', where: { K: 'b' } }
+    ]
+    const upsert = {
+      op: 'upsert_records' as const,
+      tableId: 'T',
+      records: [{ require: { K: 'c' }, fields: {} }]
+    }
+    for (const removal of removals) {
+      for (const adding of [add({ K: 'c' }), upsert]) {
+        const operations = [removal, adding, missing]
+        const refused = await runApplySpec(env, { docId: own, operations })
+        expect(refused).toMatchObject({ success: false, reverted: { reverted: true } })
+        await rest(env, 'POST', `/docs/${own}/apply`, [['UpdateRecord', 'T', 1, { K: 'a' }]])
+        expect(await prices()).toEqual(held)
+      }
+    }
+    await runApplySpec(env, { docId: own, operations: [add({ K: 'c' }), missing] })
+    await runApplySpec(env, { docId: own, operations: [add({ K: 'c', Price: 2.5 })] })
+    expect(await prices()).toEqual([...held, { Price: 2.5 }])
+  }, 60_000)
+
+  test('an undo that Grist refuses part-way: the report says what can still change', async () => {
+    const own = await doubling('DocUndoPartWay')
+    const post = (actions: UserAction[]) => rest(env, 'POST', `/docs/${own}/apply`, actions)
+    const refusal = async () => {
+      const operations = [update('T', 2, { N: 20 }), update('T', 1, { N: 10, Twice: 7 })]
+      const { undoToken } = await runApplySpec(env, { docId: own, operations })
+      await post([['BulkRemoveRecord', 'T', [2]]])
+      const message = await undo(own, undoToken).then(String, (err: Error) => err.message)
+      await post([['AddRecord', 'T', 2, { N: 2 }]])
+      return message
+    }
+    const rowOne = async () => (await sql(own, 'SELECT N, Twice FROM T ORDER BY id'))[0]
+    expect(await refusal()).toMatch(
+      /^Undo was refused.* with explicit operations\. At the next write to the document Grist can still run trigger formulas again on rows that this had reached before it was refused, so check those rows after it\.$/
+    )
+    expect(await rowOne()).toEqual({ N: 10, Twice: 20 })
+
+    await post([['ModifyColumn', 'T', 'Twice', { formula: '' }]])
+    expect(await refusal()).toMatch(/^Undo was refused.* with explicit operations\.$/)
+    expect(await rowOne()).toEqual({ N: 10, Twice: 7 })
+  }, 60_000)
+
+  test('a document with no recomputing trigger column has its operations sent together, as before', async () => {
+    const own = await createTestDoc(env, wsId, 'DocTogether')
+    await createTable(env, own, 'T', textColumns('K', 'N'))
+    await addRecords(env, own, 'T', [{ K: 'a' }, { K: 'b' }])
+    const calls = async () => {
+      const { applyUserActions } = DocHandle.prototype
+      const sizes: number[] = []
+      const spy = spyOn(DocHandle.prototype, 'applyUserActions').mockImplementation(async function (
+        this: DocHandle,
+        actions
+      ) {
+        sizes.push(actions.length)
+        return await applyUserActions.call(this, actions)
+      })
+      const applied = await runApplySpec(env, { docId: own, operations: alternating(30) })
+      spy.mockRestore()
+      expect(applied.success).toBe(true)
+      return sizes
+    }
+    expect(await calls()).toEqual([30])
+
+    const stamp = { colId: 'Edited', type: 'Int', formula: '(value or 0) + 1', isFormula: false }
+    const newRowsOnly: SpecOperations = [{ op: 'add_column', tableId: 'T', column: stamp }]
+    await runApplySpec(env, { docId: own, operations: newRowsOnly })
+    expect(await calls()).toEqual([30])
+
+    await runApplySpec(env, {
+      docId: own,
+      operations: [
+        {
+          op: 'modify_column',
+          tableId: 'T',
+          colId: 'Edited',
+          changes: { recalcWhen: 'manual' }
+        }
+      ]
+    })
+    expect(await calls()).toEqual(Array(30).fill(1))
+    const edits = () => sql(own, 'SELECT Edited FROM T ORDER BY id')
+    const before = await edits()
+    const refused = await runApplySpec(env, {
+      docId: own,
+      operations: [update('T', 1, { K: 'x' }), missing]
+    })
+    expect(refused.success).toBe(false)
+    await rest(env, 'POST', `/docs/${own}/apply`, [['AddTable', 'Log', [{ id: 'K' }]]])
+    expect(await edits()).toEqual(before)
+
+    const formula = ['ModifyColumn', 'T', 'Edited', { isFormula: true }]
+    await rest(env, 'POST', `/docs/${own}/apply`, [formula])
+    expect(await calls()).toEqual([30])
+  }, 60_000)
+
+  test('a schema change that Grist refuses with a later one leaves the trigger columns as they were', async () => {
+    const own = await createTestDoc(env, wsId, 'DocSchemaRefused')
+    const column = (colId: string, formula: string, recalcDeps?: string[]) => ({
+      op: 'add_column' as const,
+      tableId: 'T',
+      column: {
+        colId,
+        type: 'Numeric',
+        formula,
+        isFormula: !recalcDeps,
+        ...(recalcDeps ? { recalcDeps } : {})
+      }
+    })
+    const modify = (colId: string, changes: object) => ({
+      op: 'modify_column' as const,
+      tableId: 'T',
+      colId,
+      changes
+    })
+    await rest(env, 'POST', `/docs/${own}/apply`, [
+      ['AddTable', 'O', [{ id: 'A', type: 'Text', isFormula: false }]],
+      [
+        'AddTable',
+        'T',
+        [
+          { id: 'N', type: 'Numeric', isFormula: false },
+          { id: 'Mate', type: 'Ref:O', isFormula: false }
+        ]
+      ],
+      ['AddReverseColumn', 'T', 'Mate']
+    ])
+    await runApplySpec(env, {
+      docId: own,
+      operations: [
+        column('Double', '$N * 2'),
+        column('Late', '$H'),
+        column('OnN', '$N * 9', ['N']),
+        column('OnDouble', '$Double', ['Double']),
+        column('OnLate', '3', ['Late']),
+        {
+          op: 'add_records',
+          tableId: 'T',
+          records: [{ N: 1, OnN: 0.5, OnDouble: 1.5, OnLate: 2.5 }]
+        }
+      ]
+    })
+    const held = () => sql(own, 'SELECT OnN, OnDouble, OnLate FROM T')
+    expect(await held()).toEqual([{ OnN: 0.5, OnDouble: 1.5, OnLate: 2.5 }])
+    for (const change of [
+      modify('Double', { formula: '$N * 1000' }),
+      modify('N', { isFormula: true, formula: '7' }),
+      { op: 'add_column' as const, tableId: 'T', column: { colId: 'H', type: 'Numeric' } }
+    ]) {
+      const operations = [change, modify('Mate', { isFormula: true, formula: '1' })]
+      const refused = await runApplySpec(env, { docId: own, operations })
+      expect(refused.success).toBe(false)
+      expect(refused.message).toContain('two-way reference')
+      await rest(env, 'POST', `/docs/${own}/apply`, [['AddRecord', 'O', null, { A: 'x' }]])
+      expect(await held()).toEqual([{ OnN: 0.5, OnDouble: 1.5, OnLate: 2.5 }])
+    }
   }, 60_000)
 })
 
@@ -581,7 +1510,7 @@ describe('mode:"undo"', () => {
     })
     try {
       // Whether the two overlap inside Grist is a matter of milliseconds, so race until they do.
-      for (let attempt = 0; attempt < 30; attempt++) {
+      for (let attempt = 0; attempt < 300; attempt++) {
         const added = await runApplySpec(env, {
           docId,
           operations: [{ op: 'add_records', tableId: 'Raced', records: [{ N: attempt }] }]
@@ -602,7 +1531,7 @@ describe('mode:"undo"', () => {
         expect((await undo(docId, token)).success).toBe(true)
         return
       }
-      throw new Error('30 pairs of concurrent undos never overlapped inside Grist')
+      throw new Error('300 pairs of concurrent undos never overlapped inside Grist')
     } finally {
       spy.mockRestore()
     }
@@ -675,7 +1604,7 @@ describe('a write Grist stores and then fails, because another undo overlapped i
     await addAccessRule(docId, 'Theirs', 'rec.N == 12345', '-R')
     expect((await historyOf(docId)).censored).toBe(true)
 
-    for (let attempt = 0; attempt < 30; attempt++) {
+    for (let attempt = 0; attempt < 300; attempt++) {
       const { outcome, engineError } = await overlapped(
         docId,
         (method, args) =>
@@ -714,12 +1643,12 @@ describe('a write Grist stores and then fails, because another undo overlapped i
       )
       return
     }
-    throw new Error('Grist never failed a stored apply in 30 overlaps')
+    throw new Error('Grist never failed a stored apply in 300 overlaps')
   }, 120_000)
 
   test('an undo: reported as landed, and the token is spent', async () => {
     const docId = await docWithTwoTables('DocOverlappedUndo')
-    for (let attempt = 0; attempt < 30; attempt++) {
+    for (let attempt = 0; attempt < 300; attempt++) {
       const before = await rowCount(docId)
       const added = await runApplySpec(env, {
         docId,
@@ -749,7 +1678,7 @@ describe('a write Grist stores and then fails, because another undo overlapped i
       await expect(undo(docId, token)).rejects.toThrow(/already records an undo of this token/)
       return
     }
-    throw new Error('Grist never failed a stored undo in 30 overlaps')
+    throw new Error('Grist never failed a stored undo in 300 overlaps')
   }, 120_000)
 })
 
@@ -1020,7 +1949,7 @@ test('a rollback that access rules stop in part does not claim the document is b
     attempted: true,
     reverted: true,
     actionNum: expect.any(Number),
-    note: `Grist applied the rollback as action #${result.reverted?.actionNum}. Access rules can stop part of an undo without an error, and Grist reports neither that nor the resulting values, so check the document before re-running`
+    note: `Grist applied the rollback as action #${result.reverted?.actionNum}. Access rules can stop part of an undo without an error, and a trigger formula can run again where the undo restores a column it depends on (recalcDeps). Grist reports neither, nor the resulting values, so check the document before re-running`
   })
   expect(result.undoToken).toBeUndefined()
 }, 90_000)

@@ -28,8 +28,8 @@
  *   segment, because both need the engine state the preceding ops produce: pages
  *   ops read live meta tables, where-ops resolve their row ids through a filtered
  *   read. So does an op with effects compile.ts cannot project (a wired column, a
- *   table or column renamed or removed). The next segment compiles against the
- *   schema re-read from the engine.
+ *   table or column renamed or removed, a column whose type Grist chose). The next
+ *   segment compiles against the schema re-read from the engine.
  * - REST appears here exactly once, for that filtered read — the only piece of
  *   this tool the Comm socket cannot carry.
  * - Every engine write goes through the session recorder, which is what makes
@@ -39,28 +39,34 @@
 import { z } from 'zod'
 import {
   baseType,
+  type ColumnInfo,
   type CompiledBatch,
   CompileError,
   type Operation as CompileOp,
   compileOps,
   convertsDays,
-  type DocSchema,
   encodeFilter,
+  fillsNewRows,
+  givenCells,
   READS_WHOLE_COLUMN,
+  recomputesColumns,
+  triggersOnNewRows,
   type WorkingSchema
 } from '../compile.js'
 import type { GristEnv } from '../env.js'
 import { rest } from '../rest.js'
 import { type RulesSync, syncColumnRules, syncRowRules } from '../rules.js'
-import { FormulaCheck, type FormulaReport, onFork } from '../validate.js'
+import { FormulaCheck, type FormulaReport, onFork, storedCells } from '../validate.js'
 import {
   type ApplyResult,
+  type CellValue,
   type DocHandle,
   type MetaRow,
   metaRows,
   OVERLAPPED,
   type RecentHistory,
   type TableDataAction,
+  UNANSWERED,
   type UserAction,
   withDoc
 } from '../ws.js'
@@ -228,7 +234,7 @@ const RecordFields = z
     'Column-named natural values, e.g. {"Name":"Alice","Due":"2026-01-31","Tags":["a","b"]}. Write a ' +
       'date as "2026-01-31", which a DateTime reads as midnight, and a time as "2026-01-31T09:30" or ' +
       '"2026-01-31T09:30:00Z": without Z or an offset it is in the column\'s zone, or UTC when its type ' +
-      'names none. A Date keeps only the day. A day or time that does not exist is refused. Any other ' +
+      'names none. A Date keeps only the day of such a text. A day or time that does not exist is refused. Any other ' +
       'text ("2026-1-31", "2026-01-31T09", "2026-01-31 9:30am", a stray space) Grist reads with the ' +
       "column's dateFormat first, which can swap day and month."
   )
@@ -328,8 +334,8 @@ const ColumnDef = z.strictObject({
         'records and whenever a recalcDeps column changes; "never" = only when triggered by hand; ' +
         '"manual" = on new records and on any manual edit of the row. Ignored on pure formula columns. ' +
         'A value an operation gives this column is kept, except where Grist runs the formula over it: ' +
-        'on a new record when recalcDeps is set, on an edit when recalcDeps names the column itself, ' +
-        'and when the value given equals the one stored while something else in the row changes.'
+        'when recalcDeps names the column itself, and on an edit when the value given equals the one ' +
+        'stored while something else in the row changes.'
     )
     .optional(),
   recalcDeps: z
@@ -451,7 +457,7 @@ const PageWidget = z.strictObject({
         'summary table, normally "<tableId>_summary_<Col>_<Col>" (ids sorted; the step’s ' +
         'resolvedWidgetTables gives its id), holding the group columns, ' +
         '`count`, and a SUM per numeric column; add more with add_column on that table (e.g. ' +
-        'formula "AVG($group.Amount)"). `columns`, `sort`, `filters` and `chart` then name the ' +
+        'formula "AVERAGE($group.Amount)"). `columns`, `sort`, `filters` and `chart` then name the ' +
         'summary table’s columns. [] groups everything into one row.'
     )
     .optional(),
@@ -935,10 +941,6 @@ const AppliedStepSchema = z.object({
   // True on a dryRun preview step (nothing was written). Set explicitly so the top-level
   // accounting never confuses a 0-match preview with a genuine 0-match no-op.
   dryRun: z.boolean().optional(),
-  // The id Grist actually assigned, read off the retValue. Differs from the requested id when the
-  // engine collision-suffixes (AddTable "People" → "People2", AddColumn "Foo" → "Foo2").
-  resolvedTableId: z.string().optional(),
-  resolvedColId: z.string().optional(),
   // Pages: the page id and its widget/section ids — minted by create_page, or the final
   // reconciled set (minted + matched, in declaration order) from set_page.
   resolvedViewRef: z.number().optional(),
@@ -969,8 +971,8 @@ const FormulaCheckIncomplete = z
   .string()
   .optional()
   .describe(
-    'Present when the formula check could not see every cell, with the reason: formulaErrors may ' +
-      'then be short, and an empty list does not mean there are no errors.'
+    'Present when the check of what the operations stored could not see every cell, with the reason: ' +
+      'formulaErrors may then be short, and an empty list does not mean there are no errors.'
   )
 
 /** The report shape — declared as the tool's outputSchema, so it is also the type the core returns. */
@@ -1003,7 +1005,16 @@ export const ApplySpecOutputSchema = z.object({
   partial: z
     .boolean()
     .optional()
-    .describe('apply mode, on failure: true if some operations had committed before the failure.'),
+    .describe(
+      'apply mode, on failure: true if some operations had committed, or may have, before the failure.'
+    ),
+  unconfirmedWrite: z
+    .string()
+    .optional()
+    .describe(
+      'apply mode, on failure: present when the connection to Grist closed before it answered a ' +
+        'write or the rollback, which may then be on the document. Read the document before you retry.'
+    ),
   failedOpIndex: z
     .number()
     .optional()
@@ -1152,10 +1163,32 @@ function tableIdsByRef(tables: TableDataAction): Map<number, string> {
 }
 
 /**
+ * What Grist does with the trigger formula of the column `colRef`. It runs none in an on-demand table,
+ * and it keeps recalcDeps when the formula is cleared.
+ */
+function triggerInfo(
+  { formula, isFormula }: Pick<ColumnInfo, 'formula' | 'isFormula'>,
+  colRef: unknown,
+  recalcWhen: unknown,
+  recalcDeps: unknown,
+  onDemand = false
+) {
+  const deps = Array.isArray(recalcDeps) ? recalcDeps : []
+  const runs = !onDemand && !isFormula && Boolean(formula)
+  const followsDeps = runs && recalcWhen === RECALC_WHEN.default && deps.length > 0
+  return {
+    recomputes: followsDeps || (runs && recalcWhen === RECALC_WHEN.manual),
+    recalcWhen: recalcWhen as number,
+    runsOnNewRows: followsDeps,
+    cleansItself: deps.includes(colRef)
+  }
+}
+
+/**
  * tableId → its columns, built from the `_grist_Tables` / `_grist_Tables_column` snapshot openDoc
  * hands back for free. This is compile.ts's whole view of the document.
  */
-function buildDocSchema(meta: Record<string, TableDataAction>): DocSchema {
+function buildDocSchema(meta: Record<string, TableDataAction>): WorkingSchema {
   const tables = meta._grist_Tables
   const columns = meta._grist_Tables_column
   if (!tables || !columns) {
@@ -1187,18 +1220,20 @@ function buildDocSchema(meta: Record<string, TableDataAction>): DocSchema {
   const recalcDeps = metaColumn(columns, 'recalcDeps')
   const visibleCols = metaColumn(columns, 'visibleCol')
   for (let i = 0; i < colIds.length; i++) {
-    const tableId = tableIdByRef.get(parentIds[i] as number)
+    const table = schema.get(tableIdByRef.get(parentIds[i] as number) ?? '')
     const colId = colIds[i]
-    if (tableId === undefined || typeof colId !== 'string') continue
+    if (table === undefined || typeof colId !== 'string') continue
     const stored = widgetOptions[i]
     const formula = formulas[i]
-    schema.get(tableId)?.columns.set(colId, {
-      type: typeof types[i] === 'string' ? (types[i] as string) : 'Any',
-      // What the write guard in compile.ts reads: a formula column refuses data writes.
+    // What the write guard in compile.ts reads: a formula column refuses data writes.
+    const computed = {
       isFormula: isFormulas[i] === true,
-      formula: typeof formula === 'string' ? formula : '',
-      recomputes: recalcWhen[i] === RECALC_WHEN.manual || Array.isArray(recalcDeps[i]),
-      recalcWhen: recalcWhen[i] as number,
+      formula: typeof formula === 'string' ? formula : ''
+    }
+    table.columns.set(colId, {
+      type: typeof types[i] === 'string' ? (types[i] as string) : 'Any',
+      ...computed,
+      ...triggerInfo(computed, columns[2][i], recalcWhen[i], recalcDeps[i], table.onDemand),
       colRef: columns[2][i],
       visibleCol: visibleCols[i] as number,
       ...(typeof stored === 'string' && stored ? { widgetOptions: stored } : {})
@@ -1305,7 +1340,7 @@ async function resolveWhere(
   tableId: string,
   where: Record<string, unknown>,
   maxRows: number,
-  schema: DocSchema
+  schema: WorkingSchema
 ): Promise<number[]> {
   const { records } = await rest<{ records: Array<{ id: number }> }>(
     env,
@@ -1434,31 +1469,30 @@ function needsWiring(c: ColumnDefSpec, onAdd: boolean): boolean {
   )
 }
 
-/**
- * The (table, resolved colId, spec) triples of one op that asked for post-write wiring. The ids
- * come off the retValue, so a collision-suffixed column (Foo → Foo2) is wired under its real id.
- */
-function columnWirings(
-  op: PlainSpecOp,
-  rets: unknown[]
-): Array<{ tableId: string; colId: string; spec: ColumnDefSpec }> {
+/** The columns of one op that asked for post-write wiring. */
+function columnWirings(op: PlainSpecOp): Array<{ colId: string; spec: ColumnDefSpec }> {
   if (op.op === 'add_table') {
-    const rv = rets[0] as { table_id?: string; columns?: string[] } | undefined
-    const tableId = rv?.table_id ?? op.tableId
-    return op.columns.flatMap((c, i) =>
-      needsWiring(c, true) ? [{ tableId, colId: rv?.columns?.[i] ?? c.colId, spec: c }] : []
-    )
+    return op.columns.flatMap((c) => (needsWiring(c, true) ? [{ colId: c.colId, spec: c }] : []))
   }
   if (op.op === 'add_column') {
-    const rv = rets[0] as { colId?: string } | undefined
-    return needsWiring(op.column, true)
-      ? [{ tableId: op.tableId, colId: rv?.colId ?? op.column.colId, spec: op.column }]
-      : []
+    return needsWiring(op.column, true) ? [{ colId: op.column.colId, spec: op.column }] : []
   }
   if (op.op === 'modify_column' && needsWiring(op.changes, false)) {
-    return [{ tableId: op.tableId, colId: op.colId, spec: op.changes }]
+    return [{ colId: op.colId, spec: op.changes }]
   }
   return []
+}
+
+/** Grist stores a table or column under another id when the one asked for is taken, and reports success. */
+function assertStoredAs(opIndex: number, op: string, wanted: string, stored: unknown): void {
+  if (stored === wanted || typeof stored !== 'string') return
+  throw new OpFailure(
+    opIndex,
+    op,
+    `Grist stored "${wanted}" as "${stored}", because "${wanted}" is already the id of something that ` +
+      "access rules hide from this API key's user, or that someone else made while this call ran. " +
+      `Later operations that name "${wanted}" would reach that one. Fix: choose another id.`
+  )
 }
 
 /** A step for writes that ran through the recorder: named after the first apply, or -1 if there was none. */
@@ -1583,26 +1617,22 @@ async function wireReverse(
   const before = session.recorded.length
   const added = await applyOrFail(session, opIndex, op, [['AddReverseColumn', tableId, colId]])
   const minted = (added.retValues[0] as { colId?: string } | undefined)?.colId ?? reverseCol
-  let finalId = minted
   if (minted !== reverseCol) {
     const renamed = await applyOrFail(session, opIndex, op, [
       ['RenameColumn', refTable, minted, reverseCol]
     ])
-    finalId = typeof renamed.retValues[0] === 'string' ? renamed.retValues[0] : reverseCol
+    assertStoredAs(opIndex, op, reverseCol, renamed.retValues[0])
     // RenameColumn keeps the engine's label; the id the caller asked for is the label they meant.
     await applyOrFail(session, opIndex, op, [
-      ['ModifyColumn', refTable, finalId, { label: finalId }]
+      ['ModifyColumn', refTable, reverseCol, { label: reverseCol }]
     ])
   }
-  const renamedAway = finalId !== reverseCol
   return recordedStep(
     session,
     before,
     opIndex,
     op,
-    `Created reverse column ${refTable}.${finalId} ↔ ${tableId}.${colId}` +
-      (renamedAway ? ` (stored as "${finalId}" to avoid a collision)` : ''),
-    renamedAway ? { resolvedColId: finalId } : {}
+    `Created reverse column ${refTable}.${reverseCol} ↔ ${tableId}.${colId}`
   )
 }
 
@@ -1643,9 +1673,10 @@ async function wireColumn(
 // ─────────────────────────────────────────────────────────────────────────────
 
 interface UpsertRetVal {
-  addRecordIds?: unknown[]
-  updateRecordIds?: unknown[]
-  recordIds?: unknown[]
+  addRecordIds: number[]
+  /** The rows matched, and those written, by each record. */
+  updateRecordIds: number[][]
+  recordIds: number[][]
 }
 
 /** Above this an add_records step gives ranges, so the report does not grow with the load. */
@@ -1666,10 +1697,8 @@ const isUpsertRetVal = (v: unknown): v is UpsertRetVal =>
   typeof v === 'object' && v !== null && 'addRecordIds' in v
 
 /** Count input records the engine actually wrote: recordIds[i] non-empty (=== [] is a skip). */
-const writtenCount = (recordIds: unknown): number =>
-  Array.isArray(recordIds)
-    ? recordIds.filter((ids) => Array.isArray(ids) && ids.length > 0).length
-    : 0
+const writtenCount = (recordIds: number[][]): number =>
+  recordIds.filter((ids) => ids.length > 0).length
 
 /**
  * Fold added/updated counts across all grouped BulkAddOrUpdateRecord retValues, and
@@ -1685,8 +1714,8 @@ function summarizeUpsert(
 ): { summary: string; skipped: number } {
   const rets = retValues.filter(isUpsertRetVal)
   if (rets.length === 0) return { summary: 'applied', skipped: 0 }
-  const added = rets.reduce((n, r) => n + (r.addRecordIds?.length ?? 0), 0)
-  const updated = rets.reduce((n, r) => n + (r.updateRecordIds?.length ?? 0), 0)
+  const added = rets.reduce((n, r) => n + r.addRecordIds.length, 0)
+  const updated = rets.reduce((n, r) => n + r.updateRecordIds.flat().length, 0)
   const written = rets.reduce((n, r) => n + writtenCount(r.recordIds), 0)
   const skipped = Math.max(0, requested - written)
   const base = `${added} added, ${updated} updated`
@@ -1704,15 +1733,12 @@ function summarizeUpsert(
  * `rets` are its retValues (compile.ts keeps opIndexes parallel to actions, which is how both are
  * recovered); `solo` says the op was alone in its batch, the only case where a true isModification
  * describes it.
- *
- * biome-ignore lint/complexity/noExcessiveCognitiveComplexity: a flat exhaustive switch over the op
- * union is the intended dispatch; splitting it per-op would scatter one readable table of summaries.
  */
 function describeOp(
   op: PlainSpecOp,
   opIndex: number,
   sent: UserAction,
-  result: ApplyResult,
+  result: OpResult,
   rets: unknown[],
   solo: boolean
 ): AppliedStep {
@@ -1725,41 +1751,18 @@ function describeOp(
   }
   switch (op.op) {
     case 'add_table': {
-      // The engine collision-suffixes a duplicate table name (People → People2) and reports the
-      // resolved id in the retValue; report what was actually created, never what was requested.
-      const resolved = (rets[0] as { table_id?: string } | undefined)?.table_id ?? op.tableId
-      const renamed = resolved !== op.tableId
-      return {
-        ...base,
-        summary: renamed
-          ? `Created table ${op.tableId} as "${resolved}" (auto-renamed to avoid a name collision; ${op.columns.length} columns)`
-          : `Created table ${op.tableId} (${op.columns.length} columns)`,
-        ...(renamed ? { resolvedTableId: resolved } : {})
-      }
+      assertStoredAs(opIndex, op.op, op.tableId, (rets[0] as { table_id?: string })?.table_id)
+      return { ...base, summary: `Created table ${op.tableId} (${op.columns.length} columns)` }
     }
     case 'rename_table': {
-      const resolved = typeof rets[0] === 'string' ? rets[0] : op.newTableId
-      const renamed = resolved !== op.newTableId
-      return {
-        ...base,
-        summary: renamed
-          ? `Renamed table ${op.tableId} → ${op.newTableId}, stored as "${resolved}" (auto-renamed to avoid a collision)`
-          : `Renamed table ${op.tableId} → ${op.newTableId}`,
-        ...(renamed ? { resolvedTableId: resolved } : {})
-      }
+      assertStoredAs(opIndex, op.op, op.newTableId, rets[0])
+      return { ...base, summary: `Renamed table ${op.tableId} → ${op.newTableId}` }
     }
     case 'remove_table':
       return { ...base, summary: `Removed table ${op.tableId}` }
     case 'add_column': {
-      const resolved = (rets[0] as { colId?: string } | undefined)?.colId ?? op.column.colId
-      const renamed = resolved !== op.column.colId
-      return {
-        ...base,
-        summary: renamed
-          ? `Added column ${op.tableId}.${op.column.colId} as "${resolved}" (auto-renamed to avoid a name collision)`
-          : `Added column ${op.tableId}.${op.column.colId}`,
-        ...(renamed ? { resolvedColId: resolved } : {})
-      }
+      assertStoredAs(opIndex, op.op, op.column.colId, (rets[0] as { colId?: string })?.colId)
+      return { ...base, summary: `Added column ${op.tableId}.${op.column.colId}` }
     }
     case 'modify_column': {
       const keptAsData =
@@ -1776,15 +1779,8 @@ function describeOp(
       }
     }
     case 'rename_column': {
-      const resolved = typeof rets[0] === 'string' ? rets[0] : op.newColId
-      const renamed = resolved !== op.newColId
-      return {
-        ...base,
-        summary: renamed
-          ? `Renamed column ${op.tableId}.${op.colId} → ${op.newColId}, stored as "${resolved}" (auto-renamed to avoid a collision)`
-          : `Renamed column ${op.tableId}.${op.colId} → ${op.newColId}`,
-        ...(renamed ? { resolvedColId: resolved } : {})
-      }
+      assertStoredAs(opIndex, op.op, op.newColId, rets[0])
+      return { ...base, summary: `Renamed column ${op.tableId}.${op.colId} → ${op.newColId}` }
     }
     case 'remove_column':
       return { ...base, summary: `Removed column ${op.tableId}.${op.colId}` }
@@ -1799,8 +1795,8 @@ function describeOp(
     }
     case 'update_records':
       // BulkUpdateRecord returns null per action — the engine reports no count. The only wire signal
-      // is isModification: false ⇒ every submitted value already matched. A missing rowId would have
-      // hard-errored, so a success here means real rows.
+      // is isModification: false ⇒ every submitted value already matched. Grist fails on a missing
+      // row only when a value given differs from its type's default.
       return result.isModification
         ? {
             ...base,
@@ -1809,7 +1805,7 @@ function describeOp(
           }
         : {
             ...base,
-            summary: `update_records ${op.tableId}: 0 cells changed, submitted values already current for all ${op.updates.length} row(s)`
+            summary: `update_records ${op.tableId}: 0 cells changed, submitted values already current for all ${op.updates.length} row(s), or a row does not exist and was given only empty or default values`
           }
     case 'remove_records':
       // BulkRemoveRecord returns null AND silently tolerates already-absent ids, so the engine does
@@ -1818,7 +1814,7 @@ function describeOp(
         ...base,
         summary:
           `Removed up to ${op.rowIds.length} requested record(s) from ${op.tableId} ` +
-          '(already-absent ids are skipped silently; Grist reports no effect count)'
+          `(already-absent ids are skipped silently; Grist reports no effect count)${result.undoNote ?? ''}`
       }
     case 'upsert_records': {
       const { summary, skipped } = summarizeUpsert(rets, op.records.length)
@@ -1867,6 +1863,11 @@ interface RecordedApply {
   isModification: boolean
 }
 
+interface OpResult extends ApplyResult {
+  /** What an undo of this apply will not put back as it was. */
+  undoNote?: string
+}
+
 interface ApplySession {
   env: GristEnv
   /** The document being written: the fork's id in validate mode. */
@@ -1877,8 +1878,8 @@ interface ApplySession {
   /** Undo entries, oldest-first, across compiled batches AND pages ops. */
   recorded: RecordedApply[]
   applied: AppliedStep[]
-  /** The doc schema, re-read from the engine as the walk goes. */
-  schema: DocSchema
+  /** The doc schema, re-read from the engine as the walk goes, its column types kept up to date in between. */
+  schema: WorkingSchema
   /** The document's own time zone, which no operation changes. */
   timezone: string
   /** What every write did to formula cells. */
@@ -1887,7 +1888,14 @@ interface ApplySession {
   unread: string[]
   /** Whether every operation has run. */
   walked: boolean
+  /** Whether the connection closed on a write that Grist had been sent and had not answered. */
+  unanswered: boolean
+  /** What a write that Grist refused part-way still changes on the document, by running trigger formulas again. */
+  aftermath?: string
 }
+
+/** The actions a document's history keeps by default (ActionHistoryImpl.ts). A rollback needs every one of a spec's. */
+const HISTORY_ACTIONS = 1000
 
 /** `beforeWrite` throws to stop the spec at its next write. */
 function openSession(
@@ -1898,7 +1906,7 @@ function openSession(
 ): ApplySession {
   const recorded: RecordedApply[] = []
   const formulas = new FormulaCheck()
-  return {
+  const session: ApplySession = {
     env,
     docId,
     doc,
@@ -1909,9 +1917,21 @@ function openSession(
     formulas,
     unread: [],
     walked: false,
+    unanswered: false,
     apply: async (actions) => {
       beforeWrite?.()
-      const result = await doc.applyUserActions(actions)
+      if (recorded.length >= HISTORY_ACTIONS) {
+        throw new Error(
+          `the spec needs more than ${HISTORY_ACTIONS} writes, and Grist keeps only the last ` +
+            `${HISTORY_ACTIONS} in a document's history, so a longer spec cannot be relied on to undo. ` +
+            'Fix: split the spec, or put records that name the same columns next to each other in one ' +
+            'operation, which sends them in one write'
+        )
+      }
+      const result = await doc.applyUserActions(actions).catch((err: Error) => {
+        session.unanswered = err.message === UNANSWERED
+        throw err
+      })
       const { actionNum, actionHash, isModification } = result
       // An apply with no hash cannot be undone by id, so it never enters the token.
       if (actionHash !== null) recorded.push({ actionNum, actionHash, isModification })
@@ -1924,6 +1944,7 @@ function openSession(
       return result
     }
   }
+  return session
 }
 
 /** What Grist's bare "require values must be unique" means once compile has split the plain repeats. */
@@ -1933,6 +1954,23 @@ const REPEATED_KEY =
   'are each one key), and one engine call cannot match a key twice ("require values must be ' +
   'unique"). Fix: write the key in the same form in both records, which then apply in order, or ' +
   'merge them into one record.'
+
+/** Grist adds an upsert's new rows before it updates the matched ones, and can refuse the update. */
+const UPSERT_REFUSED_PART_WAY =
+  "Grist can have added the upsert's new rows before it refused the rest. It took them out again, but at " +
+  'the next write to the document it can still run trigger formulas again on rows that they referred to ' +
+  'or that this spec had deleted, so check those rows after it.'
+
+function stopsPartWay(session: ApplySession, actions: UserAction[], message: string): boolean {
+  return (
+    message.includes('UNIQUE reference') &&
+    actions.some(
+      (action) =>
+        action[0] === 'BulkAddOrUpdateRecord' &&
+        (recomputesColumns(session.schema) || fillsNewRows(session.schema, action))
+    )
+  )
+}
 
 /** Grist's answers to an empty upsert into a table that the caller can read in full. */
 const READ_CHECK_PASSED = /require is empty|Blocked by table create access rules/
@@ -2003,19 +2041,70 @@ async function keepingTexts(session: ApplySession, actions: UserAction[]): Promi
   ]
 }
 
+/** Grist lets a user add or delete a row, or a document over its data limit lose one, whose cells may not change. */
+const MAY_NOT_CHANGE = /update access rules|delete-only mode/
+
+/**
+ * An undo that brings a row back runs its trigger formulas with recalcDeps again, unless the same undo
+ * also updates those cells. So the call that removes the rows first writes the cells as they are.
+ */
+async function removeRows(session: ApplySession, removal: UserAction): Promise<OpResult> {
+  const [, tableId, removed] = removal as [string, string, number[]]
+  const colIds = triggersOnNewRows(session.schema, tableId)
+  if (colIds.length === 0) return await session.apply([removal])
+  const [, , rowIds, cells] = await session.doc.fetchTable(tableId)
+  const going = new Set(removed)
+  const present = rowIds.flatMap((rowId, i) => (going.has(rowId) ? [i] : []))
+  if (present.length === 0) return await session.apply([removal])
+  const asTheyAre = [
+    'BulkUpdateRecord',
+    tableId,
+    present.map((i) => rowIds[i]),
+    Object.fromEntries(
+      colIds.map((colId) => [colId, present.map((i) => cells[colId]?.[i] ?? null)])
+    )
+  ]
+  try {
+    return await session.apply([['ApplyDocActions', [asTheyAre]], removal])
+  } catch (err) {
+    if (!MAY_NOT_CHANGE.test((err as Error).message)) throw err
+    const result = await session.apply([removal]).catch((refused: Error) => {
+      if (!refused.message.includes('row delete')) throw refused
+      session.aftermath =
+        'Grist made the deletion before it refused it, and put the rows back with ' +
+        `${colIds.join(', ')} calculated anew by the trigger formula.`
+      throw refused
+    })
+    return {
+      ...result,
+      undoNote:
+        `. An undo or rollback brings these rows back with ${colIds.join(', ')} calculated anew by ` +
+        'the trigger formula, because Grist lets you delete these rows but not write to them'
+    }
+  }
+}
+
 async function applyOrFail(
   session: ApplySession,
   opIndex: number,
   op: string,
   actions: UserAction[],
   lastOpIndex = opIndex
-): Promise<ApplyResult> {
+): Promise<OpResult> {
+  const [first] = actions
   try {
-    return await session.apply(await keepingTexts(session, actions))
+    return first?.[0] === 'BulkRemoveRecord' && actions.length === 1
+      ? await removeRows(session, first)
+      : await session.apply(await keepingTexts(session, actions))
   } catch (err) {
     const { message } = err as Error
+    // Makes Grist run those formulas now, where the rollback takes back what they store.
+    if (stopsPartWay(session, actions, message))
+      await session.apply([['Calculate']]).catch(() => {
+        session.aftermath = UPSERT_REFUSED_PART_WAY
+      })
     let detail = message.includes('require values must be unique') ? REPEATED_KEY : message
-    if (actions[0]?.[0] === 'ApplyDocActions' && message.endsWith('update access rules'))
+    if (first?.[0] === 'ApplyDocActions' && message.endsWith('update access rules'))
       detail += '. Fix: have a user who can change every cell of the column make the change.'
     throw new OpFailure(opIndex, op, detail, lastOpIndex)
   }
@@ -2079,6 +2168,181 @@ async function keepUnreadText(
   session.unread.push(`Operation ${step.opIndex} (${step.op}): ${unread}.`)
 }
 
+/** The rows each record of a record action wrote, off the action or its return value; none for any other action. */
+function writtenRows([name, , target]: UserAction, ret: unknown): number[][] {
+  if (name === 'BulkAddOrUpdateRecord') return (ret as UpsertRetVal).recordIds
+  if (name !== 'BulkAddRecord' && name !== 'BulkUpdateRecord') return []
+  return ((name === 'BulkAddRecord' ? ret : target) as number[]).map((rowId) => [rowId])
+}
+
+/** The values given to new rows in `colIds`, as Grist read them, each a doc action that writes them once more. */
+function givenAgain(changes: UserAction[], tableId: string, colIds: string[]): UserAction[] {
+  return changes.flatMap((change): UserAction[] => {
+    const added = change[0].endsWith('AddRecord') ? storedCells(change) : undefined
+    if (added?.tableId !== tableId) return []
+    return colIds.flatMap((colId): UserAction[] => {
+      const seen = (added.cells[colId] ?? []).flatMap((value, i) =>
+        isHidden(value) ? [] : [{ rowId: added.rowIds[i], value }]
+      )
+      if (seen.length === 0) return []
+      const values = { [colId]: seen.map(({ value }) => value) }
+      return [['BulkUpdateRecord', tableId, seen.map(({ rowId }) => rowId), values]]
+    })
+  })
+}
+
+/** Access rules send a cell they hide as ["C"]. */
+const isHidden = (value: CellValue): boolean => Array.isArray(value) && value[0] === 'C'
+
+/**
+ * Grist runs a trigger formula with recalcDeps over the value a new row is given, so the value is
+ * written once more. Not where the formula is there to clean its own column.
+ */
+async function keepGivenToNewRows(
+  session: ApplySession,
+  { opIndex, op }: { opIndex: number; op: string },
+  action: UserAction,
+  answer: OpResult
+): Promise<OpResult> {
+  const { changes = [] } = answer
+  const tableId = String(action[1])
+  const given = givenCells(action)
+  const colIds = triggersOnNewRows(session.schema, tableId).filter(
+    (colId) => colId in given && !session.schema.get(tableId)?.columns.get(colId)?.cleansItself
+  )
+  const again = givenAgain(changes, tableId, colIds)
+  if (again.length === 0) return answer
+  const rewritten = await session
+    .apply([['ApplyDocActions', again]])
+    .catch(({ message }: Error) => {
+      const why = MAY_NOT_CHANGE.test(message)
+        ? `. Grist runs the trigger formula of ${colIds.join(', ')} over the value a new row ` +
+          "is given, so the tool writes the value again, which access rules refuse to this API key's " +
+          `user. Fix: leave ${colIds.join(', ')} out of the records.`
+        : ''
+      throw new OpFailure(opIndex, op, message + why)
+    })
+  return { ...answer, changes: [...changes, ...(rewritten.changes ?? [])] }
+}
+
+/** The types that store no text, with a value each takes. */
+const TEXTLESS_TYPES: Readonly<Record<string, string>> = {
+  Numeric: '1.5',
+  Int: '5',
+  Bool: 'true',
+  Date: '"2026-01-31"',
+  DateTime: '"2026-01-31T09:30:00Z"'
+}
+
+/** Take the columns a change makes or retypes into `schema`. */
+function followTypes(schema: WorkingSchema, [name, table, target, info]: UserAction): void {
+  if (name === 'AddTable') {
+    const columns = target as Array<ColumnInfo & { id: string }>
+    schema.set(String(table), { columns: new Map(columns.map((c) => [c.id, c])) })
+  } else if (name === 'AddColumn' || name === 'ModifyColumn') {
+    const columns = schema.get(String(table))?.columns
+    columns?.set(String(target), { ...columns.get(String(target)), ...(info as ColumnInfo) })
+  }
+}
+
+/**
+ * The changes that hold what Grist read in the `given` cells of one record action: those that add its rows,
+ * and its own update, which names only given cells of other rows. Grist sends the other side of a two-way
+ * reference before that update and what the trigger formulas make after it, each a column at a time.
+ */
+function changesAsRead(changes: UserAction[], given: ReadonlyMap<string, unknown>) {
+  const cellsOf = (change: UserAction) => {
+    const { tableId, rowIds, cells } = storedCells(change) ?? { tableId: '', rowIds: [], cells: {} }
+    return Object.keys(cells).flatMap((colId) => rowIds.map((id) => `${tableId}.${colId} ${id}`))
+  }
+  const adds = changes.filter(([name]) => name.endsWith('AddRecord'))
+  const added = new Set(adds.flatMap(cellsOf))
+  const updates = changes.filter((change) => {
+    const cells = cellsOf(change)
+    return cells.length > 0 && cells.every((cell) => given.has(cell) && !added.has(cell))
+  })
+  const ofSeveralColumns = updates.find(([, , , cells]) => Object.keys(cells as object).length > 1)
+  return new Set([...adds, ofSeveralColumns ?? updates[0]])
+}
+
+/** What a run of changes stores in each data cell whose column's type stores no text, and what Grist read there. */
+function textlessCells(
+  schema: WorkingSchema,
+  changes: UserAction[],
+  given: ReadonlyMap<string, unknown>
+) {
+  const found = new Map<string, { read?: CellValue; stored?: CellValue }>()
+  const asRead = changesAsRead(changes, given)
+  for (const change of changes) {
+    followTypes(schema, change)
+    const { tableId, rowIds, cells } = storedCells(change) ?? { tableId: '', rowIds: [], cells: {} }
+    const columns = schema.get(tableId)?.columns
+    const textless = Object.entries(cells).filter(([colId]) => {
+      const { type, isFormula } = columns?.get(colId) ?? { type: '' }
+      return !isFormula && baseType(type) in TEXTLESS_TYPES
+    })
+    for (const [colId, values] of textless) {
+      for (const [i, stored] of values.entries()) {
+        const cell = `${tableId}.${colId} ${rowIds[i]}`
+        found.set(cell, { read: asRead.has(change) ? stored : found.get(cell)?.read, stored })
+      }
+    }
+  }
+  return found
+}
+
+/** The last value a call's actions gave each cell, with the action that gave it. */
+function givenByCell(sent: UserAction[], retValues: unknown[]) {
+  const given = new Map<string, { k: number; colId: string; rowId: number; value?: CellValue }>()
+  for (const [k, action] of sent.entries()) {
+    for (const [i, rowIds] of writtenRows(action, retValues[k]).entries()) {
+      for (const [colId, values] of Object.entries(givenCells(action))) {
+        for (const rowId of rowIds)
+          given.set(`${action[1]}.${colId} ${rowId}`, { k, colId, rowId, value: values[i] })
+      }
+    }
+  }
+  return given
+}
+
+/** Only Grist knows which texts it reads as a number, date or boolean, so what it stored is what tells. */
+function refuseUnreadText(
+  session: ApplySession,
+  sent: UserAction[],
+  { changes = [], retValues }: ApplyResult,
+  opOf: (actionIndex: number) => { opIndex: number; op: string }
+): void {
+  const given = givenByCell(sent, retValues)
+  const cells = textlessCells(session.schema, changes, given)
+  const columnOf = (k: number, colId: string) =>
+    session.schema.get(String(sent[k]?.[1]))?.columns.get(colId)
+  const unread = [...given].flatMap(([cell, { k, colId, rowId, value }]) => {
+    const { read, stored } = cells.get(cell) ?? {}
+    const isUnread = stored === null || typeof stored === 'string'
+    if (typeof value !== 'string' || value === '' || !isUnread) return []
+    const isFormulas = columnOf(k, colId)?.recomputes && stored !== read
+    return isFormulas ? [] : [{ k, colId, rowId, value, stored }]
+  })
+  const [first] = unread
+  if (!first) return
+  const { k, colId, rowId, value, stored } = first
+  const type = columnOf(k, colId)?.type ?? ''
+  const outcome =
+    stored === null
+      ? `it left the cell of row ${rowId} empty`
+      : `it stored it as text in row ${rowId}`
+  const others = unread.length > 1 ? ` (and ${unread.length - 1} more like it)` : ''
+  const { opIndex, op } = opOf(k)
+  throw new OpFailure(
+    opIndex,
+    op,
+    `Column "${sent[k]?.[1]}.${colId}" has type ${type}, and Grist could not read ` +
+      `${JSON.stringify(value)} as one: ${outcome}${others}. Fix: ` +
+      `send a value of the column's type, like ${TEXTLESS_TYPES[baseType(type)]}, or null for an empty ` +
+      'cell; or first make the column Text, with modify_column.'
+  )
+}
+
 async function applyBatch(
   session: ApplySession,
   { actions, opIndexes, endsCall }: CompiledBatch,
@@ -2086,24 +2350,33 @@ async function applyBatch(
   indexes: number[]
 ): Promise<void> {
   /** Parallel to the actions sent so far: the answer of the call each one rode, and its own value. */
-  const answers: ApplyResult[] = []
+  const answers: OpResult[] = []
   const retValues: unknown[] = []
+  const opOf = (local: number) => ({
+    opIndex: indexes[local] as number,
+    op: (ops[local] as PlainSpecOp).op
+  })
   const firstIndex = indexes[opIndexes[0] as number] as number
   const numberRows = await storeNumberTexts(session, firstIndex, actions)
   while (answers.length < actions.length) {
     const from = answers.length
-    const last = endsCall.indexOf(true, from)
-    const to = last < 0 ? actions.length : last + 1
+    const end = endsCall.indexOf(true, from)
+    const to = end < 0 ? actions.length : end + 1
     const locals = [...new Set(opIndexes.slice(from, to))]
+    const sent = actions.slice(from, to)
+    const last = opOf(locals.at(-1) as number)
     // Grist answers a failed call with one error and no action index, so a failure of a call that
     // carried several ops is reported against their whole range.
-    const answer = await applyOrFail(
+    const landed = await applyOrFail(
       session,
       indexes[locals[0] as number] as number,
       [...new Set(locals.map((local) => ops[local]?.op))].join(', '),
-      actions.slice(from, to),
-      indexes[locals.at(-1) as number]
+      sent,
+      last.opIndex
     )
+    // An action that gives a trigger column a value ends its call, so it is the last one sent.
+    const answer = await keepGivenToNewRows(session, last, sent.at(-1) as UserAction, landed)
+    refuseUnreadText(session, sent, answer, (k) => opOf(opIndexes[from + k] as number))
     for (let k = from; k < to; k++) answers.push(answer)
     retValues.push(...answer.retValues)
 
@@ -2113,13 +2386,13 @@ async function applyBatch(
       const opIndex = indexes[local] as number
       const own = answers.filter((_, k) => opIndexes[k] === local)
       const result = {
-        ...(own[0] as ApplyResult),
+        ...(own[0] as OpResult),
         isModification: own.some((a) => a.isModification)
       }
       const rets = retValues.filter((_, k) => opIndexes[k] === local)
-      const sent = actions[opIndexes.indexOf(local)] as UserAction
+      const firstSent = actions[opIndexes.indexOf(local)] as UserAction
       const solo = opIndexes.every((other) => other === local)
-      const step = describeOp(op, opIndex, sent, result, rets, solo)
+      const step = describeOp(op, opIndex, firstSent, result, rets, solo)
       session.applied.push(step)
       await keepUnreadText(
         session,
@@ -2129,8 +2402,8 @@ async function applyBatch(
       )
       // Display, rules, trigger and reverse wiring run AFTER the column exists — every one of
       // them needs an id the engine only hands out on the write.
-      for (const w of columnWirings(op, rets)) {
-        await wireColumn(session, opIndex, op.op, w.tableId, w.colId, w.spec)
+      for (const { colId, spec } of columnWirings(op)) {
+        await wireColumn(session, opIndex, op.op, op.tableId, colId, spec)
       }
     }
   }
@@ -2139,16 +2412,23 @@ async function applyBatch(
 /**
  * Compile against the schema as it stands, apply, then re-read the schema from the engine: after
  * a segment has landed, the live meta is the truth (it carries the widgetOptions the rule wiring
- * just added, and any collision-suffixed ids), where a projection would only be our guess.
+ * just added), where a projection would only be our guess. What follows an op that left Grist to type a
+ * column is compiled again against the type it chose.
  */
 async function runSegment(
   session: ApplySession,
   ops: PlainSpecOp[],
   indexes: number[]
 ): Promise<void> {
-  const batches = compileSegment(ops, indexes, session)
-  for (const batch of batches) await applyBatch(session, batch, ops, indexes)
+  let next = ops.length
+  for (const batch of compileSegment(ops, indexes, session)) {
+    await applyBatch(session, batch, ops, indexes)
+    if (!batch.rereadsSchema) continue
+    next = (batch.opIndexes.at(-1) as number) + 1
+    break
+  }
   session.schema = buildDocSchema(await liveMeta(session.doc))
+  if (next < ops.length) await runSegment(session, ops.slice(next), indexes.slice(next))
 }
 
 /** set_row_rules — table-scoped, engine-state op (needs the raw section), so it breaks a segment. */
@@ -2207,18 +2487,15 @@ async function runWhereOp(
     }
   }
 
-  const result = await applyOrFail(
-    session,
-    opIndex,
-    op.op,
-    batches.flatMap((b) => b.actions)
-  )
+  const actions = batches.flatMap((b) => b.actions)
+  const result = await applyOrFail(session, opIndex, op.op, actions)
+  refuseUnreadText(session, actions, result, () => ({ opIndex, op: op.op }))
   if (op.op === 'delete_where') {
     return {
       ...base,
       actionNum: result.actionNum,
       actionHash: result.actionHash,
-      summary: `delete_where ${op.tableId}: deleted ${matched.length} row(s)`
+      summary: `delete_where ${op.tableId}: deleted ${matched.length} row(s)${result.undoNote ?? ''}`
     }
   }
   return {
@@ -2296,7 +2573,7 @@ async function walkSpec(session: ApplySession, operations: SpecOperation[]): Pro
       await flush()
       session.applied.push(await runRowRulesOp(session, op, i))
     } else {
-      const ownSegment = columnWirings(op, []).length > 0
+      const ownSegment = columnWirings(op).length > 0
       if (ownSegment) await flush()
       pending.push(op)
       indexes.push(i)
@@ -2383,8 +2660,17 @@ function undoTokenOf(recorded: RecordedApply[]): UndoToken | undefined {
 }
 
 const UNCONFIRMED =
-  'Access rules can stop part of an undo without an error, and Grist reports neither that nor the ' +
-  'resulting values'
+  'Access rules can stop part of an undo without an error, and a trigger formula can run again where the ' +
+  'undo restores a column it depends on (recalcDeps). Grist reports neither, nor the resulting values'
+
+const LOST_WRITE =
+  'The connection to Grist closed before it answered a write, so that write may be on the document. No ' +
+  'undoToken covers it, and one given here is refused if that write was stored. Read the document before ' +
+  'you retry.'
+const LOST_ROLLBACK =
+  'The connection to Grist closed before it answered the rollback, so the rollback may have been made. ' +
+  'Read the document before you retry. Passing the undoToken back is safe: it is refused if the rollback ' +
+  'was made.'
 
 function undoOutcome(what: string, { isModification, actionNum }: ApplyResult): string {
   return isModification
@@ -2394,12 +2680,23 @@ function undoOutcome(what: string, { isModification, actionNum }: ApplyResult): 
         'rows already gone leaves nothing to revert)'
 }
 
+/** An undo or rollback that the engine refused part-way can still make it run trigger formulas again. */
+const refusedUndoAftermath = ({ meta }: DocHandle, message: string): string =>
+  message.startsWith('[Sandbox]') && recomputesColumns(buildDocSchema(meta))
+    ? '. At the next write to the document Grist can still run trigger formulas again on rows that this ' +
+      'had reached before it was refused, so check those rows after it'
+    : ''
+
 /** One call undoes every recorded apply, as a single new history action (probe A3). */
 async function compensatingRollback(
   doc: DocHandle,
-  token: UndoToken | undefined
+  token: UndoToken | undefined,
+  mayHaveChanged: boolean
 ): Promise<NonNullable<ApplySpecOutput['reverted']>> {
-  if (!token) return { attempted: false, reverted: false, note: 'nothing to undo' }
+  if (!token) {
+    const note = mayHaveChanged ? 'nothing was rolled back' : 'nothing to undo'
+    return { attempted: false, reverted: false, note }
+  }
   try {
     const undo = await doc.applyUserActionsById(token.actionNums, token.actionHashes, true)
     return {
@@ -2409,10 +2706,11 @@ async function compensatingRollback(
       note: undoOutcome('rollback', undo) + (undo.isModification ? ' before re-running' : '')
     }
   } catch (err) {
+    const { message } = err as Error
     return {
       attempted: true,
       reverted: false,
-      note: `compensating undo failed: ${(err as Error).message}`
+      note: `compensating undo failed: ${message}${refusedUndoAftermath(doc, message)}`
     }
   }
 }
@@ -2473,7 +2771,15 @@ function applyFailure(
   token: UndoToken | undefined,
   failure: OpFailure,
   reverted: NonNullable<ApplySpecOutput['reverted']>,
-  { walked, clientGone }: { walked: boolean; clientGone: boolean }
+  {
+    walked,
+    clientGone,
+    unconfirmedWrite,
+    aftermath
+  }: Pick<ApplySession, 'walked' | 'aftermath'> & {
+    clientGone: boolean
+    unconfirmedWrite: string | undefined
+  }
 ): ApplySpecOutput {
   const named = failure.opIndex >= 0
   const exact = failure.lastOpIndex === failure.opIndex
@@ -2493,15 +2799,19 @@ function applyFailure(
     mode: 'apply',
     docId,
     applied,
-    partial: token !== undefined,
+    partial: token !== undefined || unconfirmedWrite !== undefined,
+    ...(unconfirmedWrite ? { unconfirmedWrite } : {}),
     ...(named && exact && !clientGone ? { failedOpIndex: failure.opIndex } : {}),
     ...(retryable ? { undoToken: token } : {}),
     reverted,
     atomicityNote: BUNDLE_NOTE,
     message:
       `${cause} ${reverted.note}.` +
+      (aftermath ? ` ${aftermath}` : '') +
+      (unconfirmedWrite ? ` ${unconfirmedWrite}` : '') +
       (stranded
-        ? ' Any change the committed applies made is still on the doc; do NOT re-run the spec (it would ' +
+        ? ` Any change the committed applies made ${unconfirmedWrite === LOST_ROLLBACK ? 'may still be' : 'is still'} ` +
+          'on the doc; do NOT re-run the spec (it would ' +
           'apply twice). `applied` may not list every write of an operation that stopped part-way. ' +
           `${remedy}, or continue from the current state.`
         : '')
@@ -2546,9 +2856,19 @@ async function runApply(
     } catch (err) {
       await doc.stopBundle().catch(() => undefined)
       const token = undoTokenOf(recorded)
-      const reverted = await compensatingRollback(doc, token)
-      const { walked } = session
-      return applyFailure(docId, applied, token, asOpFailure(err), reverted, { walked, clientGone })
+      const { walked, unanswered, aftermath } = session
+      const reverted = await compensatingRollback(doc, token, unanswered || aftermath !== undefined)
+      const unconfirmedWrite = unanswered
+        ? LOST_WRITE
+        : reverted.note.endsWith(UNANSWERED)
+          ? LOST_ROLLBACK
+          : undefined
+      return applyFailure(docId, applied, token, asOpFailure(err), reverted, {
+        walked,
+        clientGone,
+        unconfirmedWrite,
+        aftermath
+      })
     }
   })
 }
@@ -2700,12 +3020,19 @@ async function runUndo(
             'volatile formula such as NOW or RAND the retry can be refused as already undone.'
         )
       }
+      if (message === UNANSWERED) {
+        throw new Error(
+          'The connection to Grist closed before it answered the undo, so the undo may have been made. ' +
+            'Pass the same token again: it is refused if the undo was made.'
+        )
+      }
       if (!ALREADY_REVERTED_RE.test(message)) throw err
       throw new Error(
         `${REFUSED} ${message}. Either an earlier undo of this token is not recorded against it ` +
           '(made by an older version of this server or by another client), or a row or table it ' +
           'touches changed since the apply, in which case its changes are still on the document; ' +
-          'check with grist_query / grist_get_schema and revert them with explicit operations.'
+          'check with grist_query / grist_get_schema and revert them with explicit operations' +
+          `${refusedUndoAftermath(doc, message)}.`
       )
     }
   })

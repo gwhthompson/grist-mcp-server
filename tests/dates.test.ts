@@ -797,13 +797,14 @@ describe('a column changed between Date and DateTime keeps its day', () => {
     const { report, calls } = await watched(() =>
       apply([...plain, retype('Checked', 'Day', 'DateTime')])
     )
-    expect(calls).toEqual([
-      ['ModifyColumn', 'ModifyColumn', 'ModifyColumn'],
+    expect(calls.slice(-2)).toEqual([
       ['BulkAddOrUpdateRecord'],
       ['ApplyDocActions', 'ModifyColumn', 'ConvertFromColumn', 'ApplyDocActions']
     ])
-    const [first = 0, ...others] = report.undoToken?.actionNums ?? []
-    expect(others).toEqual([first + 1])
+    expect(calls.slice(0, -2).flat()).toEqual(['ModifyColumn', 'ModifyColumn', 'ModifyColumn'])
+    const actionNums = report.undoToken?.actionNums ?? []
+    const [first = 0] = actionNums
+    expect(actionNums).toEqual(calls.slice(1).map((_, i) => first + i))
     await undo(report.undoToken)
     expect(await typedColumn('Day', 'Checked')).toEqual([['d', FOURTH], '15 Mar 23'])
   }, 60_000)

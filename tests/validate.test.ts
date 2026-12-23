@@ -167,6 +167,21 @@ describe('the formula cells a spec puts in error', () => {
       ['Moved.Worse ZeroDivisionError [1]']
     ],
     [
+      'a trigger formula error goes with its deleted row, and with the value given in its place',
+      [
+        { op: 'add_table', tableId: 'Rates', columns: [{ colId: 'A', type: 'Int' }] },
+        {
+          op: 'add_column',
+          tableId: 'Rates',
+          column: { colId: 'Rate', formula: '1 / $A', isFormula: false, recalcDeps: ['A'] }
+        },
+        { op: 'add_records', tableId: 'Rates', records: [{ A: 0 }, { A: 0 }] },
+        { op: 'add_records', tableId: 'Rates', records: [{ A: 0, Rate: 5 }] },
+        { op: 'remove_records', tableId: 'Rates', rowIds: [1] }
+      ],
+      ['Rates.Rate ZeroDivisionError [2]']
+    ],
+    [
       'a row that update_where matches in a table the spec makes',
       [
         { op: 'add_table', tableId: 'Fresh', columns: [{ colId: 'N', type: 'Int' }] },
@@ -582,6 +597,27 @@ describe('a check that could not see everything says so and never reads as clean
     }
   }, 60_000)
 
+  test('a text Grist could not read, in a change it did not send back: stored, and the check says it is incomplete', async () => {
+    const real = DocHandle.prototype.applyUserActions
+    const spy = spyOn(DocHandle.prototype, 'applyUserActions').mockImplementation(async function (
+      this: DocHandle,
+      actions
+    ) {
+      const { changes: _dropped, ...result } = await real.call(this, actions)
+      return result
+    })
+    const { validated, applied } = await both([
+      { op: 'update_records', tableId: 'Orders', updates: [{ id: 1, fields: { Qty: '1,5 kg' } }] }
+    ]).finally(() => spy.mockRestore())
+    expect([validated.ok, applied.success]).toEqual([false, true])
+    for (const report of [validated, applied]) {
+      expect(report.formulaCheckIncomplete).toBe(
+        'Grist did not send back everything the spec changed, so an error, a text Grist could not read, ' +
+          'or a value a trigger formula replaced can be missing here'
+      )
+    }
+  }, 60_000)
+
   test('access rules that hide cells, on the document, on its fork and in a plain read', async () => {
     const id = await createTestDoc(env, wsId, 'DocHidden')
     await raw(id, [
@@ -752,6 +788,20 @@ describe('the throwaway fork', () => {
     // The only real deletion check: GET /docs/:forkId still answers 200, off the trunk.
     return conn.openDoc(fork.docId).finally(() => conn.close())
   }
+
+  test('a text Grist cannot read as the column’s type is refused in both modes, in the same words', async () => {
+    const { validated, applied } = await both([
+      { op: 'add_records', tableId: 'Orders', records: [{ Qty: 1 }, { Qty: '1,5 kg' }] }
+    ])
+    expect(validated.ok).toBe(false)
+    expect(validated.structuralError).toMatch(
+      /^Operation 0 \(add_records\) failed: Column "Orders\.Qty" has type Int, and Grist could not read "1,5 kg" as one/
+    )
+    expect(applied.success).toBe(false)
+    expect(applied.message).toContain(
+      (validated.structuralError as string).split(' in row ')[0] as string
+    )
+  }, 60_000)
 
   test('a refused operation ends the run; what ran before it is checked, and the document is untouched', async () => {
     const history = () => withDoc(env, docId, (doc) => doc.recentHistory())

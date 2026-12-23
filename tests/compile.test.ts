@@ -20,7 +20,8 @@ import {
   encodeFilter,
   isoToEpochSeconds,
   type Operation,
-  type RecordFields
+  type RecordFields,
+  type TableInfo
 } from '../src/compile.js'
 import { ApplySpecValidator } from '../src/tools/apply-spec.js'
 import type { UserAction } from '../src/ws.js'
@@ -105,34 +106,61 @@ describe('coerce guard — rejects only what Grist stores as silent AltText', ()
     expect(write({ Count: 'banana' })).toThrow(/type Int but received the string/)
   })
 
-  test('Int rejects 32-bit overflow but keeps floats (the engine truncates)', () => {
+  test('Int rejects 32-bit overflow and a fraction, which Grist would drop', () => {
     expect(write({ Count: 2_147_483_648 })).toThrow(/32-bit/)
     expect(write({ Count: -2_147_483_649 })).toThrow(/32-bit/)
     expect(encodeWrite({ Count: 2_147_483_647 })).toEqual({ Count: [2_147_483_647] })
-    expect(encodeWrite({ Count: 3.7 })).toEqual({ Count: [3.7] })
+    expect(encodeWrite({ Count: 3.0 })).toEqual({ Count: [3] })
+    for (const Count of [3.7, -0.5])
+      expect(write({ Count })).toThrow(
+        `Column "Count" has type Int but received ${Count}, and Grist would drop the fraction. Fix: pass ` +
+          `a whole number, or change the column to Numeric; the text "${Count}" would lose its fraction too.`
+      )
+    expect(encodeWrite({ Age: 3.7 })).toEqual({ Age: [3.7] })
   })
 
-  test('Bool accepts the recognized word set and numbers, rejects the rest', () => {
-    for (const value of ['true', 'false', 'yes', 'no', '1', '0', '', 'TRUE', ' Yes ']) {
+  test('Bool accepts true, false, 0, 1 and the words Grist reads, rejects the rest', () => {
+    for (const value of ['true', 'false', 'yes', 'no', '1', '0', '', 'TRUE', 0, 1, false]) {
       expect(encodeWrite({ Done: value })).toEqual({ Done: [value] })
     }
     expect(encodeWrite({ Done: true })).toEqual({ Done: [true] })
-    expect(encodeWrite({ Done: 2 })).toEqual({ Done: [2] })
-    expect(write({ Done: 'banana' })).toThrow(/only true\/false\/yes\/no\/1\/0/)
-    expect(write({ Done: 'on' })).toThrow(/only true\/false\/yes\/no\/1\/0/)
+    for (const Done of [5, -1, 0.5, ' Yes ', 'on', 'banana'])
+      expect(write({ Done })).toThrow(
+        `Column "Done" has type Bool but received ${JSON.stringify(Done)}. Grist reads only ` +
+          'true/false/yes/no/1/0 for Bool (text in any case, with no spaces around it).'
+      )
+  })
+
+  test('Date and DateTime reject a boolean and a number outside the years 0000 to 9999', () => {
+    for (const type of ['Date', 'DateTime:Europe/London']) {
+      const add = (Due: number | boolean) =>
+        compiler(docSchema({ T: { Due: type } }))({
+          op: 'add_records',
+          tableId: 'T',
+          records: [{ Due }]
+        })
+      for (const seconds of [-62167219200, 0, 1769817600.5, 253402300799])
+        expect(add(seconds)()[0]?.[3]).toEqual({ Due: [seconds] })
+      for (const value of [1769817600000, -62167219201, 253402300800, true, false])
+        expect(add(value)).toThrow(
+          `but received ${value}. The only number it holds is epoch seconds (not milliseconds) in the ` +
+            'years 0000 to 9999. Fix: pass ISO text, like "2026-01-31" or "2026-01-31T09:30:00Z", epoch ' +
+            'seconds, or null for an empty cell.'
+        )
+    }
   })
 
   test('Ref rejects display strings and numbers that are not row ids; row ids and empty values pass', () => {
     expect(write({ Owner: 2 ** 31 })).toThrow(
       'Column "Owner" is a reference (Ref:People) but received 2147483648. A Grist reference stores the ' +
         'numeric row id of the target row, from 1 to 2147483647, or 0 for none. There is NO lookup by ' +
-        'display value on write, and Grist can store anything else as hidden AltText. Fix: pass the ' +
-        "target's numeric row id, or use upsert_records with require:{<keyColumn>: 2147483648} to match " +
-        'by a key column.'
+        'display value on write, and Grist reads true as row 1 and can store anything else as hidden ' +
+        "AltText. Fix: pass the target's numeric row id, or use upsert_records with " +
+        'require:{<keyColumn>: 2147483648} to match by a key column.'
     )
-    for (const Owner of ['Alice', '1', 1.5, -1, -(2 ** 31) - 1, 2 ** 40, 1e300])
+    for (const Owner of ['Alice', '1', 1.5, -1, -(2 ** 31) - 1, 2 ** 40, 1e300, true, false])
       expect(write({ Owner })).toThrow(/Column "Owner" is a reference/)
-    for (const Owner of [0, 7, 2 ** 31 - 1, '', true, false, null])
+    for (const Owner of [0, 7, 2 ** 31 - 1, '', null])
       expect(encodeWrite({ Owner })).toEqual({ Owner: [Owner] })
   })
 
@@ -153,12 +181,25 @@ describe('coerce guard — rejects only what Grist stores as silent AltText', ()
     expect(write({ Watchers: [0, 1] })).toThrow(
       'Column "Watchers" is a reference list (RefList:People) but received [0,1]. A reference list ' +
         'stores an array of numeric row ids, each from 1 to 2147483647. There is NO lookup by display ' +
-        'value on write, and Grist refuses a list that holds anything else or turns it into text, in ' +
-        'some cases only once the document is reopened. Fix: pass an array of numeric row ids ' +
-        '(e.g. [1, 2]), or [] for an empty cell.'
+        'value on write, and Grist reads true as row 1 and refuses a list that holds anything else or ' +
+        'turns it into text, in some cases only once the document is reopened. Fix: pass an array of ' +
+        'numeric row ids (e.g. [1, 2]), or [] for an empty cell.'
     )
-    const refused = [[0], [1, 0], [''], [1, ''], [-1], [1, 1.5], [1, 2 ** 31], -1, 1.5, 2 ** 31]
-    const kept = [[], [1], [2, 1], [1, 1], [99], [2 ** 31 - 1], 1, 0, '', true, false, null]
+    const refused = [
+      [0],
+      [1, 0],
+      [''],
+      [1, ''],
+      [-1],
+      [1, 1.5],
+      [1, 2 ** 31],
+      -1,
+      1.5,
+      2 ** 31,
+      true,
+      false
+    ]
+    const kept = [[], [1], [2, 1], [1, 1], [99], [2 ** 31 - 1], 1, 0, '', null]
     for (const colId of ['Watchers', 'Files']) {
       const refusal = new RegExp(`Column "${colId}" is a reference list`)
       for (const value of refused) expect(write({ [colId]: value })).toThrow(refusal)
@@ -166,14 +207,19 @@ describe('coerce guard — rejects only what Grist stores as silent AltText', ()
     }
   })
 
-  test('ChoiceList rejects a number or true on its own, and takes a number in a list as its text', () => {
+  test('ChoiceList rejects a number or boolean on its own, and takes a number in a list as its text', () => {
     expect(write({ Tags: 5 })).toThrow(
       'Column "Tags" has type ChoiceList but received 5. A ChoiceList stores a list of texts, and Grist ' +
         'would store this as hidden AltText. Fix: pass an array of texts, ["5"], or [] for an empty cell.'
     )
     for (const Tags of [1.5, -5, 2 ** 31, 1e300, true])
       expect(write({ Tags })).toThrow(/Column "Tags" has type ChoiceList/)
-    for (const Tags of ['VIP', '', '[]', 0, false, null])
+    for (const Tags of [0, false])
+      expect(write({ Tags })).toThrow(
+        `Column "Tags" has type ChoiceList but received ${Tags}. A ChoiceList stores a list of texts, and Grist ` +
+          `would store this as an empty cell. Fix: pass an array of texts, ["${Tags}"], or [] for an empty cell.`
+      )
+    for (const Tags of ['VIP', '', '[]', null])
       expect(encodeWrite({ Tags })).toEqual({ Tags: [Tags] })
     expect(encodeWrite({ Tags: ['VIP', 5, 2 ** 31, 0.00001] })).toEqual({
       Tags: [['L', 'VIP', '5', '2147483648', '0.00001']]
@@ -200,9 +246,9 @@ describe('coerce guard — rejects only what Grist stores as silent AltText', ()
     for (const colId of ['Watchers', 'Files'])
       for (const value of [[], [0, 1], 1, 0, '', 'Alice', null, true])
         expect(upsertOn({ [colId]: value })).toThrow(/Grist cannot match an upsert on a list/)
-    for (const Tags of [[], 'VIP', '["VIP"]', '5', 5, 1.5, true])
+    for (const Tags of [[], 'VIP', '["VIP"]', '5', 5, 1.5, true, false, 0])
       expect(upsertOn({ Tags })).toThrow(/Grist cannot match an upsert on a list/)
-    for (const Tags of [null, '', ' ', '[]', false, 0]) expect(upsertOn({ Tags })).not.toThrow()
+    for (const Tags of [null, '', ' ', '[]']) expect(upsertOn({ Tags })).not.toThrow()
     expect(upsertOn({})).not.toThrow()
   })
 
@@ -872,25 +918,187 @@ describe('batching', () => {
     expect(batch.opIndexes).toEqual([0, 1, 1])
   })
 
-  test('an engine call ends after an action that gives an existing row a value a trigger would replace', () => {
+  test('with a recomputing trigger column anywhere in the document, every record action has a call of its own, and a conversion has one in any document', () => {
     const By: ColumnInfo = { type: 'Text', isFormula: false, formula: '"auto"' }
+    const modify = (colId: string, changes: object): Operation => ({
+      op: 'modify_column',
+      tableId: 'T',
+      colId,
+      changes
+    })
     const calls = (recomputes: boolean) =>
       compileOps(
         [
-          { op: 'add_records', tableId: 'T', records: [{ By: 'new row' }] },
-          { op: 'update_records', tableId: 'T', updates: [{ id: 1, fields: { By: 'me' } }] },
-          {
-            op: 'upsert_records',
-            tableId: 'T',
-            records: [{ require: { K: 'a' }, fields: { By: 'me' } }]
-          },
-          { op: 'update_records', tableId: 'T', updates: [{ id: 1, fields: { K: 'b' } }] }
+          { op: 'add_records', tableId: 'T', records: [{ K: 'a' }, { N: 1 }] },
+          { op: 'update_records', tableId: 'T', updates: [{ id: 1, fields: { K: 'b' } }] },
+          { op: 'upsert_records', tableId: 'T', records: [{ require: { K: 'a' }, fields: {} }] },
+          { op: 'remove_records', tableId: 'T', rowIds: [1] },
+          modify('K', { label: 'Key' }),
+          { op: 'add_column', tableId: 'T', column: { colId: 'New', type: 'Text' } },
+          modify('K', { type: 'Any' }),
+          modify('N', { type: 'Text', widgetOptions: { alignment: 'right' } }),
+          modify('N', { isFormula: true, formula: '1' }),
+          modify('Day', { type: 'DateTime:UTC' })
         ],
-        docSchema({ T: { K: 'Text', By: { ...By, recomputes } } }),
+        docSchema({
+          T: { K: 'Text', N: 'Int', Day: 'Date' },
+          Other: { By: { ...By, recomputes } }
+        }),
         'UTC'
-      ).map((b) => b.endsCall)
-    expect(calls(true)).toEqual([[false, true, true, false]])
-    expect(calls(false)).toEqual([[false, false, false, false]])
+      ).map((b) => b.actions.map(([name], i) => [name, b.endsCall[i]]))
+    const alone = (names: string[], ends: boolean) => names.map((name) => [name, ends])
+    const together = (names: string[]) => alone(names, false)
+    const data = [
+      'BulkAddRecord',
+      'BulkAddRecord',
+      'BulkUpdateRecord',
+      'BulkAddOrUpdateRecord',
+      'BulkRemoveRecord'
+    ]
+    const conversion = [...together(['ModifyColumn']), ...alone(['ConvertFromColumn'], true)]
+    for (const ends of [true, false])
+      expect(calls(ends)).toEqual([
+        alone(data, ends),
+        together(['ModifyColumn', 'AddColumn', 'ModifyColumn']),
+        [...conversion, ...together(['ModifyColumn'])],
+        together(['ModifyColumn']),
+        conversion
+      ])
+  })
+
+  test('an action that adds rows to a table with a trigger formula ends its call', () => {
+    const trigger = (isFormula: boolean) =>
+      docSchema({
+        T: { K: 'Text', Made: { type: 'DateTime:UTC', isFormula, formula: 'NOW()' } },
+        Plain: { K: 'Text' }
+      })
+    const add = (tableId: string): Operation => ({
+      op: 'add_records',
+      tableId,
+      records: [{ K: 'a' }]
+    })
+    const ops: Operation[] = [
+      add('T'),
+      add('Plain'),
+      { op: 'upsert_records', tableId: 'T', records: [{ require: { K: 'a' }, fields: {} }] },
+      { op: 'update_records', tableId: 'T', updates: [{ id: 1, fields: { K: 'b' } }] }
+    ]
+    const ends = (isFormula: boolean) =>
+      compileOps(ops, trigger(isFormula), 'UTC').map(({ endsCall }) => endsCall)
+    expect(ends(false)).toEqual([[true, false, true, false]])
+    expect(ends(true)).toEqual([[false, false, false, false]])
+  })
+
+  test('writes to an on-demand table share a call, up to a second add or a row removed twice, and no other write joins it', () => {
+    const recomputes = { type: 'Int', isFormula: false, formula: '1', recomputes: true }
+    const [T] = docSchema({ T: { K: 'Text', Made: recomputes } }).values()
+    const schema = new Map([
+      ['Big', { ...(T as TableInfo), onDemand: true }],
+      ['T', T as TableInfo]
+    ])
+    const add = (tableId: string): Operation => ({
+      op: 'add_records',
+      tableId,
+      records: [{ K: 'a' }]
+    })
+    const remove: Operation = { op: 'remove_records', tableId: 'Big', rowIds: [1] }
+    expect(
+      compileOps(
+        [add('Big'), remove, add('Big'), remove, remove, add('T'), add('Big')],
+        schema,
+        'UTC'
+      ).map((b) => [b.opIndexes, b.endsCall])
+    ).toEqual([
+      [
+        [0, 1, 2, 3, 4],
+        [false, true, false, true, false]
+      ],
+      [[5], [true]],
+      [[6], [false]]
+    ])
+  })
+
+  test('a removal has a batch of its own where an undo would run a trigger formula over the rows', () => {
+    const Price: ColumnInfo = { type: 'Numeric', isFormula: false, formula: '$Product.Price' }
+    const batches = (runsOnNewRows: boolean) =>
+      compileOps(
+        [
+          { op: 'add_records', tableId: 'T', records: [{ K: 'a' }] },
+          { op: 'remove_records', tableId: 'T', rowIds: [1] },
+          { op: 'delete_where', tableId: 'T', matchedRowIds: [2] },
+          { op: 'add_records', tableId: 'T', records: [{ K: 'b' }] }
+        ],
+        docSchema({ T: { K: 'Text', Price: { ...Price, runsOnNewRows } } }),
+        'UTC'
+      ).map((b) => b.opIndexes)
+    expect(batches(true)).toEqual([[0], [1], [2], [3]])
+    expect(batches(false)).toEqual([[0, 1, 2, 3]])
+  })
+
+  test('a batch ends with the op that leaves Grist to type a column, and says so', () => {
+    const batches = (Empty: ColumnInfo, first: Operation) =>
+      compileOps(
+        [first, { op: 'add_records', tableId: 'T', records: [{ Empty: 'x' }] }],
+        docSchema({ T: { K: 'Text', Empty } }),
+        'UTC'
+      ).map((b) => [b.opIndexes, b.rereadsSchema])
+    const write: Operation = { op: 'add_records', tableId: 'T', records: [{ Empty: '1001' }] }
+    const untyped = { type: 'Any', isFormula: true, formula: '' }
+    expect(batches(untyped, write)).toEqual([
+      [[0], true],
+      [[1], undefined]
+    ])
+    expect(batches({ ...untyped, type: 'Text' }, write)).toEqual([[[0, 1], undefined]])
+    expect(batches({ type: 'Any', isFormula: false }, write)).toEqual([[[0, 1], undefined]])
+    const toData: Operation = {
+      op: 'modify_column',
+      tableId: 'T',
+      colId: 'Empty',
+      changes: { isFormula: false }
+    }
+    expect(batches({ ...untyped, formula: '$K' }, toData)).toEqual([
+      [[0], true],
+      [[1], undefined]
+    ])
+  })
+
+  test('remove_records sends a repeated row id once', () => {
+    expect(only([{ op: 'remove_records', tableId: 'T', rowIds: [2, 1, 2] }])).toEqual([
+      'BulkRemoveRecord',
+      'T',
+      [2, 1]
+    ])
+  })
+
+  test('adding to a summary table is refused, naming the table to write to', () => {
+    const add = compiler(
+      docSchema(
+        { Sales: { Cat: 'Text' }, Sales_summary_Cat: { Cat: 'Text' } },
+        { Sales_summary_Cat: 'Sales' }
+      )
+    )
+    const refusal =
+      'Table "Sales_summary_Cat" is a summary of table "Sales": Grist makes its rows from the rows of ' +
+      '"Sales", and drops one added to it without an error. Fix: write the record to "Sales", and the ' +
+      'summary follows.'
+    expect(
+      add({ op: 'add_records', tableId: 'Sales_summary_Cat', records: [{ Cat: 'x' }] })
+    ).toThrow(refusal)
+    expect(
+      add({
+        op: 'upsert_records',
+        tableId: 'Sales_summary_Cat',
+        records: [{ require: { Cat: 'x' }, fields: {} }]
+      })
+    ).toThrow(refusal)
+  })
+
+  test('an upsert into an on-demand table is refused, because Grist does not look at its rows', () => {
+    const [T] = docSchema({ T: { K: 'Text' } }).values()
+    const upsert = compiler(new Map([['T', { ...(T as TableInfo), onDemand: true }]]))
+    expect(
+      upsert({ op: 'upsert_records', tableId: 'T', records: [{ require: { K: 'a' }, fields: {} }] })
+    ).toThrow('Table "T" is an on-demand table, and Grist does not look at its rows for a match')
   })
 
   test('consecutive same-kind ops merge into one apply', () => {

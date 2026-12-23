@@ -21,7 +21,14 @@
 
 import type { GristEnv } from './env.js'
 import { rest } from './rest.js'
-import { type ApplyResult, type DocHandle, metaRows, type UserAction, withDoc } from './ws.js'
+import {
+  type ApplyResult,
+  type CellValue,
+  type DocHandle,
+  metaRows,
+  type UserAction,
+  withDoc
+} from './ws.js'
 
 /** One (table, column, exception class) group of errored cells. */
 export interface FormulaErrorGroup {
@@ -70,6 +77,28 @@ function columnInfos(actions: UserAction[]) {
       ? [{ key: `${tableId}.${colId}`, ...(info as { formula?: string; isFormula?: boolean }) }]
       : []
   )
+}
+
+const STORES_CELLS = /^(?:Bulk)?(?:Add|Update)Record$/
+
+interface StoredCells {
+  tableId: string
+  rowIds: number[]
+  cells: Record<string, CellValue[]>
+}
+
+/** The cells one change stores, in the bulk form; undefined for a change of any other kind. */
+export function storedCells([name, table, target, detail]: UserAction): StoredCells | undefined {
+  if (!STORES_CELLS.test(name)) return undefined
+  const tableId = String(table)
+  if (Array.isArray(target))
+    return { tableId, rowIds: target, cells: detail as StoredCells['cells'] }
+  const row = Object.entries(detail as Record<string, CellValue>)
+  return {
+    tableId,
+    rowIds: [target as number],
+    cells: Object.fromEntries(row.map(([colId, value]) => [colId, [value]]))
+  }
 }
 
 /** The cells an apply writes back as they were: the text a change between Date and DateTime keeps. */
@@ -135,11 +164,14 @@ export class FormulaCheck {
     }
     const { censored } = await doc.recentHistory()
     if (!censored && !this.missedChange) return { formulaErrors }
+    const reason = censored
+      ? "access rules hide part of this document from this API key's user"
+      : 'Grist did not send back everything the spec changed'
     return {
       formulaErrors,
-      formulaCheckIncomplete: censored
-        ? "access rules hide part of this document from this API key's user, so an error there is not listed"
-        : 'Grist did not send back everything the spec changed'
+      formulaCheckIncomplete:
+        `${reason}, so an error, a text Grist could not read, or a value a trigger formula replaced can ` +
+        'be missing here'
     }
   }
 
@@ -161,9 +193,10 @@ export class FormulaCheck {
     for (const change of changes) this.fold(change)
     for (const [i, { key, rowId }] of kept.entries()) {
       const { errors } = this.column(key)
+      if (!errors.has(rowId)) continue
       const name = known[i]
-      errors.delete(rowId)
-      if (name !== undefined) errors.set(rowId, name)
+      if (name === undefined) errors.delete(rowId)
+      else errors.set(rowId, name)
     }
   }
 
@@ -190,19 +223,12 @@ export class FormulaCheck {
     }
   }
 
-  private fold([name, table, target, detail]: UserAction): void {
+  private fold(change: UserAction): void {
+    const stored = storedCells(change)
+    if (stored) this.readCells(stored.tableId, stored.rowIds, stored.cells)
+    const [name, table, target, detail] = change
     const tableId = String(table)
     switch (name) {
-      case 'AddRecord':
-      case 'UpdateRecord': {
-        const cells = Object.entries(detail as object).map(([colId, value]) => [colId, [value]])
-        this.readCells(tableId, [target as number], Object.fromEntries(cells))
-        break
-      }
-      case 'BulkAddRecord':
-      case 'BulkUpdateRecord':
-        this.readCells(tableId, target as number[], detail as Record<string, unknown[]>)
-        break
       case 'RemoveRecord':
         this.dropRows(tableId, [target as number])
         break

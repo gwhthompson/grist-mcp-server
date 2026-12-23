@@ -122,6 +122,9 @@ export const OVERLAPPED =
 /** No close frame: Grist 1.7.20 drops a socket this way for refused credentials and for a restart alike. */
 const ABNORMAL_CLOSE = 1006
 
+/** The request was sent, so a write that fails with this may be on the document. */
+export const UNANSWERED = 'WebSocket closed before response'
+
 export class WsConnection {
   private nextReqId = 0
   private cancelled = false
@@ -178,7 +181,7 @@ export class WsConnection {
         })
         ws.addEventListener('close', ({ code, reason }) => {
           clearTimeout(timer)
-          const closed = new Error(conn.cancelled ? CANCELLED : 'WebSocket closed before response')
+          const closed = new Error(conn.cancelled ? CANCELLED : UNANSWERED)
           for (const slot of conn.pending.values()) slot.reject(closed)
           conn.pending.clear()
           const cause =
@@ -284,19 +287,28 @@ export class DocHandle {
       }
       await this.conn.call('closeDoc', docFD)
       const stored = log.filter((a) => a.fromSelf && a.actionNum > this.lastStored).at(-1)
-      if (!stored) throw new Error(OVERLAPPED)
+      if (!stored) throw new Error(OVERLAPPED, { cause: err })
       const { actionNum, actionHash } = stored
       result = { actionNum, actionHash, retValues: [], isModification: true, resultLost: true }
     }
-    this.lastStored = result.actionNum
+    // Grist numbers a Calculate that stores nothing 0.
+    this.lastStored = result.actionNum || this.lastStored
     const own = this.conn.ownActions.get(this.fd)
     return own?.actionGroup?.actionNum === result.actionNum
       ? { ...result, changes: own.docActions }
       : result
   }
 
-  applyUserActions(actions: UserAction[]): Promise<ApplyResult> {
-    return this.write('applyUserActions', actions, { parseStrings: true })
+  /**
+   * An access check that outlives the call it refused makes Grist 1.7.20 fail the next write, whoever
+   * sends it, with "no active bundle". An undo is not sent again: another one of its token may have landed.
+   */
+  async applyUserActions(actions: UserAction[]): Promise<ApplyResult> {
+    const send = () => this.write('applyUserActions', actions, { parseStrings: true })
+    return await send().catch(async (err: Error) => {
+      if ((err.cause as Error | undefined)?.message !== 'no active bundle') throw err
+      return await send()
+    })
   }
 
   /** Undo (or redo) by history reference; actionNums oldest-first, hashes enforced. */

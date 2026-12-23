@@ -26,6 +26,7 @@ import { runQuery } from '../src/tools/query.js'
 import { type UserAction, WsConnection, withDoc } from '../src/ws.js'
 import {
   addRecords,
+  asEditor,
   createTable,
   createTestDoc,
   createTestWorkspace,
@@ -1026,6 +1027,45 @@ describe('engine facts the compiler relies on (probed on 1.7.20)', () => {
     })
   }, 60_000)
 
+  test('an undo runs a trigger with recalcDeps over a restored row, but not over a cell it also updates', async () => {
+    await createTable(env, docId, 'EngineUndo', [{ id: 'Qty', fields: { type: 'Int' } }])
+    await addRecords(env, docId, 'EngineUndo', [{ Qty: 1 }, { Qty: 2 }])
+    await apply([
+      {
+        op: 'add_column',
+        tableId: 'EngineUndo',
+        column: {
+          colId: 'By',
+          type: 'Text',
+          formula: '"auto"',
+          isFormula: false,
+          recalcDeps: ['Qty']
+        }
+      }
+    ])
+    const by = async () => (await records(env, docId, 'EngineUndo')).map((r) => r.fields.By)
+    const give = { By: ['given', ''] }
+    await withDoc(env, docId, async (doc) => {
+      await doc.applyUserActions([['BulkUpdateRecord', 'EngineUndo', [1, 2], give]])
+      const asTheyAre: UserAction = [
+        'ApplyDocActions',
+        [['BulkUpdateRecord', 'EngineUndo', [1, 2], give]]
+      ]
+      const removal: UserAction = ['BulkRemoveRecord', 'EngineUndo', [1, 2]]
+      for (const [actions, restored] of [
+        [
+          [asTheyAre, removal],
+          ['given', '']
+        ],
+        [[removal], ['auto', 'auto']]
+      ] as const) {
+        const { actionNum, actionHash } = await doc.applyUserActions([...actions])
+        await doc.applyUserActionsById([actionNum], [actionHash as string], true)
+        expect(await by()).toEqual([...restored])
+      }
+    })
+  }, 60_000)
+
   test('an empty Any formula column is typed by the first action that writes a value; an Any data column never is', async () => {
     await withDoc(env, docId, async (doc) => {
       await doc.applyUserActions([
@@ -1092,7 +1132,618 @@ describe('engine facts the compiler relies on (probed on 1.7.20)', () => {
   }, 60_000)
 })
 
+describe('a text Grist cannot read as the column’s type is refused, and the spec rolled back', () => {
+  const columns = ['Numeric', 'Int', 'Bool', 'Date', 'DateTime:Europe/London', 'Text', 'Choice']
+  const colOf = (type: string) => type.split(':')[0] as string
+  const whole = async (tableId: string) => await records(env, docId, tableId)
+
+  beforeAll(async () => {
+    await createTable(env, docId, 'Typed', [
+      { id: 'K', fields: { type: 'Text' } },
+      ...columns.map((type) => ({ id: colOf(type), fields: { type } }))
+    ])
+    await addRecords(env, docId, 'Typed', [{ K: 'a' }, { K: 'b' }])
+  }, 60_000)
+
+  const routes = (fields: Record<string, string>): Operations => [
+    { op: 'add_records', tableId: 'Typed', records: [{ K: 'c' }, { K: 'd', ...fields }] },
+    { op: 'update_records', tableId: 'Typed', updates: [{ id: 2, fields }] },
+    { op: 'upsert_records', tableId: 'Typed', records: [{ require: { K: 'a' }, fields }] },
+    { op: 'upsert_records', tableId: 'Typed', records: [{ require: { K: 'new' }, fields }] },
+    { op: 'update_where', tableId: 'Typed', where: { K: 'b' }, set: fields }
+  ]
+
+  test.each([
+    ['Numeric', ['1,5', '£5', '12abc']],
+    ['Int', ['3000000000', '12abc']],
+    ['Date', ['N/A', 'today', '31/01/2026', '2026-W05']],
+    ['DateTime', ['N/A', '31/01/2026']]
+  ])(
+    '%s',
+    async (colId, texts) => {
+      const before = await whole('Typed')
+      for (const [i, text] of texts.entries()) {
+        // Every route for the first text of the type; the others go through one, in turn.
+        const all = routes({ [colId]: text })
+        for (const op of i === 0 ? all : [all[i] as Operations[number]]) {
+          const result = await apply([
+            { op: 'update_records', tableId: 'Typed', updates: [{ id: 1, fields: { K: 'z' } }] },
+            { op: 'update_records', tableId: 'Typed', updates: [{ id: 1, fields: { K: 'a' } }] },
+            op
+          ])
+          expect(result).toMatchObject({ success: false, failedOpIndex: 2 })
+          expect(result.reverted?.reverted).toBe(true)
+          const type = colId === 'DateTime' ? 'DateTime:Europe/London' : colId
+          expect(result.message).toStartWith(
+            `Operation 2 (${op.op}) failed: Column "Typed.${colId}" has type ${type}, and Grist could not read "${text}" as one: it stored it as text in row `
+          )
+          expect(result.message).toMatch(
+            /as text in row \d+\. Fix: send a value of the column's type, like [^,]+, or null for an empty cell; or first make the column Text, with modify_column\./
+          )
+          expect(await whole('Typed')).toEqual(before)
+        }
+      }
+    },
+    90_000
+  )
+
+  test.each([
+    [
+      'DateTime',
+      '"2026-01-31T09:30:00Z"',
+      ['31 Jan 2026 25:00', '31 Jan 2026 9:75', '2026-1-31 25:00']
+    ],
+    ['Numeric', '1.5', ['1e400']]
+  ])(
+    'a text for which Grist empties the cell: %s',
+    async (colId, given, texts) => {
+      const held: Operations[number] = {
+        op: 'update_where',
+        tableId: 'Typed',
+        where: { K: ['a', 'b'] },
+        set: { [colId]: JSON.parse(given) }
+      }
+      const before = await whole('Typed')
+      const type = colId === 'DateTime' ? 'DateTime:Europe/London' : colId
+      for (const text of texts) {
+        for (const op of routes({ [colId]: text })) {
+          const result = await apply([held, op])
+          expect(result).toMatchObject({ success: false, failedOpIndex: 1 })
+          expect(result.message).toMatch(/it left the cell of row \d+ empty\. Fix:/)
+          expect(result.message).toContain(
+            `Column "Typed.${colId}" has type ${type}, and Grist could not read "${text}" as one: it left`
+          )
+          expect(result.message).toContain(
+            `Fix: send a value of the column's type, like ${given}, or null for an empty cell`
+          )
+          expect(await whole('Typed')).toEqual(before)
+        }
+      }
+      for (const value of [null, '']) {
+        const emptied = await apply([
+          held,
+          {
+            op: 'update_where',
+            tableId: 'Typed',
+            where: { K: 'a' },
+            set: { [colId]: value }
+          }
+        ])
+        expect(emptied.success).toBe(true)
+        expect((await whole('Typed'))[0]?.fields[colId]).toBeNull()
+      }
+      const cleared = { [colId]: null }
+      await apply([
+        { op: 'update_where', tableId: 'Typed', where: { K: ['a', 'b'] }, set: cleared }
+      ])
+    },
+    90_000
+  )
+
+  test('" yes " in a Bool is refused before the write; a text on several rows is counted', async () => {
+    const bool = await apply(routes({ Bool: ' yes ' }).slice(0, 1) as Operations)
+    expect(bool).toMatchObject({ success: false, partial: false })
+    const many = await apply([
+      { op: 'update_where', tableId: 'Typed', where: { K: ['a', 'b'] }, set: { Date: 'soon' } }
+    ])
+    expect(many.message).toContain(
+      '"soon" as one: it stored it as text in row 1 (and 1 more like it).'
+    )
+  }, 60_000)
+
+  test('a text Grist reads is stored as the typed value, and any text in a Text or Choice column stays', async () => {
+    const result = await apply([
+      {
+        op: 'add_records',
+        tableId: 'Typed',
+        records: [
+          {
+            K: 'read',
+            Numeric: '$5',
+            Int: '1,234',
+            Bool: 'YES',
+            Date: '31 Jan 2026',
+            DateTime: '2026-01-31 09:30',
+            Text: 'N/A',
+            Choice: '31/01/2026'
+          },
+          {
+            K: 'pct',
+            Numeric: '5%',
+            Int: '',
+            Bool: '',
+            Date: '2026-01-31',
+            DateTime: '',
+            Text: '',
+            Choice: ''
+          }
+        ]
+      }
+    ])
+    expect(result.success).toBe(true)
+    const [read, percent] = (await whole('Typed')).slice(-2).map((r) => r.fields)
+    expect(read).toMatchObject({
+      Numeric: 5,
+      Int: 1234,
+      Bool: true,
+      Date: 1769817600,
+      DateTime: 1769851800,
+      Text: 'N/A',
+      Choice: '31/01/2026'
+    })
+    expect(percent).toMatchObject({
+      Numeric: 0.05,
+      Int: null,
+      Bool: false,
+      Date: 1769817600,
+      DateTime: null
+    })
+  }, 60_000)
+
+  test('a column Grist types itself, by a first value or as its formula is dropped, refuses a later text it cannot read', async () => {
+    const add = (...values: string[]): Operations[number] => ({
+      op: 'add_records',
+      tableId: 'Guessed',
+      records: values.map((V) => ({ K: 'k', V }))
+    })
+    const dates = Array.from({ length: 19 }, (_, i) => `2026-01-${10 + i}`)
+    const upsert = (V: string, K: string) => ({ require: { K }, fields: { V } })
+    const cases: Array<[string, string, string, Operations, number]> = [
+      ['two operations', '', '"N/A"', [add('1001'), add('N/A')], 1],
+      ['nineteen dates, then a word', '', '"unknown"', [add(...dates), add('unknown')], 1],
+      [
+        'one upsert that adds and updates',
+        '',
+        '"N/A"',
+        [
+          {
+            op: 'upsert_records',
+            tableId: 'Guessed',
+            records: [upsert('1001', 'new'), upsert('N/A', 'old')]
+          }
+        ],
+        0
+      ],
+      [
+        'a formula column turned into data',
+        '1.5',
+        '"N/A"',
+        [
+          { op: 'modify_column', tableId: 'Guessed', colId: 'V', changes: { isFormula: false } },
+          add('N/A')
+        ],
+        1
+      ]
+    ]
+    for (const [name, formula, text, operations, failedOpIndex] of cases) {
+      await withDoc(env, docId, (doc) =>
+        doc.applyUserActions([
+          [
+            'AddTable',
+            'Guessed',
+            [
+              { id: 'K', type: 'Text', isFormula: false },
+              { id: 'V', type: 'Any', isFormula: true, formula }
+            ]
+          ],
+          ['BulkAddRecord', 'Guessed', [null], { K: ['old'] }]
+        ])
+      )
+      const before = await whole('Guessed')
+      const result = await apply(operations)
+      expect([name, result.success, result.failedOpIndex]).toEqual([name, false, failedOpIndex])
+      expect(result.message).toContain(text)
+      expect(await whole('Guessed')).toEqual(before)
+      await withDoc(env, docId, (doc) => doc.applyUserActions([['RemoveTable', 'Guessed']]))
+    }
+  }, 90_000)
+
+  test('a text or empty cell the spec did not give is not refused: a formula’s, one the cell already held, a trigger’s', async () => {
+    await createTable(env, docId, 'Mixed', [
+      { id: 'N', fields: { type: 'Numeric' } },
+      {
+        id: 'Out',
+        fields: { type: 'Numeric', isFormula: true, formula: '"none" if not $N else $N' }
+      },
+      { id: 'Flag', fields: { type: 'Numeric', isFormula: false, formula: '"n/a"' } },
+      { id: 'Self', fields: { type: 'Numeric', isFormula: false, formula: '"none"' } },
+      { id: 'Blank', fields: { type: 'Numeric', isFormula: false, formula: 'None' } },
+      { id: 'Same', fields: { type: 'Int', isFormula: false, formula: 'value' } }
+    ])
+    await addRecords(env, docId, 'Mixed', [
+      { N: 1, Flag: 1, Self: 2, Blank: 2, Same: 2 },
+      { N: 2, Flag: 2, Self: 2, Blank: 2, Same: 2 },
+      { N: 'junk', Flag: 3, Self: 2, Blank: 2, Same: 2 }
+    ])
+    const cleaning = (colId: string) => ({
+      op: 'modify_column' as const,
+      tableId: 'Mixed',
+      colId,
+      changes: { recalcDeps: [colId] }
+    })
+    const result = await apply([
+      {
+        op: 'modify_column',
+        tableId: 'Mixed',
+        colId: 'Flag',
+        changes: { recalcDeps: ['N'] }
+      },
+      cleaning('Self'),
+      cleaning('Blank'),
+      cleaning('Same'),
+      {
+        op: 'update_records',
+        tableId: 'Mixed',
+        updates: [
+          { id: 1, fields: { N: 0 } },
+          { id: 2, fields: { Flag: 7 } },
+          { id: 3, fields: { Flag: 8, Self: '1', Blank: '1' } }
+        ]
+      },
+      {
+        op: 'upsert_records',
+        tableId: 'Mixed',
+        records: [{ require: { Out: '2' }, fields: { N: 0 } }]
+      }
+    ])
+    expect(result.message).toStartWith('Committed 6 operation(s)')
+    const kept = [
+      [0, 'none', 'n/a', 2, 2],
+      [0, 'none', 'n/a', 2, 2],
+      ['junk', 'junk', 8, 'none', null]
+    ]
+    const cells = async () =>
+      (await whole('Mixed')).map(({ fields: f }) => [f.N, f.Out, f.Flag, f.Self, f.Blank])
+    expect(await cells()).toEqual(kept)
+    const tooBig = await apply([
+      {
+        op: 'update_records',
+        tableId: 'Mixed',
+        updates: [{ id: 1, fields: { Same: '3000000000' } }]
+      }
+    ])
+    expect(tooBig.message).toContain('could not read "3000000000" as one: it stored it as text')
+    expect(await cells()).toEqual(kept)
+  }, 60_000)
+
+  test('a trigger column refuses a text Grist cannot read, and takes a good value whatever its formula makes of it', async () => {
+    const trigger = (colId: string, type: string, formula: string, recalcDeps = ['Status']) => ({
+      op: 'add_column' as const,
+      tableId: 'Ticket',
+      column: { colId, type, formula, isFormula: false, recalcDeps }
+    })
+    const held = { Closed: '2026-01-31T09:30:00Z', Price: 5, Count: 3, Checked: 1 }
+    await apply([
+      { op: 'add_table', tableId: 'Ticket', columns: [{ colId: 'Status', type: 'Text' }] },
+      trigger('Closed', 'DateTime:Europe/London', 'NOW()'),
+      trigger('Price', 'Numeric', 'None'),
+      trigger('Count', 'Int', '9'),
+      trigger('Checked', 'Numeric', 'value if value > 0 else "check"', ['Checked']),
+      { op: 'add_records', tableId: 'Ticket', records: [{ Status: 'open', ...held }] }
+    ])
+    const before = await whole('Ticket')
+    for (const [colId, text, outcome] of [
+      ['Closed', '31 Jan 2026 25:00', 'left the cell of row'],
+      ['Price', '1e400', 'left the cell of row'],
+      ['Count', '3,000,000,000', 'stored it as text in row']
+    ] as const) {
+      const fields = { [colId]: text }
+      for (const op of [
+        { op: 'update_records' as const, tableId: 'Ticket', updates: [{ id: 1, fields }] },
+        { op: 'add_records' as const, tableId: 'Ticket', records: [fields] }
+      ]) {
+        const { message } = await apply([op])
+        expect(message).toContain(`Grist could not read "${text}" as one: it ${outcome}`)
+        expect(await whole('Ticket')).toEqual(before)
+      }
+    }
+
+    // Grist sends no change for a value the cell already holds, so the first one is the formula's.
+    const fields = { Status: 'done', Price: '5', Checked: '-1' }
+    const taken = await apply([
+      { op: 'update_records', tableId: 'Ticket', updates: [{ id: 1, fields }] }
+    ])
+    expect(taken.message).toStartWith('Committed 1 operation(s)')
+    const [row] = await whole('Ticket')
+    expect(row?.fields).toMatchObject({ Price: null, Checked: 'check' })
+  }, 60_000)
+
+  test('a trigger column’s given text is told from its formula’s result when Grist changes the row first, and when another row runs the formula', async () => {
+    const column = (colId: string, type: string, extra: object = {}) => ({
+      op: 'add_column' as const,
+      tableId: 'Job',
+      column: { colId, type, ...extra }
+    })
+    const columns = [
+      { colId: 'Key', type: 'Text' },
+      { colId: 'Hours', type: 'Numeric' }
+    ]
+    const records = [
+      { Key: 'a', Hours: 1, Cost: 5 },
+      { Key: 'b', Hours: 2, Cost: 5 }
+    ]
+    await apply([
+      { op: 'add_table', tableId: 'Job', columns },
+      column('After', 'Ref:Job'),
+      column('Total', 'Numeric', { formula: 'sum(Job.all.Hours)' }),
+      column('Cost', 'Numeric', { formula: 'None', isFormula: false, recalcDeps: ['Total'] }),
+      { op: 'add_records', tableId: 'Job', records }
+    ])
+    await withDoc(env, docId, (doc) =>
+      doc.applyUserActions([
+        ['AddReverseColumn', 'Job', 'After'],
+        ['AddColumn', 'Job', 'Spare', {}]
+      ])
+    )
+    const before = await whole('Job')
+    const cases: [string, object][] = [
+      ['1,5', { After: 1 }],
+      ['1e400', { After: 1, Job: [1] }],
+      ['1,5', { Spare: 0 }]
+    ]
+    for (const [Cost, others] of cases) {
+      const updates = [{ id: 1, fields: { Cost, ...others } }]
+      const { message } = await apply([{ op: 'update_records', tableId: 'Job', updates }])
+      expect(message).toContain(`Grist could not read "${Cost}" as one`)
+      expect(await whole('Job')).toEqual(before)
+    }
+
+    // Row 2 keeps the values it has, so Grist sends only what the formula makes of its Cost.
+    const same = { Hours: 2, Cost: '5' }
+    for (const op of [
+      {
+        op: 'update_records' as const,
+        tableId: 'Job',
+        updates: [
+          { id: 1, fields: { Hours: 6, Cost: '5' } },
+          { id: 2, fields: same }
+        ]
+      },
+      {
+        op: 'upsert_records' as const,
+        tableId: 'Job',
+        records: [
+          { require: { Key: 'new' }, fields: { Hours: 9, Cost: '7' } },
+          { require: { Key: 'b' }, fields: same }
+        ]
+      }
+    ]) {
+      const { message, undoToken } = await apply([op])
+      expect(message).toStartWith('Committed 1 operation(s)')
+      await runApplySpec(env, { docId, mode: 'undo', undoToken })
+      expect(await whole('Job')).toEqual(before)
+    }
+  }, 60_000)
+})
+
 describe('what the engine stores matches the spec', () => {
+  test('a value given to a trigger column of a new row is kept, whatever the row and the spec hold', async () => {
+    await createTable(env, docId, 'Invoiced', [
+      { id: 'K', fields: { type: 'Text' } },
+      { id: 'Qty', fields: { type: 'Int' } }
+    ])
+    const trigger = (colId: string, formula: string, recalcDeps: string[]) => ({
+      op: 'add_column' as const,
+      tableId: 'Invoiced',
+      column: { colId, type: 'Numeric', formula, isFormula: false, recalcDeps }
+    })
+    const result = await apply([
+      trigger('Price', '$Qty * 9', ['Qty']),
+      trigger('Double', '$Price * 2', ['Price']),
+      trigger('Clean', 'round(value)', ['Clean']),
+      {
+        op: 'add_column',
+        tableId: 'Invoiced',
+        column: {
+          colId: 'By',
+          type: 'Text',
+          formula: '"auto"',
+          isFormula: false,
+          recalcWhen: 'manual'
+        }
+      },
+      {
+        op: 'add_records',
+        tableId: 'Invoiced',
+        records: [
+          { K: 'a', Qty: 1, Price: 1.5, Clean: 2.7, By: 'me' },
+          { K: 'b', Qty: 2, Price: 0, Clean: 3, By: 'me' },
+          { K: 'c', Qty: 3 }
+        ]
+      },
+      {
+        op: 'upsert_records',
+        tableId: 'Invoiced',
+        records: [
+          { require: { K: 'd' }, fields: { Qty: 4, Price: 2.5 } },
+          { require: { K: 'c' }, fields: { Qty: 5, Price: 3.5 } }
+        ]
+      },
+      { op: 'update_records', tableId: 'Invoiced', updates: [{ id: 1, fields: { K: 'A' } }] }
+    ])
+    expect(result.message).toStartWith('Committed 7 operation(s)')
+    expect(result.applied?.map((s) => s.summary)).toContain(
+      'Upserted into Invoiced (1 added, 1 updated)'
+    )
+    expect(
+      (await records(env, docId, 'Invoiced')).map(({ fields: f }) => [
+        f.K,
+        f.Price,
+        f.Double,
+        f.Clean,
+        f.By
+      ])
+    ).toEqual([
+      ['A', 1.5, 3, 3, 'auto'],
+      ['b', 0, 0, 3, 'me'],
+      ['c', 3.5, 7, 0, 'auto'],
+      ['d', 2.5, 5, 0, 'auto']
+    ])
+    const unread = await apply([
+      { op: 'add_records', tableId: 'Invoiced', records: [{ K: 'e', Qty: 1, Price: '1,5' }] }
+    ])
+    expect(unread.message).toMatch(/Grist could not read "1,5" as one/)
+    expect(await records(env, docId, 'Invoiced')).toHaveLength(4)
+
+    const priceFormula = (formula: string) => ({
+      op: 'modify_column' as const,
+      tableId: 'Invoiced',
+      colId: 'Price',
+      changes: { formula, isFormula: false }
+    })
+    await apply([priceFormula('')])
+    await apply([
+      priceFormula('$Qty * 9'),
+      { op: 'add_records', tableId: 'Invoiced', records: [{ K: 'f', Qty: 1, Price: 6.5 }] }
+    ])
+    expect((await records(env, docId, 'Invoiced')).at(-1)?.fields.Price).toBe(6.5)
+  }, 60_000)
+
+  test('operations on a column Grist has just typed store what they store in specs of their own', async () => {
+    const stored = async (specs: Operations[]) => {
+      const own = await createTestDoc(env, wsId, 'Typing')
+      await withDoc(env, own, (doc) =>
+        doc.applyUserActions([
+          [
+            'AddTable',
+            'T',
+            ['A', 'B', 'C'].map((id) => ({ id, type: 'Any', isFormula: true, formula: '' }))
+          ]
+        ])
+      )
+      for (const operations of specs)
+        expect((await runApplySpec(env, { docId: own, operations })).success).toBe(true)
+      const tables = (await withDoc(env, own, (doc) => doc.fetchTable('T')))[3]
+      const meta = (await withDoc(env, own, (doc) => doc.fetchTable('_grist_Tables_column')))[3]
+      const { A, B, C } = tables
+      return { A, B, C, types: meta.type, options: meta.widgetOptions }
+    }
+    const change = (colId: string, changes: object) => ({
+      op: 'modify_column' as const,
+      tableId: 'T',
+      colId,
+      changes
+    })
+    const spec: Operations = [
+      {
+        op: 'add_records',
+        tableId: 'T',
+        records: [{ A: '2026-02-01', B: '$5.00', C: '31/01/2026' }]
+      },
+      change('A', { type: 'DateTime:America/New_York' }),
+      change('B', { widgetOptions: { alignment: 'right' } }),
+      { op: 'update_records', tableId: 'T', updates: [{ id: 1, fields: { C: '01/02/2026' } }] }
+    ]
+    const together = await stored([spec])
+    expect(together).toEqual(await stored(spec.map((op) => [op])))
+    expect(together).toMatchObject({ A: [1769922000], C: [Date.parse('2026-02-01') / 1000] })
+    expect(together.options?.at(-2)).toMatch(/currency.*alignment/)
+  }, 120_000)
+
+  test('an upsert counts every row that onMany:"all" updates', async () => {
+    await createTable(env, docId, 'Repeated', textColumns('K', 'V'))
+    await addRecords(env, docId, 'Repeated', [{ K: 'a' }, { K: 'a' }, { K: 'a' }, { K: 'b' }])
+    const result = await apply([
+      {
+        op: 'upsert_records',
+        tableId: 'Repeated',
+        onMany: 'all',
+        records: [
+          { require: { K: 'a' }, fields: { V: 'x' } },
+          { require: { K: 'b' }, fields: { V: 'x' } }
+        ]
+      }
+    ])
+    expect(result.applied?.[0]?.summary).toBe('Upserted into Repeated (0 added, 4 updated)')
+  }, 60_000)
+
+  test('a missing row given only default values does not read as updated or already current', async () => {
+    await createTable(env, docId, 'Sparse', [{ id: 'N', fields: { type: 'Int' } }])
+    const result = await apply([
+      { op: 'update_records', tableId: 'Sparse', updates: [{ id: 99, fields: { N: 0 } }] }
+    ])
+    expect(result.applied?.[0]).toMatchObject({
+      modified: false,
+      summary:
+        'update_records Sparse: 0 cells changed, submitted values already current for all 1 row(s), or a ' +
+        'row does not exist and was given only empty or default values'
+    })
+  }, 60_000)
+
+  test('a table or column id that something hidden holds fails the spec, and nothing reaches its holder', async () => {
+    const own = await createTestDoc(env, wsId, 'Hidden')
+    await createTable(env, own, 'Intake', textColumns('Name'))
+    await createTable(env, own, 'Open', textColumns('Name', 'Secret'))
+    await addRecords(env, own, 'Intake', [{ Name: 'theirs' }])
+    await addRecords(env, own, 'Open', [{ Name: 'x', Secret: 'theirs' }])
+    const hide = (tableId: string, colIds: string): UserAction[] => [
+      ['AddRecord', '_grist_ACLResources', -1, { tableId, colIds }],
+      [
+        'AddRecord',
+        '_grist_ACLRules',
+        null,
+        { resource: -1, aclFormula: 'user.Access != OWNER', permissionsText: '-R' }
+      ]
+    ]
+    await withDoc(env, own, async (doc) => {
+      await doc.applyUserActions(hide('Intake', '*'))
+      await doc.applyUserActions(hide('Open', 'Secret'))
+    })
+    const cases: Array<[string, Operations]> = [
+      [
+        'Intake',
+        [
+          { op: 'add_table', tableId: 'Intake', columns: [{ colId: 'Name', type: 'Text' }] },
+          { op: 'add_records', tableId: 'Intake', records: [{ Name: 'mine' }] }
+        ]
+      ],
+      [
+        'Secret',
+        [
+          { op: 'add_column', tableId: 'Open', column: { colId: 'Secret', type: 'Text' } },
+          {
+            op: 'update_records',
+            tableId: 'Open',
+            updates: [{ id: 1, fields: { Secret: 'mine' } }]
+          }
+        ]
+      ]
+    ]
+    for (const [id, operations] of cases) {
+      const result = await asEditor(() => runApplySpec(env, { docId: own, operations }))
+      expect(result).toMatchObject({ success: false, failedOpIndex: 0 })
+      expect(result.message).toContain(
+        `Grist stored "${id}" as "${id}2", because "${id}" is already the id of something that access rules ` +
+          "hide from this API key's user, or that someone else made while this call ran. Later operations " +
+          `that name "${id}" would reach that one. Fix: choose another id.`
+      )
+    }
+    expect((await records(env, own, 'Intake')).map((r) => r.fields.Name)).toEqual(['theirs'])
+    expect((await records(env, own, 'Open')).map((r) => r.fields)).toEqual([
+      { Name: 'x', Secret: 'theirs' }
+    ])
+  }, 90_000)
+
   test('a label change keeps the column id, so a later op in the spec still finds it', async () => {
     await createTable(env, docId, 'Labelled', textColumns('Email'))
     const result = await apply([
@@ -1245,7 +1896,7 @@ describe('what the engine stores matches the spec', () => {
     expect(await read()).toEqual(written)
   }, 60_000)
 
-  test('a ChoiceList stores the same list after the document is reopened; a number or true is refused and writes nothing; a null key finds the empty cell', async () => {
+  test('a ChoiceList stores the same list after the document is reopened; a number or boolean is refused and writes nothing; a null key finds the empty cell', async () => {
     const tableId = 'Garments'
     await createTable(env, docId, tableId, [
       { id: 'Name', fields: { type: 'Text' } },
@@ -1256,14 +1907,14 @@ describe('what the engine stores matches the spec', () => {
         .records
     const records = [
       { Name: 'listed', Sizes: ['S', 5, 2 ** 31] },
-      { Name: 'empty', Sizes: 0 }
+      { Name: 'empty', Sizes: [] }
     ]
     expect((await apply([{ op: 'add_records', tableId, records }])).success).toBe(true)
     const listed = { id: 1, Name: 'listed', Sizes: '["S","5","2147483648"]' }
     const kept = [listed, { id: 2, Name: 'empty', Sizes: null }]
     expect(await stored()).toEqual(kept)
 
-    for (const Sizes of [5, true]) {
+    for (const Sizes of [5, true, 0, false]) {
       const cell = { Sizes }
       const writes: Operations = [
         { op: 'add_records', tableId, records: [{ Name: 'new' }, cell] },
@@ -1654,8 +2305,10 @@ describe('what the engine stores matches the spec', () => {
   }, 60_000)
 
   test('operations sharing a failed engine call are reported as a range, never as the first', async () => {
-    await createTable(env, docId, 'Failing', textColumns('Name'))
-    const result = await apply([
+    const own = await createTestDoc(env, wsId, 'Failing')
+    const run = (operations: Operations) => runApplySpec(env, { docId: own, operations })
+    await createTable(env, own, 'Failing', textColumns('Name'))
+    const result = await run([
       { op: 'add_records', tableId: 'Failing', records: [{ Name: 'kept out' }] },
       { op: 'update_records', tableId: 'Failing', updates: [{ id: 99999, fields: { Name: 'y' } }] }
     ])
@@ -1664,9 +2317,9 @@ describe('what the engine stores matches the spec', () => {
     expect(result.message).toMatch(
       /^Operations 0 to 1 \(2 operations: add_records, update_records\), applied together in one engine call, failed: .*non-existent record #99999.*not which of them caused it/
     )
-    expect(await records(env, docId, 'Failing')).toEqual([])
+    expect(await records(env, own, 'Failing')).toEqual([])
 
-    const many = await apply(
+    const many = await run(
       Array.from({ length: 200 }, () => ({
         op: 'update_records' as const,
         tableId: 'Failing',

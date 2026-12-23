@@ -70,3 +70,6 @@ temp/
 .claude/research/tasks-v3.2.md
 .claude/research/plan-v2.0.34.md
 .claude/research/plan-v3.1.0-seams.md
+
+# Packed tarballs
+*.tgz

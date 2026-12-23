@@ -22,11 +22,13 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test'
 import { type GristEnv, getEnv } from '../src/env.js'
 import { rest } from '../src/rest.js'
+import { getSchema } from '../src/tools/get-schema.js'
 import {
   type DeclaredWidget,
   executePagesOp,
   type PagesOperation,
-  type PagesOpResult
+  type PagesOpResult,
+  type WidgetFilter
 } from '../src/tools/pages.js'
 import { type ApplyResult, type DocHandle, WsConnection } from '../src/ws.js'
 import {
@@ -787,6 +789,104 @@ describe('set_page — layout and links', () => {
     expect((await sectionRow(refs[1] as number))?.linkSrcSectionRef).toBe(0)
   }, 60_000)
 
+  test('a circle that a declared link closes with a stored one is refused; a stored circle elsewhere stays', async () => {
+    const { viewRef, refs } = await createPage({
+      name: 'StoredLink',
+      widgets: [{ tableId: 'People' }, { tableId: 'People', linkTo: 0 }, { tableId: 'People' }]
+    })
+    const widgets = refs.map((sectionRef) => ({ sectionRef, tableId: 'People' }))
+    const [first, second, third] = widgets
+    const before = await sectionsOf(viewRef)
+    const err = await failure({
+      op: 'set_page',
+      viewRef,
+      widgets: [{ ...first, linkTo: 1 }, second, third] as DeclaredWidget[]
+    })
+    expect(err.message).toMatch(/is circular/)
+    expect(await sectionsOf(viewRef)).toEqual(before)
+
+    await doc.applyUserActions([
+      ['UpdateRecord', '_grist_Views_section', refs[0] as number, { linkSrcSectionRef: refs[1] }]
+    ])
+    await run({
+      op: 'set_page',
+      viewRef,
+      widgets: [first, second, { ...third, linkTo: 0 }] as DeclaredWidget[]
+    })
+    expect((await sectionsOf(viewRef)).map((s) => s.linkSrcSectionRef)).toEqual([
+      refs[1] as number,
+      refs[0] as number,
+      refs[0] as number
+    ])
+  }, 60_000)
+
+  test('a chart, or a reference column of a custom widget, is no link source, but a stored link to one stays', async () => {
+    const chart = { tableId: 'People', chart: { type: 'bar' as const } }
+    const custom = { tableId: 'Notes', custom: { url: 'https://example.com/w' } }
+    const { viewRef, refs } = await createPage({
+      name: 'FromChart',
+      widgets: [chart, { tableId: 'People' }]
+    })
+    const stored = (linkTo?: number) =>
+      refs.map((sectionRef, i) => ({
+        sectionRef,
+        tableId: 'People',
+        ...(i === 1 && linkTo !== undefined ? { linkTo } : {})
+      }))
+    const inOneCall = await failure({
+      op: 'create_page',
+      name: 'x',
+      widgets: [chart, { tableId: 'People', linkTo: 0 }]
+    })
+    const toStored = await failure({ op: 'set_page', viewRef, widgets: stored(0) })
+    for (const err of [inOneCall, toStored])
+      expect(err.message).toMatch(/widget 1 links to widget 0, a chart\. No row can be selected/)
+    const throughColumn = await failure({
+      op: 'create_page',
+      name: 'x',
+      widgets: [
+        { tableId: 'Tasks', custom: custom.custom },
+        { tableId: 'People', linkTo: 0, linkVia: 'Owner' }
+      ]
+    })
+    expect(throughColumn.message).toMatch(
+      /a custom widget, through a reference column of its table/
+    )
+
+    await doc.applyUserActions([
+      ['UpdateRecord', '_grist_Views_section', refs[1] as number, { linkSrcSectionRef: refs[0] }]
+    ])
+    expect((await run({ op: 'set_page', viewRef, widgets: stored(0) })).applies).toHaveLength(0)
+
+    const grids = await createPage({
+      name: 'GridSource',
+      widgets: [custom, { tableId: 'Notes' }, { tableId: 'Notes', linkTo: 1 }]
+    })
+    const [, source, linked] = grids.refs
+    const turned = (link: Partial<DeclaredWidget>): PagesOperation => ({
+      op: 'set_page',
+      viewRef: grids.viewRef,
+      widgets: [
+        { sectionRef: source, tableId: 'Notes', chart: chart.chart },
+        { sectionRef: linked, tableId: 'Notes', ...link }
+      ]
+    })
+    for (const link of [{ linkTo: 0 }, {}])
+      expect((await failure(turned(link))).message).toMatch(/a chart\. No row can be selected/)
+    await run(turned({ linkTo: null }))
+
+    const owners = await createPage({
+      name: 'ColumnSource',
+      widgets: [{ tableId: 'Tasks' }, { tableId: 'People', linkTo: 0, linkVia: 'Owner' }]
+    })
+    const intoCustom = await failure({
+      op: 'set_page',
+      viewRef: owners.viewRef,
+      widgets: [{ tableId: 'Tasks', custom: custom.custom }, { tableId: 'People' }]
+    })
+    expect(intoCustom.message).toMatch(/a custom widget, through a reference column of its table/)
+  }, 60_000)
+
   test('removing a link SOURCE leaves no dangling link — the engine cascade does it for us', async () => {
     const { viewRef, refs } = await createPage({
       name: 'Dangle',
@@ -1044,6 +1144,38 @@ describe('summary, chart and custom widgets', () => {
     expect(section?.title).toBe('By owner and stage')
   })
 
+  test('a summary named by its own table id is the widget its source and groupBy name', async () => {
+    const own = 'Deals_summary_Owner'
+    const { viewRef, refs } = await createPage({
+      name: 'OwnId',
+      widgets: [
+        { tableId: 'Deals', groupBy: ['Owner'], sort: ['-count'] },
+        { tableId: 'Deals', linkTo: 0 },
+        { tableId: 'People' }
+      ]
+    })
+    const declare = (summary: DeclaredWidget) =>
+      run({
+        op: 'set_page',
+        viewRef,
+        widgets: [summary, { tableId: 'Deals', linkTo: 0 }, { tableId: 'People' }]
+      })
+    const before = await sectionsOf(viewRef)
+    for (const summary of [
+      { tableId: 'Deals', groupBy: ['Owner'] },
+      { tableId: own },
+      { tableId: own, sectionRef: refs[0] as number }
+    ])
+      expect((await declare(summary)).applies).toHaveLength(0)
+    expect(await sectionsOf(viewRef)).toEqual(before)
+
+    await declare({ tableId: own, linkTo: 2 })
+    expect(await sectionRow(refs[0] as number)).toMatchObject({
+      linkSrcSectionRef: refs[2],
+      linkTargetColRef: await colRefOf(own, 'Owner')
+    })
+  }, 60_000)
+
   test('an unknown groupBy column is refused before any write, naming the real columns', async () => {
     const before = await tableIds()
     const err = await failure({
@@ -1054,6 +1186,52 @@ describe('summary, chart and custom widgets', () => {
     expect(err.message).toMatch(/groups Deals by "Nope"/)
     expect(err.message).toMatch(/Title, Stage, Owner/)
     expect(await tableIds()).toEqual(before)
+  })
+
+  test('groupBy on a column called group, or on Attachments, is refused and the document still takes writes', async () => {
+    await rest(env, 'POST', `/docs/${docId}/tables`, {
+      tables: [
+        {
+          id: 'Files',
+          columns: [
+            { id: 'Group', fields: { type: 'Text' } },
+            { id: 'Scans', fields: { type: 'Attachments' } }
+          ]
+        }
+      ]
+    })
+    await addRecords(env, docId, 'Files', [{ Group: 'a' }])
+    const { viewRef, refs } = await createPage({ name: 'Files', widgets: [{ tableId: 'Files' }] })
+    const before = await tableIds()
+    for (const [colId, why] of [
+      ['Group', /every summary table has a column "group" of its own/],
+      ['Scans', /an Attachments column\. Grist cannot group by one/]
+    ] as const) {
+      const summary = { tableId: 'Files', groupBy: [colId] }
+      const created = await failure({ op: 'create_page', name: 'x', widgets: [summary] })
+      expect(created.message).toMatch(why)
+      const added = await failure({
+        op: 'set_page',
+        viewRef,
+        widgets: [{ sectionRef: refs[0], tableId: 'Files' }, summary]
+      })
+      expect(added.message).toMatch(why)
+    }
+    expect(await tableIds()).toEqual(before)
+    expect(await addRecords(env, docId, 'Files', [{ Group: 'b' }])).toEqual([2])
+  })
+
+  test('a summary stored with group as its column, which Grist lets a user make, is not refused', async () => {
+    const files = (await metaRows('_grist_Tables')).find((t) => t.tableId === 'Files')?.id as number
+    const made = await doc.applyUserActions([
+      ['CreateViewSection', files, 0, 'record', [await colRefOf('Files', 'Group')], null]
+    ])
+    const { viewRef } = made.retValues[0] as { viewRef: number }
+    const page = (await getSchema(env, { docId, includePages: true })).pages?.find(
+      (p) => p.viewRef === viewRef
+    )
+    const widgets = page?.widgets as unknown as DeclaredWidget[]
+    expect((await run({ op: 'set_page', viewRef, widgets })).applies).toHaveLength(0)
   })
 
   test('a chart widget: parentKey chart, chartType + options, axes from columns', async () => {
@@ -1123,7 +1301,7 @@ describe('summary, chart and custom widgets', () => {
     expect((await sectionRow(refs[0] as number))?.parentKey).toBe('chart')
     const custom = await sectionRow(refs[1] as number)
     expect(custom?.parentKey).toBe('custom')
-    expect(custom?.options).toContain('read table')
+    expect(JSON.parse(JSON.parse(String(custom?.options)).customView).access).toBe('none')
   })
 
   test('a custom widget keeps its stored settings on the same URL and starts afresh on a new one', async () => {
@@ -1302,16 +1480,156 @@ describe('per-widget columns, sort and filters', () => {
       widgets: [{ tableId: 'Deals', filters: [{ colId: 'Due', included: ['31/01/2026'] }] }]
     })
     expect(notIso.message).toMatch(
-      /widget 0 filter on "Due" \(Date\) received the string "31\/01\/2026", which is not an ISO date\. Use an ISO date like "2026-01-31"/
+      /widget 0 filter on "Due" \(Date\) received "31\/01\/2026", but the column stores a date, .* Filter it by an ISO date that exists/
     )
-    for (const colId of ['Amount', 'Title']) {
-      const notDate = await failure({
-        op: 'create_page',
-        name: 'x',
-        widgets: [{ tableId: 'Deals', filters: [{ colId, max: [{ quantity: -7, unit: 'day' }] }] }]
+  })
+
+  test('a form takes columns until its layout is saved in Grist, which then decides its questions', async () => {
+    const { viewRef, refs } = await createPage({
+      name: 'Form',
+      widgets: [{ tableId: 'Deals', widgetType: 'form', columns: ['Title', 'Stage'] }]
+    })
+    const setColumns = (columns: string[], widgetType?: 'form' | 'grid'): PagesOperation => ({
+      op: 'set_page',
+      viewRef,
+      widgets: [{ sectionRef: refs[0], tableId: 'Deals', columns, widgetType }]
+    })
+    await run(setColumns(['Stage', 'Title']))
+    await doc.applyUserActions([
+      [
+        'UpdateRecord',
+        '_grist_Views_section',
+        refs[0] as number,
+        { layoutSpec: JSON.stringify({ type: 'Layout', children: [] }) }
+      ]
+    ])
+    expect((await run(setColumns(['Stage', 'Title']))).applies).toHaveLength(0)
+    const err = await failure(setColumns(['Title']))
+    expect(err.message).toMatch(/widget 0 is a form whose layout is saved in Grist/)
+    await run(setColumns(['Title'], 'grid'))
+    expect((await failure(setColumns(['Stage'], 'form'))).message).toMatch(/is a form whose layout/)
+  })
+
+  describe('a new filter Grist would ignore or match nothing by is refused', () => {
+    const filtered = (tableId: string, ...filters: WidgetFilter[]): PagesOperation => ({
+      op: 'create_page',
+      name: 'x',
+      widgets: [{ tableId, filters }]
+    })
+
+    beforeAll(async () => {
+      await createTable(
+        env,
+        docId,
+        'Kinds',
+        ['Numeric', 'Int', 'Bool', 'DateTime:Europe/London', 'Choice', 'ChoiceList', 'Any']
+          .map((type) => ({ id: type.split(':')[0] as string, fields: { type } }))
+          .concat([
+            { id: 'Row', fields: { type: 'Text' } },
+            { id: 'Ref', fields: { type: 'Ref:People' } },
+            { id: 'RefList', fields: { type: 'RefList:People' } }
+          ])
+      )
+    })
+
+    test.each<[string, WidgetFilter['included'], RegExp]>([
+      [
+        'Numeric',
+        ['100'],
+        /received "100", but the column stores a number, .* Filter it by a number/
+      ],
+      ['Int', [1, '2'], /received "2", but the column stores a 32-bit whole number/],
+      ['Bool', ['true'], /received "true", but the column stores true or false/],
+      ['Choice', [1], /received 1, but the column stores text/],
+      ['Choice', [null], /lists null without ""/],
+      ['ChoiceList', [['x', 'y']], /received the list \["x","y"\] as one value/],
+      ['ChoiceList', [1], /received 1, but the column stores text/],
+      ['ChoiceList', ['x', ''], /lists "" without null/],
+      ['DateTime', ['2026-01-31'], /received "2026-01-31", but the column stores a point in time/],
+      ['Ref', ['Ann'], /received "Ann", .* never the text it shows, or by 0/],
+      ['Ref', [null], /received null, .* or by 0, the default of an empty cell/],
+      ['RefList', ['Bob'], /received "Bob", .* never the text it shows, or by null/],
+      ['Any', [[1, 2]], /received the list \[1,2\] as one value/]
+    ])('%s %j', async (colId, values, message) => {
+      const included = await failure(filtered('Kinds', { colId, included: values }))
+      expect(included.message).toMatch(message)
+      const excluded = await failure(filtered('Kinds', { colId, excluded: values }))
+      expect(excluded.message).toMatch(message)
+    })
+
+    test('a time in a Date, a bound of the wrong kind, values beside a range, two filters on one column', async () => {
+      const refused: Array<[RegExp, ...WidgetFilter[]]> = [
+        [
+          /received "2026-01-31T10:00Z", but .* with no time/,
+          { colId: 'Due', included: ['2026-01-31T10:00Z'] }
+        ],
+        [/received "150" as min or max\. Give a number/, { colId: 'Amount', min: '150' }],
+        [
+          /as min or max\. Give a number/,
+          { colId: 'Amount', max: [{ quantity: -7, unit: 'day' }] }
+        ],
+        [/received the string "soon", which is not an ISO date/, { colId: 'Due', max: 'soon' }],
+        [/sets min or max, which Grist ignores/, { colId: 'Title', min: 1 }],
+        [/Grist would use only the range/, { colId: 'Amount', included: [5], min: 1 }],
+        [
+          /one of several on that column, and Grist would use only the last/,
+          { colId: 'Amount', min: 1 },
+          { colId: 'Amount', max: 9 }
+        ]
+      ]
+      for (const [message, ...filters] of refused)
+        expect((await failure(filtered('Deals', ...filters))).message).toMatch(message)
+    })
+
+    test('every kind of value a cell can hold is taken, and Grist shows the rows it names', async () => {
+      await addRecords(env, docId, 'Kinds', [
+        {
+          Row: 'full',
+          Numeric: 1.5,
+          Int: 1,
+          Bool: true,
+          DateTime: 1769850000,
+          Choice: 'x',
+          ChoiceList: ['L', 'x', 'y'],
+          Any: 7,
+          Ref: 1,
+          RefList: ['L', 1, 2]
+        },
+        { Row: 'empty' }
+      ])
+      const values: Record<string, [full: unknown, ...empty: unknown[]]> = {
+        Numeric: [1.5, 0, null],
+        Int: [1, 0, null],
+        Bool: [true, false],
+        DateTime: ['2026-01-31T09:00:00Z', null],
+        Choice: ['x', '', null],
+        ChoiceList: ['y', '', null],
+        Any: [7, null],
+        Ref: [1, 0],
+        RefList: [2, null]
+      }
+      const wanted = Object.entries(values).flatMap(([colId, [full, ...empty]]) => [
+        { filter: { colId, included: [full] }, rows: ['full'] },
+        { filter: { colId, included: empty }, rows: ['empty'] },
+        { filter: { colId, excluded: empty }, rows: ['full'] }
+      ])
+      const { refs } = await createPage({
+        name: 'Kinds',
+        widgets: wanted.map(({ filter }) => ({
+          tableId: 'Kinds',
+          columns: ['Row'],
+          filters: [filter]
+        }))
       })
-      expect(notDate.message).toMatch(/has a relative date bound, which only a Date or DateTime/)
-    }
+      // Grist's own export of a widget, which applies its filters with Grist's code.
+      const exported = async (sectionRef: number) => {
+        const url = `${env.baseUrl}/api/docs/${docId}/download/csv?tableId=Kinds&viewSection=${sectionRef}`
+        const headers = { Authorization: `Bearer ${env.apiKey}` }
+        return (await (await fetch(url, { headers })).text()).trim().split(/\s+/).slice(1)
+      }
+      for (const [i, { filter, rows }] of wanted.entries())
+        expect({ filter, rows: await exported(refs[i] as number) }).toEqual({ filter, rows })
+    }, 60_000)
   })
 
   test('two sort flags are stored joined by ";" as Grist writes them; a relative date bound is stored as given', async () => {
@@ -1444,5 +1762,40 @@ describe('page position', () => {
 
     const err = await failure({ op: 'set_page', viewRef, position: 99 })
     expect(err.message).toMatch(/out of range/)
+  })
+
+  test('a move that would nest a page elsewhere, or un-nest one, is refused; any other is made', async () => {
+    const pages: number[] = []
+    for (const name of ['Parent', 'Child 1', 'Child 2', 'Other'])
+      pages.push((await createPage({ name, widgets: [{ tableId: 'Notes' }] })).viewRef)
+    const [parent, child1, child2, other] = pages as [number, number, number, number]
+    const rows = await metaRows('_grist_Pages')
+    const pageId = (viewRef: number) => rows.find((p) => p.viewRef === viewRef)?.id as number
+    await doc.applyUserActions([
+      [
+        'BulkUpdateRecord',
+        '_grist_Pages',
+        [pageId(child1), pageId(child2)],
+        { indentation: [1, 1] }
+      ]
+    ])
+    const start = await order()
+    const at = (viewRef: number) => start.indexOf(viewRef)
+    const refused: Array<[number, number]> = [
+      [other, at(child1)],
+      [other, at(child2)],
+      [parent, at(other)],
+      [child1, at(parent)],
+      [child2, at(other)]
+    ]
+    for (const [viewRef, position] of refused) {
+      const err = await failure({ op: 'set_page', viewRef, position })
+      expect(err.message).toMatch(/because pages are nested there\. Arrange nested pages in Grist/)
+    }
+    expect(await order()).toEqual(start)
+
+    await run({ op: 'set_page', viewRef: child1, position: at(child2) })
+    await run({ op: 'set_page', viewRef: other, position: at(parent) })
+    expect((await order()).slice(at(parent))).toEqual([other, parent, child2, child1])
   })
 })

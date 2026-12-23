@@ -478,7 +478,7 @@ const NUMBER_KIND: StoredKind = {
 }
 
 /** What a cell of each scalar type normally stores, so the only values a write may filter it by. */
-const STORED_KINDS: Readonly<Record<string, StoredKind>> = {
+export const STORED_KINDS: Readonly<Record<string, StoredKind>> = {
   Id: {
     stores: 'a row id, 1 or higher',
     accepts: isRowId,

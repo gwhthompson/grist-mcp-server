@@ -17,12 +17,13 @@
  * Fixtures are built over REST, never through the code under test.
  */
 
-import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
+import { afterAll, beforeAll, describe, expect, spyOn, test } from 'bun:test'
 import { type GristEnv, getEnv } from '../src/env.js'
 import { rest } from '../src/rest.js'
 import { type ApplySpecParams, idRanges, runApplySpec } from '../src/tools/apply-spec.js'
+import { getSchema } from '../src/tools/get-schema.js'
 import { runQuery } from '../src/tools/query.js'
-import { type UserAction, withDoc } from '../src/ws.js'
+import { type UserAction, WsConnection, withDoc } from '../src/ws.js'
 import {
   addRecords,
   createTable,
@@ -684,13 +685,159 @@ describe('pristine-Table1 auto-drop', () => {
       operations: [{ op: 'add_table', tableId: 'Real', columns: [{ colId: 'Name', type: 'Text' }] }]
     })
     expect(r.success).toBe(true)
-    expect(r.message).toContain('stock empty Table1 was removed')
+    expect(r.message).toContain('stock empty Table1, so it and its page were removed')
     expect(await tableIds(fresh)).toEqual(['Real'])
 
     const undone = await runApplySpec(env, { docId: fresh, mode: 'undo', undoToken: r.undoToken })
     expect(undone.success).toBe(true)
     expect(await tableIds(fresh)).toEqual(['Table1'])
   }, 60_000)
+
+  const addReal = {
+    op: 'add_table' as const,
+    tableId: 'Real',
+    columns: [{ colId: 'Name', type: 'Text' }]
+  }
+  const pagesOf = async (dId: string) => {
+    const views = await records(env, dId, '_grist_Views')
+    const sections = await records(env, dId, '_grist_Views_section')
+    return views.map((v) => [
+      v.fields.name,
+      sections.filter((s) => s.fields.parentId === v.id).map((s) => s.id)
+    ])
+  }
+  const TABLE1 = 1
+  const FIRST_PAGE = 1
+  const USES: Array<[string, UserAction[]]> = [
+    ['its page renamed', [['UpdateRecord', '_grist_Views', FIRST_PAGE, { name: 'Start' }]]],
+    ['its widget titled', [['UpdateRecord', '_grist_Views_section', 1, { title: 'To do' }]]],
+    ['a column described', [['ModifyColumn', 'Table1', 'A', { description: 'Who' }]]],
+    ['a column typed', [['ModifyColumn', 'Table1', 'A', { type: 'Text' }]]],
+    [
+      'a filter',
+      [
+        [
+          'AddRecord',
+          '_grist_Filters',
+          null,
+          { viewSectionRef: 1, colRef: 2, filter: '{"excluded":[1]}' }
+        ]
+      ]
+    ],
+    [
+      'a webhook',
+      [
+        [
+          'AddRecord',
+          '_grist_Triggers',
+          null,
+          { tableRef: TABLE1, eventTypes: ['L', 'add'], actions: '[]' }
+        ]
+      ]
+    ],
+    ['a second page that shows it', [['CreateViewSection', TABLE1, 0, 'record', null, null]]],
+    [
+      'a custom widget on it, on another page',
+      [['CreateViewSection', TABLE1, 0, 'custom', null, null]]
+    ],
+    ['a summary of it', [['CreateViewSection', TABLE1, FIRST_PAGE, 'record', [], null]]],
+    ['an empty page', [['AddRecord', '_grist_Views', null, { name: 'Later', type: 'raw_data' }]]],
+    ['a Ref to it', [['AddTable', 'Other', [{ id: 'To', type: 'Ref:Table1' }]]]],
+    ['a RefList to it', [['AddTable', 'Other', [{ id: 'To', type: 'RefList:Table1' }]]]],
+    [
+      'a formula that names it',
+      [['AddTable', 'Other', [{ id: 'N', isFormula: true, formula: 'len(Table1.all)' }]]]
+    ],
+    [
+      'an access rule on it',
+      [
+        ['AddRecord', '_grist_ACLResources', -1, { tableId: 'Table1', colIds: '*' }],
+        ['AddRecord', '_grist_ACLRules', null, { resource: -1, permissionsText: 'all' }]
+      ]
+    ]
+  ]
+
+  test.each(USES)('a document with %s keeps Table1 and every page', async (_, use) => {
+    const used = await createTestDoc(env, wsId, 'T1Used')
+    await rest(env, 'POST', `/docs/${used}/apply`, use)
+    const before = await pagesOf(used)
+    const r = await runApplySpec(env, { docId: used, operations: [addReal] })
+    expect(r.success).toBe(true)
+    expect(r.message).not.toContain('Table1')
+    expect(await tableIds(used)).toContain('Table1')
+    expect((await pagesOf(used)).slice(0, before.length)).toEqual(before)
+  })
+
+  test.each<[Exclude<NonNullable<ApplySpecParams['operations']>, string>[number], string[]]>([
+    [{ op: 'set_page', viewRef: FIRST_PAGE, name: 'Overview' }, ['Overview', 'Real']],
+    [{ op: 'remove_page', viewRef: FIRST_PAGE }, ['Real']]
+  ])('a spec with %j keeps Table1', async (pageOp, pages) => {
+    const paged = await createTestDoc(env, wsId, 'T1Paged')
+    const r = await runApplySpec(env, { docId: paged, operations: [addReal, pageOp] })
+    expect(r.success).toBe(true)
+    expect(r.message).not.toContain('Table1')
+    expect((await pagesOf(paged)).map(([name]) => name)).toEqual(pages)
+    expect(await tableIds(paged)).toEqual(['Real', 'Table1'])
+  })
+
+  test('a spec that also creates a page removes Table1 and leaves that page whole', async () => {
+    const built = await createTestDoc(env, wsId, 'T1Built')
+    const r = await runApplySpec(env, {
+      docId: built,
+      operations: [
+        addReal,
+        {
+          op: 'create_page',
+          name: 'Overview',
+          position: 1,
+          widgets: [
+            { tableId: 'Real', groupBy: ['Name'] },
+            { tableId: 'Real', linkTo: 0 }
+          ]
+        }
+      ]
+    })
+    expect(r.message).toContain('stock empty Table1, so it and its page were removed')
+    expect(await tableIds(built)).toEqual(['Real', 'Real_summary_Name'])
+    const { pages } = await getSchema(env, { docId: built, includePages: true })
+    const [summary, linked] = r.applied?.[1]?.resolvedSectionRefs ?? []
+    expect(pages).toMatchObject([
+      {
+        name: 'Overview',
+        widgets: [
+          { sectionRef: summary, tableId: 'Real', groupBy: ['Name'] },
+          { sectionRef: linked, tableId: 'Real', linkTo: 0 }
+        ]
+      },
+      { name: 'Real', widgets: [{ tableId: 'Real' }] }
+    ])
+  })
+
+  test('a row somebody adds to Table1 while the spec runs is kept', async () => {
+    const shared = await createTestDoc(env, wsId, 'T1Race')
+    const { call } = WsConnection.prototype
+    const spy = spyOn(WsConnection.prototype, 'call').mockImplementation(async function (
+      this: WsConnection,
+      method,
+      ...args
+    ) {
+      const answer = await call.call(this, method, ...args)
+      if (method === 'applyUserActions' && JSON.stringify(args).includes('BulkAddRecord'))
+        await addRecords(env, shared, 'Table1', [{ A: 'typed' }])
+      return answer
+    })
+    try {
+      const r = await runApplySpec(env, {
+        docId: shared,
+        operations: [addReal, { op: 'add_records', tableId: 'Real', records: [{ Name: 'x' }] }]
+      })
+      expect(r.success).toBe(true)
+      expect(r.message).not.toContain('Table1')
+    } finally {
+      spy.mockRestore()
+    }
+    expect((await records(env, shared, 'Table1')).map((row) => row.fields.A)).toEqual(['typed'])
+  })
 
   test('a touched Table1 (any record) is never dropped', async () => {
     const fresh = await createTestDoc(env, wsId, 'T1Keep')
@@ -1527,5 +1674,73 @@ describe('what the engine stores matches the spec', () => {
       }))
     )
     expect(many.message).toMatch(/^Operations 0 to 199 \(200 operations: update_records\), applied/)
+  }, 60_000)
+})
+
+describe('the summary of a page operation', () => {
+  test('names a custom widget it sets or changes, with its access, and a new page name', async () => {
+    const custom = await createTestDoc(env, wsId, 'CustomSummary')
+    const run = async (
+      operation: Extract<Operations[number], { op: 'create_page' | 'set_page' }>
+    ) => (await runApplySpec(env, { docId: custom, operations: [operation] })).applied?.[0]
+    const url = 'https://example.com/map'
+    const made = await run({
+      op: 'create_page',
+      name: 'Map',
+      widgets: [{ tableId: 'Table1', custom: { url } }]
+    })
+    expect(made?.summary).toEndWith(`. Custom widget ${url} has access "none"`)
+    const set = (name: string, access?: 'full') =>
+      run({
+        op: 'set_page',
+        viewRef: made?.resolvedViewRef as number,
+        name,
+        widgets: [{ tableId: 'Table1', custom: { url, access } }]
+      })
+    expect((await set('Map'))?.summary).toEndWith(': 0 widget(s) added, 0 changed, 0 removed')
+    expect((await set('Sites', 'full'))?.summary).toEndWith(
+      `: renamed to "Sites", 0 widget(s) added, 1 changed, 0 removed. Custom widget ${url} has access "full"`
+    )
+  }, 60_000)
+
+  test('remove_table takes its widgets, summaries and every page left empty, and converts references', async () => {
+    const removal = await createTestDoc(env, wsId, 'RemoveTable')
+    const actions: UserAction[] = [
+      ['AddTable', 'P', [{ id: 'Name', type: 'Text' }]],
+      ['BulkAddRecord', 'P', [null, null], { Name: ['Ann', 'Bob'] }],
+      [
+        'AddTable',
+        'O',
+        [
+          { id: 'R', type: 'Ref:P' },
+          { id: 'L', type: 'RefList:P' }
+        ]
+      ],
+      ['AddRecord', 'O', null, { R: 2, L: ['L', 1, 2] }],
+      ['AddRecord', '_grist_Views', null, { name: 'Blank', type: 'raw_data' }]
+    ]
+    await rest(env, 'POST', `/docs/${removal}/apply`, actions)
+    await runApplySpec(env, {
+      docId: removal,
+      operations: [
+        { op: 'create_page', name: 'Summary', widgets: [{ tableId: 'P', groupBy: ['Name'] }] },
+        { op: 'create_page', name: 'Both', widgets: [{ tableId: 'P' }, { tableId: 'O' }] },
+        {
+          op: 'add_column',
+          tableId: 'O',
+          column: { colId: 'Shown', type: 'Ref:P', visibleCol: 'Name' }
+        },
+        { op: 'update_records', tableId: 'O', updates: [{ id: 1, fields: { Shown: 1 } }] },
+        { op: 'remove_table', tableId: 'P' }
+      ]
+    })
+    const [tables, views, rows] = await Promise.all([
+      records(env, removal, '_grist_Tables'),
+      records(env, removal, '_grist_Views'),
+      records(env, removal, 'O')
+    ])
+    expect(tables.map((t) => t.fields.tableId)).toEqual(['Table1', 'O'])
+    expect(views.map((v) => v.fields.name)).toEqual(['Table1', 'O', 'Both'])
+    expect(rows.map((row) => row.fields)).toEqual([{ R: 2, L: '1,2', Shown: 'Ann' }])
   }, 60_000)
 })

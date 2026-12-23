@@ -157,6 +157,11 @@ describe('tools/list', () => {
     })
   })
 
+  test('columns gives the axes of a multiseries chart as Grist draws them (ChartView.ts groupSeries)', () => {
+    const wire = JSON.stringify(tools.find((t) => t.name === 'grist_apply_spec')?.inputSchema)
+    expect(wire).toContain('the first column splits the series and the second is the X axis')
+  })
+
   test('grist_query advertises exactly its two lanes in `via`', () => {
     const schema = tools.find((t) => t.name === 'grist_query')?.outputSchema as
       | { properties?: { via?: { enum?: string[] } } }

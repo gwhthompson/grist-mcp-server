@@ -1041,6 +1041,8 @@ describe('a stored link, read and given back unchanged', () => {
   const byParent: Shown = { table: 'Orders', groupBy: ['Parent'] }
   const byBoth: Shown = { table: 'Orders', groupBy: ['Parent', 'Payer'] }
   const customPeople: Shown = { table: 'People', type: 'custom' }
+  const customOrders: Shown = { table: 'Orders', type: 'custom' }
+  const chartPeople: Shown = { table: 'People', type: 'chart' }
 
   // Each shape Grist's own isValidLink (app/common/LinkNode.ts) offers, then some only an API call
   // stores: source widget, its column, target widget, its column, and the linkVia it reads as.
@@ -1055,6 +1057,8 @@ describe('a stored link, read and given back unchanged', () => {
     [byPayer, '', orders, '', undefined],
     [customPeople, '', people, '', undefined],
     [customPeople, '', orders, 'Payer', 'Payer'],
+    [customOrders, 'Payer', people, '', 'Payer'],
+    [chartPeople, '', orders, 'Payer', 'Payer'],
     [people, 'Boss', people, '', 'Boss, '],
     [people, 'Boss', people, 'Boss', 'Boss, Boss'],
     [people, 'Boss', orders, 'Payer', 'Boss, Payer'],
@@ -1189,4 +1193,129 @@ describe('a stored link, read and given back unchanged', () => {
     )
     expect(await sections()).toEqual(before)
   }, 30_000)
+})
+
+describe('what an older document or the Grist interface stored, read and given back', () => {
+  let oldDoc: string
+  const META = [
+    '_grist_Views',
+    '_grist_Views_section',
+    '_grist_Views_section_field',
+    '_grist_Filters'
+  ]
+  const stored = async () => [
+    await Promise.all(META.map((tableId) => records(env, oldDoc, tableId))),
+    (await rest<{ states: Array<{ n: number }> }>(env, 'GET', `/docs/${oldDoc}/states`)).states[0]
+      ?.n
+  ]
+  const pageNamed = async (name: string) =>
+    (await getSchema(env, { docId: oldDoc, includePages: true })).pages?.find(
+      (p) => p.name === name
+    )
+  const setPage = (viewRef: number | undefined, widgets: unknown) =>
+    runApplySpec(
+      env,
+      ApplySpecSchema.parse({ docId: oldDoc, operations: [{ op: 'set_page', viewRef, widgets }] })
+    )
+  const apply = (actions: unknown[]) =>
+    rest<{ retValues: number[] }>(env, 'POST', `/docs/${oldDoc}/apply`, actions)
+  const text = (id: string) => ({ id, type: 'Text' })
+
+  beforeAll(async () => {
+    oldDoc = await createTestDoc(env, wsId)
+    await apply([
+      [
+        'AddTable',
+        'Log',
+        [
+          { id: 'Num', type: 'Numeric' },
+          { id: 'Day', type: 'Date' },
+          { id: 'At', type: 'DateTime:UTC' },
+          ...['Kind', 'A', 'B_C', 'A_B', 'C'].map(text)
+        ]
+      ],
+      ['AddTable', 'Log_summary_Kind', [text('Kind')]]
+    ])
+  }, 60_000)
+
+  test('a filter reads as a date only when that is the stored number, and keeps its stored text', async () => {
+    const FILTERS: Array<[colId: string, stored: string, read: Record<string, unknown>]> = [
+      ['Day', '{"included":[1769817600]}', { included: ['2026-01-31'] }],
+      ['Day', '{"included":[1769850000]}', { included: [1769850000] }],
+      ['Day', '{"max":1e15}', { max: 1e15 }],
+      ['Day', '{"excluded":["soon",null]}', { excluded: ['soon', null] }],
+      ['At', '{"included":[1769850000.123]}', { included: ['2026-01-31T09:00:00.123Z'] }],
+      ['At', '{"included":[1769850000.123456]}', { included: [1769850000.123456] }],
+      ['Num', '{"max":3, "min":1}', { min: 1, max: 3 }],
+      ['Num', '{"min":null,"max":3}', { max: 3 }],
+      ['Num', '{"included":["n/a"],"min":1}', { included: ['n/a'], min: 1 }],
+      ['Num', '{}', {}]
+    ]
+    const { applied } = await runApplySpec(env, {
+      docId: oldDoc,
+      operations: [
+        { op: 'create_page', name: 'Filters', widgets: FILTERS.map(() => ({ tableId: 'Log' })) }
+      ]
+    })
+    const viewSectionRef = applied?.[0]?.resolvedSectionRefs ?? []
+    const columns = await records(env, oldDoc, '_grist_Tables_column')
+    const table = (await records(env, oldDoc, '_grist_Tables')).find(
+      (t) => t.fields.tableId === 'Log'
+    )
+    const colRef = FILTERS.map(
+      ([colId]) =>
+        columns.find((c) => c.fields.parentId === table?.id && c.fields.colId === colId)?.id
+    )
+    const filter = FILTERS.map(([, json]) => json)
+    await apply([
+      [
+        'BulkAddRecord',
+        '_grist_Filters',
+        FILTERS.map(() => null),
+        { viewSectionRef, colRef, filter, pinned: FILTERS.map(() => true) }
+      ]
+    ])
+
+    const page = await pageNamed('Filters')
+    expect(page?.widgets.map((w) => w.filters)).toEqual(
+      FILTERS.map(([colId, , read]) => [{ colId, ...read, pinned: true }])
+    )
+    const before = await stored()
+    expect((await setPage(page?.viewRef, page?.widgets)).success).toBe(true)
+    expect(await stored()).toEqual(before)
+
+    const [first, ...others] = page?.widgets ?? []
+    const more = [...(first?.filters ?? []), { colId: 'Num', min: 2 }]
+    await setPage(page?.viewRef, [{ ...first, filters: more }, ...others])
+    expect((await records(env, oldDoc, '_grist_Filters')).map((f) => f.fields.filter)).toEqual([
+      ...filter.slice(1),
+      ...filter.slice(0, 1),
+      '{"min":2}'
+    ])
+  }, 60_000)
+
+  test('a summary whose table Grist had to name otherwise', async () => {
+    const summary = (...groupBy: string[]) => ({ tableId: 'Log', groupBy })
+    const made = await runApplySpec(env, {
+      docId: oldDoc,
+      operations: [
+        {
+          op: 'create_page',
+          name: 'Summaries',
+          widgets: [summary('Kind'), summary('A_B', 'C'), summary('A', 'B_C')]
+        }
+      ]
+    })
+    expect(made.applied?.[0]?.resolvedWidgetTables).toEqual([
+      'Log_summary_Kind2',
+      'Log_summary_A_B_C',
+      'Log_summary_A_B_C2'
+    ])
+    const page = await pageNamed('Summaries')
+    const before = await stored()
+    expect((await setPage(page?.viewRef, page?.widgets)).success).toBe(true)
+    const noRefs = page?.widgets.map(({ sectionRef: _, ...widget }) => widget)
+    expect((await setPage(page?.viewRef, noRefs)).success).toBe(true)
+    expect(await stored()).toEqual(before)
+  }, 60_000)
 })

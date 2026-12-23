@@ -24,8 +24,8 @@
  *   in the target table (0, colRef), a Ref in the SOURCE table (colRef, 0 — the
  *   referenced record), and a summary source (0,0 — the rows of the selected group).
  * - CreateViewSection with groupbyColRefs mints (or reuses) the summary table
- *   `<Source>_summary_<Col>_<Col>` (ids sorted) with group/count and a SUM per numeric
- *   column; the retValue's tableRef is the SOURCE table, the section's is the summary.
+ *   `<Source>_summary_<Col>_<Col>` (ids sorted, a taken name suffixed) with group/count and a
+ *   SUM per numeric column; the retValue's tableRef is the SOURCE table, the section's is the summary.
  * - A new section gets fields for every visible column (a chart: the first two, a
  *   form: nine). Fields are `_grist_Views_section_field` rows ordered by parentPos;
  *   sort is `sortColRefs` (JSON of signed colRefs, ":flag" suffixed as strings);
@@ -35,7 +35,8 @@
  *   between its new neighbours.
  */
 
-import { baseType, isoToEpochSeconds } from '../compile.js'
+import { isDeepStrictEqual } from 'node:util'
+import { baseType, isoToEpochSeconds, STORED_KINDS } from '../compile.js'
 import {
   type ApplyResult,
   type CellValue,
@@ -61,7 +62,7 @@ interface RelativeDatePeriod {
   endOf?: boolean
 }
 
-/** One widget filter: included OR excluded values, and/or a min/max range. */
+/** One widget filter: included values, excluded values, or a min/max range. */
 export interface WidgetFilter {
   colId: string
   included?: unknown[]
@@ -130,6 +131,10 @@ export interface PagesOpResult {
   resolvedWidgetTables?: string[]
   /** set_page only: what the reconcile actually did, counted from the diff. */
   changed?: { created: number; updated: number; removed: number }
+  /** set_page only: the page had another name before. */
+  renamed?: boolean
+  /** The custom widgets this op set or changed, each with the access it now has. */
+  customWidgets?: Array<{ url: string; access: string }>
 }
 
 /** The orchestrator's recording applier: one applyUserActions + one undo entry. */
@@ -157,16 +162,24 @@ interface BoxSpec {
   collapsed?: BoxSpec[]
 }
 
-/** The engine's summary-table naming (summary.py encode_summary_table_name): sorted group col ids. */
-export function summaryTableId(tableId: string, groupBy: readonly string[]): string {
-  return groupBy.length === 0
-    ? `${tableId}_summary`
-    : `${tableId}_summary_${[...groupBy].sort().join('_')}`
+/** What a widget shows, told apart without the summary table's own name, which Grist can suffix. */
+function shown({ tableId, groupBy }: Pick<PageWidget, 'tableId' | 'groupBy'>): string {
+  return groupBy ? `${tableId} grouped by [${[...groupBy].sort().join(', ')}]` : tableId
 }
 
-/** The table a widget actually shows — the summary table for a groupBy widget. */
-function shownTable(widget: PageWidget): string {
-  return widget.groupBy ? summaryTableId(widget.tableId, widget.groupBy) : widget.tableId
+/** What a stored section shows, as set_page declares it: a summary is its source table and groupBy. */
+export function declaredTable(
+  section: MetaRow,
+  tables: readonly MetaRow[],
+  columns: readonly MetaRow[]
+): Pick<PageWidget, 'tableId' | 'groupBy'> {
+  const table = tables.find((t) => t.id === section.tableRef)
+  const source = tables.find((t) => t.id === table?.summarySourceTable)
+  if (!source) return { tableId: String(table?.tableId ?? '') }
+  const groupBy = columns
+    .filter((c) => c.parentId === table?.id && c.summarySourceCol)
+    .map((c) => String(c.colId))
+  return { tableId: String(source.tableId ?? ''), groupBy }
 }
 
 /** Every widget id a layout references, in order (a row contributes its widget, or all its columns). */
@@ -301,9 +314,13 @@ export function resolveLink(
     return { srcColRef: 0, targetColRef: 0 }
   }
 
-  const tableRef = (id: string) => tables.find((t) => t.tableId === id)?.id
-  const inTarget = refsTo(columns, tableRef(widget.tableId), source.tableId)
-  const inSource = refsTo(columns, tableRef(source.tableId), widget.tableId)
+  const table = (id: string) => tables.find((t) => t.tableId === id)
+  const summarised = table(source.tableId)?.summarySourceTable
+  // A summary named by its own table id selects its group's rows too.
+  if (widget.linkVia === undefined && summarised === table(widget.tableId)?.id)
+    return { srcColRef: 0, targetColRef: 0 }
+  const inTarget = refsTo(columns, table(widget.tableId)?.id, source.tableId)
+  const inSource = refsTo(columns, table(source.tableId)?.id, widget.tableId)
   const listing =
     `Columns in ${widget.tableId} referencing ${source.tableId}: ${colIds(inTarget) || '(none)'}; ` +
     `in ${source.tableId} referencing ${widget.tableId}: ${colIds(inSource) || '(none)'}.`
@@ -359,6 +376,17 @@ function throughOneRef(
   )
 }
 
+/** The live section each declared widget keeps, by its index; none for a widget being created. */
+type KeptSections = ReadonlyMap<number, ExistingSection>
+
+/** The link a kept widget has now, its source as an index into the op's widgets. */
+function storedLink(kept: KeptSections, index: number): LinkTarget | undefined {
+  const section = kept.get(index)
+  const source = [...kept].find(([, s]) => s.sectionRef === section?.linkSrcSectionRef)?.[0]
+  if (!section || source === undefined) return undefined
+  return { source, srcColRef: section.linkSrcColRef, targetColRef: section.linkTargetColRef }
+}
+
 /**
  * Resolve every declared `linkTo` before the op writes anything: an unresolvable link
  * must fail the whole op rather than leave a half-linked page. The map holds one entry
@@ -368,7 +396,8 @@ function planLinks(
   opName: string,
   widgets: readonly PageWidget[],
   tables: MetaRow[],
-  columns: MetaRow[]
+  columns: MetaRow[],
+  kept: KeptSections = new Map()
 ): Map<number, LinkTarget | null> {
   const plan = new Map<number, LinkTarget | null>()
   for (const [i, w] of widgets.entries()) {
@@ -382,6 +411,8 @@ function planLinks(
           `${opName}: widget ${i} sets linkVia "${w.linkVia}" without linkTo. linkVia only names the Ref ` +
             'column a link travels through — add linkTo with the source widget’s index, or drop linkVia.'
         )
+      const stored = storedLink(kept, i)
+      if (stored) assertLinkSource(opName, i, stored, widgets[stored.source] as PageWidget, kept)
       continue
     }
     if (w.linkTo === i)
@@ -395,26 +426,64 @@ function planLinks(
         `${opName}: widget ${i} sets linkTo ${w.linkTo}, but there are only ${widgets.length} widget(s) ` +
           `(valid indexes 0–${widgets.length - 1}). linkTo is an index into this op’s "widgets", not a sectionRef.`
       )
-    plan.set(i, { source: w.linkTo, ...resolveLink(opName, i, w, source, tables, columns) })
+    const target = { source: w.linkTo, ...resolveLink(opName, i, w, source, tables, columns) }
+    assertLinkSource(opName, i, target, source, kept)
+    plan.set(i, target)
   }
-  assertNoLinkCycle(opName, plan)
+  assertNoLinkCycle(opName, plan, kept)
   return plan
 }
 
-/** Each widget links to at most one source, so a cycle is a walk that revisits a node. */
-function assertNoLinkCycle(opName: string, plan: Map<number, LinkTarget | null>): void {
-  for (const start of plan.keys()) {
+/** The sources Grist's "Select by" never offers (LinkNode.ts isValidLink). One already stored stays. */
+function assertLinkSource(
+  opName: string,
+  index: number,
+  target: LinkTarget,
+  source: PageWidget,
+  kept: KeptSections
+): void {
+  const from = kept.get(target.source)
+  const parentKey = source.widgetType ? WIDGET_PARENT_KEY[source.widgetType] : from?.parentKey
+  const chart = parentKey === 'chart'
+  if (!chart && !(parentKey === 'custom' && target.srcColRef !== 0)) return
+  const to = kept.get(index)
+  const unchanged =
+    from?.parentKey === parentKey &&
+    to?.linkSrcSectionRef === from.sectionRef &&
+    to.linkSrcColRef === target.srcColRef &&
+    to.linkTargetColRef === target.targetColRef
+  if (unchanged) return
+  throw new Error(
+    `${opName}: widget ${index} links to widget ${target.source}, ` +
+      (chart
+        ? 'a chart. No row can be selected in a chart, so this widget would stay on the first one. '
+        : 'a custom widget, through a reference column of its table, which Grist does not support. ') +
+      'Link to a grid or card of the same table instead, or clear the link with linkTo:null.'
+  )
+}
+
+/**
+ * A widget that says nothing about linking keeps its stored link, so the walk follows those too,
+ * but only a circle that holds a declared link is refused.
+ */
+function assertNoLinkCycle(
+  opName: string,
+  plan: Map<number, LinkTarget | null>,
+  kept: KeptSections
+): void {
+  const sourceOf = (index: number): number | undefined =>
+    (plan.has(index) ? plan.get(index) : storedLink(kept, index))?.source
+  for (const [start, target] of plan) {
     const path = [start]
-    let next = plan.get(start)?.source
-    while (next !== undefined) {
-      if (path.includes(next))
+    for (let next = target?.source; next !== undefined; next = sourceOf(next)) {
+      if (next === start)
         throw new Error(
           `${opName}: the linkTo chain ${path.join(' → ')} → ${next} is circular. A widget can only filter by ` +
             'a widget that is not itself (indirectly) filtered by it. To keep a circle already stored, leave out ' +
             'linkTo and linkVia on its widgets.'
         )
+      if (path.includes(next)) break
       path.push(next)
-      next = plan.get(next)?.source
     }
   }
 }
@@ -436,10 +505,12 @@ function linkFields(
 // The set_page diff — pure, so the matching rules are testable without an engine
 // ─────────────────────────────────────────────────────────────────────────────
 
-/** One live widget on the page, as the diff sees it. `tableId` is the table SHOWN (a summary's own id). */
+/** One live widget on the page, as the diff sees it. */
 export interface ExistingSection {
   sectionRef: number
+  /** The source table of a summary, as a declared widget names it. */
   tableId: string
+  groupBy?: string[]
   /** Engine parentKey: 'record' | 'single' | 'detail' | 'form' | 'chart' | 'custom' | … */
   parentKey: string
   title: string
@@ -477,7 +548,7 @@ function bindExplicit(
     if (!section)
       throw new Error(
         `set_page: widget ${i} names sectionRef ${w.sectionRef}, which is not a widget on page ${viewRef}. ` +
-          `Widgets on this page: ${existing.map((s) => `${s.sectionRef} (${s.tableId})`).join(', ') || '(none)'}.`
+          `Widgets on this page: ${existing.map((s) => `${s.sectionRef} (${shown(s)})`).join(', ') || '(none)'}.`
       )
     const owner = claimedBy.get(w.sectionRef)
     if (owner !== undefined)
@@ -485,11 +556,11 @@ function bindExplicit(
         `set_page: widgets ${owner} and ${i} both name sectionRef ${w.sectionRef}. Each live widget can be ` +
           'claimed by one declared widget; drop the sectionRef from the one that should be new.'
       )
-    if (section.tableId !== shownTable(w))
+    if (shown(section) !== shown(w))
       throw new Error(
-        `set_page: widget ${i} names sectionRef ${w.sectionRef}, which shows ${section.tableId}, not ` +
-          `${shownTable(w)}. A widget's table cannot be changed in place — drop the sectionRef to replace the ` +
-          'widget, or correct the tableId.'
+        `set_page: widget ${i} names sectionRef ${w.sectionRef}, which shows ${shown(section)}, not ` +
+          `${shown(w)}. A widget's table cannot be changed in place: drop the sectionRef to replace the ` +
+          'widget, or correct the tableId or groupBy.'
       )
     claimedBy.set(w.sectionRef, i)
     matched[i] = section
@@ -510,13 +581,12 @@ function bindByTable(
   // Two ref-less widgets on the same table are only ambiguous when there IS a live widget on
   // that table to fight over; if there is none they are both plainly new.
   const sameTable = new Map<string, number[]>()
-  for (const { w, i } of anonymous)
-    sameTable.set(shownTable(w), [...(sameTable.get(shownTable(w)) ?? []), i])
-  for (const [tableId, indexes] of sameTable) {
-    if (indexes.length > 1 && free.some((s) => s.tableId === tableId))
+  for (const { w, i } of anonymous) sameTable.set(shown(w), [...(sameTable.get(shown(w)) ?? []), i])
+  for (const [table, indexes] of sameTable) {
+    if (indexes.length > 1 && free.some((s) => shown(s) === table))
       throw new Error(
-        `set_page: widgets ${indexes.join(' and ')} all show ${tableId} with no sectionRef, and page ${viewRef} ` +
-          `already has a ${tableId} widget — which one they reconcile against is ambiguous. Give each the ` +
+        `set_page: widgets ${indexes.join(' and ')} all show ${table} with no sectionRef, and page ${viewRef} ` +
+          `already has a widget that shows it, so which one they reconcile against is ambiguous. Give each the ` +
           'sectionRef it means (grist_get_schema with includePages lists them), leaving sectionRef off only ' +
           'the genuinely new ones.'
       )
@@ -524,7 +594,7 @@ function bindByTable(
 
   const taken = new Set<number>()
   for (const { w, i } of anonymous) {
-    const hit = free.find((s) => s.tableId === shownTable(w) && !taken.has(s.sectionRef))
+    const hit = free.find((s) => shown(s) === shown(w) && !taken.has(s.sectionRef))
     if (!hit) continue
     taken.add(hit.sectionRef)
     matched[i] = hit
@@ -724,6 +794,12 @@ function fieldActions(
   const currentOrder = current.map((f) => Number(f.colRef))
   if (currentOrder.length === wanted.length && currentOrder.every((c, i) => c === wanted[i]))
     return []
+  const parentKey = widget.widgetType ? WIDGET_PARENT_KEY[widget.widgetType] : section.parentKey
+  if (parentKey === 'form' && parseJson(section.layoutSpec).type === 'Layout')
+    throw new Error(
+      `${opName}: widget ${index} is a form whose layout is saved in Grist, and its questions come from ` +
+        'that layout, not from "columns". Change its questions in Grist, or leave "columns" out.'
+    )
 
   const actions: UserAction[] = []
   const gone = current.filter((f) => !wanted.includes(Number(f.colRef))).map((f) => f.id)
@@ -779,26 +855,120 @@ function sortSpec(
   return JSON.stringify(entries)
 }
 
-/** A filter value as Grist stores it: an ISO date on a date column becomes its epoch seconds. */
+type FilterCondition = Omit<WidgetFilter, 'colId' | 'pinned'>
+
+const DATE_TYPES = new Set(['Date', 'DateTime'])
+
+/** A date as ISO only when that converts back to the stored number, so a filter given back is the one stored. */
+function naturalFilterValue(value: unknown, base: string): unknown {
+  if (typeof value !== 'number' || !DATE_TYPES.has(base)) return value
+  const date = new Date(value * 1000)
+  if (Number.isNaN(date.getTime())) return value
+  const iso = date.toISOString().slice(0, base === 'Date' ? 10 : undefined)
+  return isoToEpochSeconds(iso) === value ? iso : value
+}
+
+/** A stored filter in the form set_page declares it, which grist_get_schema reports. */
+export function naturalFilter(stored: unknown, colType: string): Record<string, unknown> {
+  const spec = parseJson(stored)
+  const natural = (value: unknown) => naturalFilterValue(value, baseType(colType))
+  return {
+    ...(Array.isArray(spec.included) ? { included: spec.included.map(natural) } : {}),
+    ...(Array.isArray(spec.excluded) ? { excluded: spec.excluded.map(natural) } : {}),
+    ...(spec.min == null ? {} : { min: natural(spec.min) }),
+    ...(spec.max == null ? {} : { max: natural(spec.max) })
+  }
+}
+
+type StoredKind = (typeof STORED_KINDS)[string]
+
+const LISTED_ROW_ID: StoredKind = {
+  stores: 'row ids',
+  accepts: (value) => value === null || (Number.isInteger(value) && Number(value) >= 1),
+  fix: "the referenced row's numeric row id, never the text it shows, or by null for empty cells"
+}
+
+/** What one filter value must be, by column type: a list cell is matched item by item. */
+const FILTER_KINDS: Readonly<Record<string, StoredKind | undefined>> = {
+  ...STORED_KINDS,
+  ChoiceList: STORED_KINDS.Text,
+  RefList: LISTED_ROW_ID,
+  Attachments: LISTED_ROW_ID
+}
+
 function storedFilterValue(label: string, base: string, value: unknown): unknown {
-  const isDate = base === 'Date' || base === 'DateTime'
-  if (!isDate && Array.isArray(value) && typeof value[0] === 'object')
+  if (Array.isArray(value))
     throw new Error(
-      `${label} (${base}) has a relative date bound, which only a Date or DateTime column can use: ` +
-        'filter one of those, or give a number.'
+      `${label} received the list ${JSON.stringify(value)} as one value, which matches no cell. Give ` +
+        'each item as a value of its own.'
     )
-  if (!isDate || typeof value !== 'string') return value
-  const seconds = isoToEpochSeconds(value)
+  const kind = FILTER_KINDS[base]
+  if (kind && !kind.accepts(value))
+    throw new Error(
+      `${label} (${base}) received ${JSON.stringify(value)}, but the column stores ${kind.stores}, so ` +
+        'it would match no cell, or only a formula error or a text that Grist could not read as this type. ' +
+        `Filter it by ${kind.fix}.`
+    )
+  return DATE_TYPES.has(base) && typeof value === 'string' ? isoToEpochSeconds(value) : value
+}
+
+function storedFilterBound(label: string, base: string, bound: WidgetFilter['min']): unknown {
+  if (bound === undefined || typeof bound === 'number') return bound
+  if (!DATE_TYPES.has(base))
+    throw new Error(
+      `${label} (${base}) received ${JSON.stringify(bound)} as min or max. Give a number: only a Date ` +
+        'or DateTime column takes a date.'
+    )
+  if (Array.isArray(bound)) return bound
+  const seconds = isoToEpochSeconds(bound)
   if (seconds === null)
     throw new Error(
-      `${label} (${base}) received the string ` +
-        `${JSON.stringify(value)}, which is not an ISO date. Use an ISO date like "2026-01-31" ` +
-        'or epoch seconds.'
+      `${label} (${base}) received the string ${JSON.stringify(bound)}, which is not an ISO date. Use ` +
+        'an ISO date like "2026-01-31" or epoch seconds.'
     )
   return seconds
 }
 
-/** The `_grist_Filters` rows a widget wants, as {colRef, filter JSON, pinned}. */
+/** A new filter as Grist stores it, refusing what Grist would save and then ignore or match nothing by. */
+function storedFilter(label: string, base: string, condition: FilterCondition): string {
+  const { included, excluded, min, max } = condition
+  const values = included ?? excluded
+  const ranged = min !== undefined || max !== undefined
+  if (!values && !ranged)
+    throw new Error(`${label} sets no condition. Give included, excluded, min and/or max.`)
+  if (included && excluded) throw new Error(`${label} sets both included and excluded: pick one.`)
+  if (values && ranged)
+    throw new Error(
+      `${label} sets a range beside included or excluded, and Grist would use only the range: pick one.`
+    )
+  if (ranged && !DATE_TYPES.has(base) && base !== 'Numeric' && base !== 'Int')
+    throw new Error(
+      `${label} (${base}) sets min or max, which Grist ignores on any column that is not Numeric, Int, ` +
+        'Date or DateTime. List the values in included or excluded instead.'
+    )
+  const [listed, empty] = base === 'ChoiceList' ? ['', null] : [null, '']
+  if (
+    ['Text', 'Choice', 'ChoiceList'].includes(base) &&
+    values?.includes(listed) &&
+    !values.includes(empty)
+  )
+    throw new Error(
+      `${label} (${base}) lists ${JSON.stringify(listed)} without ${JSON.stringify(empty)}, which an ` +
+        'empty cell of this type normally holds. List both, ["", null], for every empty cell.'
+    )
+  const list = (given: unknown[]) => given.map((value) => storedFilterValue(label, base, value))
+  return JSON.stringify({
+    ...(included ? { included: list(included) } : {}),
+    ...(excluded ? { excluded: list(excluded) } : {}),
+    min: storedFilterBound(label, base, min),
+    max: storedFilterBound(label, base, max)
+  })
+}
+
+/**
+ * The `_grist_Filters` rows a widget wants, as {colRef, filter JSON, pinned}. A filter given back
+ * as grist_get_schema reads it keeps its stored JSON, whatever an older document holds.
+ */
 function filterRows(
   opName: string,
   index: number,
@@ -806,26 +976,22 @@ function filterRows(
   section: MetaRow,
   live: LiveMeta
 ): Array<{ colRef: number; filter: string; pinned: boolean }> {
-  return filters.map((f) => {
-    const column = sectionColumn(opName, index, live, section, f.colId, '"filters"')
-    const label = `${opName}: widget ${index} filter on "${f.colId}"`
-    if (
-      f.included === undefined &&
-      f.excluded === undefined &&
-      f.min === undefined &&
-      f.max === undefined
+  const stored = live.filters.filter((f) => f.viewSectionRef === section.id)
+  return filters.map(({ colId, pinned = true, ...condition }) => {
+    const column = sectionColumn(opName, index, live, section, colId, '"filters"')
+    const type = String(column.type)
+    const same = stored.findIndex(
+      (f) => f.colRef === column.id && isDeepStrictEqual(naturalFilter(f.filter, type), condition)
     )
-      throw new Error(`${label} sets no condition. Give included, excluded, min and/or max.`)
-    if (f.included !== undefined && f.excluded !== undefined)
-      throw new Error(`${label} sets both included and excluded: pick one.`)
-    const stored = (value: unknown) =>
-      storedFilterValue(label, baseType(String(column.type)), value)
-    const spec: Record<string, unknown> = {}
-    if (f.included !== undefined) spec.included = f.included.map(stored)
-    if (f.excluded !== undefined) spec.excluded = f.excluded.map(stored)
-    if (f.min !== undefined) spec.min = stored(f.min)
-    if (f.max !== undefined) spec.max = stored(f.max)
-    return { colRef: column.id, filter: JSON.stringify(spec), pinned: f.pinned ?? true }
+    const [kept] = same === -1 ? [] : stored.splice(same, 1)
+    if (kept) return { colRef: column.id, filter: String(kept.filter), pinned }
+    const label = `${opName}: widget ${index} filter on "${colId}"`
+    if (filters.filter((f) => f.colId === colId).length > 1)
+      throw new Error(
+        `${label} is one of several on that column, and Grist would use only the last. Give one filter ` +
+          'per column.'
+      )
+    return { colRef: column.id, filter: storedFilter(label, baseType(type), condition), pinned }
   })
 }
 
@@ -870,13 +1036,29 @@ function customView(custom: NonNullable<PageWidget['custom']>, stored: unknown):
     ...view,
     mode: 'url',
     url: custom.url,
-    access: custom.access ?? (stored ? 'none' : 'read table'),
+    access: custom.access ?? 'none',
     widgetId: null,
     widgetDef: null,
     pluginId: '',
     widgetOptions: null,
     columnsMapping: null,
     renderAfterReady: false
+  })
+}
+
+/** The custom widgets a declared set changes, read against the sections as they stand before the writes. */
+function customWidgets(
+  widgets: readonly PageWidget[],
+  sectionRefs: readonly number[],
+  live: LiveMeta
+): Array<{ url: string; access: string }> {
+  return widgets.flatMap(({ custom }, i) => {
+    const section = live.sections.find((s) => s.id === sectionRefs[i])
+    if (!custom || !section) return []
+    const stored = parseJson(section.options).customView
+    const next = customView(custom, stored)
+    if (next === stored && section.parentKey === 'custom') return []
+    return [{ url: custom.url, access: String(parseJson(next).access || 'none') }]
   })
 }
 
@@ -922,6 +1104,19 @@ function configActions(
   return actions
 }
 
+/** Each page's parent page, as Grist reads the tree from order and indentation (TreeModel.ts fixIndents). */
+function pageParents(ordered: readonly MetaRow[]): Map<number, number | undefined> {
+  const path: number[] = []
+  return new Map(
+    ordered.map(({ id, indentation }) => {
+      path.length = Math.min(path.length, Number(indentation))
+      const parent = path.at(-1)
+      path.push(id)
+      return [id, parent]
+    })
+  )
+}
+
 /** Move a page to a 0-based position: a pagePos between its new neighbours (float PositionNumber). */
 function positionAction(
   opName: string,
@@ -939,6 +1134,14 @@ function positionAction(
         `positions are 0–${others.length}.`
     )
   if (ordered.indexOf(self) === position) return []
+  const parents = pageParents(ordered)
+  const moved = pageParents([...others.slice(0, position), self, ...others.slice(position)])
+  if (ordered.some(({ id }) => moved.get(id) !== parents.get(id)))
+    throw new Error(
+      `${opName}: with the page at position ${position}, a page would become a subpage of another page or ` +
+        'stop being one, because pages are nested there. Arrange nested pages in Grist, or leave ' +
+        '"position" out.'
+    )
   const before = others[position - 1]
   const after = others[position]
   const pagePos =
@@ -984,7 +1187,7 @@ function tableRefLookup(opName: string, tables: MetaRow[]): (tableId: string) =>
   }
 }
 
-/** The groupby colRefs of a summary widget, resolved in its SOURCE table; null for a plain widget. */
+/** The groupby colRefs of a NEW summary widget, resolved in its SOURCE table; null for a plain widget. */
 function groupByRefs(
   opName: string,
   index: number,
@@ -1003,6 +1206,18 @@ function groupByRefs(
             .map((c) => String(c.colId))
             .filter((c) => c !== 'manualSort' && !c.startsWith('gristHelper_'))
             .join(', ')}.`
+      )
+    if (colId.toLowerCase() === 'group')
+      throw new Error(
+        `${opName}: widget ${index} groups ${widget.tableId} by "${colId}", but every summary table has a ` +
+          'column "group" of its own, so the summary would have no rows. Rename the column first, with ' +
+          'op:"rename_column".'
+      )
+    if (hit.type === 'Attachments')
+      throw new Error(
+        `${opName}: widget ${index} groups ${widget.tableId} by "${colId}", an Attachments column. Grist ` +
+          'cannot group by one, and the attempt would make it fail every later write to the document. ' +
+          'Group by another column.'
       )
     return hit.id
   })
@@ -1110,17 +1325,22 @@ async function createPage(
   return {
     resolvedViewRef: viewRef,
     resolvedSectionRefs: sectionRefs,
-    resolvedWidgetTables: shownTables(live, sectionRefs)
+    resolvedWidgetTables: shownTables(live, sectionRefs),
+    customWidgets: customWidgets(op.widgets, sectionRefs, live)
   }
 }
 
 /** The page's live sections, oldest first — the shape diffWidgets reconciles against. */
-function readSections(sections: MetaRow[], tableIdByRef: Map<number, string>): ExistingSection[] {
+function readSections(
+  sections: MetaRow[],
+  tables: MetaRow[],
+  columns: MetaRow[]
+): ExistingSection[] {
   return sections
     .sort((a, b) => a.id - b.id)
     .map((s) => ({
       sectionRef: s.id,
-      tableId: tableIdByRef.get(Number(s.tableRef)) ?? '',
+      ...declaredTable(s, tables, columns),
       parentKey: String(s.parentKey),
       title: typeof s.title === 'string' ? s.title : '',
       linkSrcSectionRef: Number(s.linkSrcSectionRef ?? 0),
@@ -1230,24 +1450,27 @@ async function reconcileWidgets(
   // Resolve every table, match, layout and link BEFORE the first write, so a bad declaration
   // fails the whole op. The widget set is checked first: with `widgets: []` its "use remove_page"
   // error is the useful one, not "layout references widget 0 but there are only 0".
-  const mint = op.widgets.map((w, i) => {
-    assertWidgetShape('set_page', i, w)
-    const ref = tableRef(w.tableId)
-    return { ref, groupBy: groupByRefs('set_page', i, w, ref, columns) }
+  for (const [i, w] of op.widgets.entries()) assertWidgetShape('set_page', i, w)
+  // Matched by what each shows, so a summary named by its own table id is its source and groupBy here.
+  const declared = op.widgets.map((w) => {
+    const table = { id: 0, tableRef: tableRef(w.tableId) }
+    return w.groupBy ? w : { ...w, ...declaredTable(table, tables, columns) }
   })
-  const existing = readSections(liveSections, new Map(tables.map((t) => [t.id, String(t.tableId)])))
-  const diff = diffWidgets(op.viewRef, op.widgets, existing)
+  const diff = diffWidgets(op.viewRef, declared, readSections(liveSections, tables, columns))
+  const mint = diff.create.map(({ index }) => {
+    const widget = op.widgets[index] as DeclaredWidget
+    const ref = tableRef(widget.tableId)
+    const groupBy = groupByRefs('set_page', index, widget, ref, columns)
+    return sectionAction(widget, op.viewRef, ref, groupBy)
+  })
   if (op.layout) assertWidgetLayout('set_page', op.layout, op.widgets.length)
-  const links = planLinks('set_page', op.widgets, tables, columns)
+  const kept = new Map(diff.update.map((u) => [u.index, u.existing]))
+  const links = planLinks('set_page', op.widgets, tables, columns, kept)
 
   const refs: number[] = new Array(op.widgets.length).fill(0)
   for (const u of diff.update) refs[u.index] = u.sectionRef
-  if (diff.create.length > 0) {
-    const minted = await apply(
-      diff.create.map(({ index, widget }) =>
-        sectionAction(widget, op.viewRef, mint[index]?.ref as number, mint[index]?.groupBy ?? null)
-      )
-    )
+  if (mint.length > 0) {
+    const minted = await apply(mint)
     for (const [k, { index }] of diff.create.entries())
       refs[index] = viewSectionRet('set_page', minted.retValues[k]).sectionRef
   }
@@ -1268,7 +1491,9 @@ async function reconcileWidgets(
     resolvedViewRef: op.viewRef,
     resolvedSectionRefs: refs,
     resolvedWidgetTables: shownTables(live, refs),
-    changed: { created: diff.create.length, updated, removed: diff.remove.length }
+    changed: { created: diff.create.length, updated, removed: diff.remove.length },
+    renamed: rename.length > 0,
+    customWidgets: customWidgets(op.widgets, refs, live)
   }
 }
 
@@ -1329,7 +1554,8 @@ async function setPage(
   return {
     resolvedViewRef: op.viewRef,
     resolvedSectionRefs: live.map((s) => s.id).sort((a, b) => a - b),
-    changed: { created: 0, updated: 0, removed: 0 }
+    changed: { created: 0, updated: 0, removed: 0 },
+    renamed: rename.length > 0
   }
 }
 

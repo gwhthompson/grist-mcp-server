@@ -100,6 +100,33 @@ describe('diffWidgets — matching', () => {
     ])
   })
 
+  test('a summary is matched by its source table and group columns in any order, never by a name', () => {
+    const existing = [
+      live(10, 'O_summary_Kind'),
+      live(11, 'O', { groupBy: ['A_B', 'C'] }),
+      live(12, 'O', { groupBy: ['B_C', 'A'] }),
+      live(13, 'O')
+    ]
+    const diff = diffWidgets(
+      VIEW,
+      [
+        { tableId: 'O', groupBy: ['Kind'] },
+        { tableId: 'O', groupBy: ['A', 'B_C'] },
+        { sectionRef: 11, tableId: 'O', groupBy: ['C', 'A_B'] }
+      ],
+      existing
+    )
+    expect(diff.create.map((c) => c.index)).toEqual([0])
+    expect(diff.update.map((u) => [u.index, u.sectionRef])).toEqual([
+      [1, 12],
+      [2, 11]
+    ])
+    expect(diff.remove).toEqual([10, 13])
+    expect(
+      failure([{ sectionRef: 11, tableId: 'O', groupBy: ['A', 'B_C'] }], existing).message
+    ).toContain('shows O grouped by [A_B, C], not O grouped by [A, B_C]')
+  })
+
   test('a widget with no live counterpart is created, keeping its declaration index', () => {
     const diff = diffWidgets(
       VIEW,

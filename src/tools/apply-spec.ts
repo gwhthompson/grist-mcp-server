@@ -55,6 +55,8 @@ import { FormulaCheck, type FormulaReport, onFork } from '../validate.js'
 import {
   type ApplyResult,
   type DocHandle,
+  type MetaRow,
+  metaRows,
   OVERLAPPED,
   type RecentHistory,
   type TableDataAction,
@@ -349,8 +351,8 @@ const WidgetFilter = z.strictObject({
   included: z
     .array(Cell)
     .describe(
-      'Show only rows whose value is one of these (Ref: row ids; Date: ISO strings; DateTime: the exact ' +
-        'moment, as an ISO string with Z or an offset, or it is read as UTC).'
+      'Show only rows whose value is one of these (Ref, RefList: row ids; ChoiceList: single choices; ' +
+        'Date: ISO strings; DateTime: the exact moment, as an ISO string with Z or an offset).'
     )
     .optional(),
   excluded: z.array(Cell).describe('Hide rows whose value is one of these.').optional(),
@@ -394,7 +396,8 @@ const PageWidget = z.strictObject({
     .array(ColId)
     .describe(
       'Make this a SUMMARY widget: group tableId by these columns. Grist creates (or reuses) the ' +
-        'summary table "<tableId>_summary_<Col>_<Col>" (ids sorted) holding the group columns, ' +
+        'summary table, normally "<tableId>_summary_<Col>_<Col>" (ids sorted; the step’s ' +
+        'resolvedWidgetTables gives its id), holding the group columns, ' +
         '`count`, and a SUM per numeric column; add more with add_column on that table (e.g. ' +
         'formula "AVG($group.Amount)"). `columns`, `sort`, `filters` and `chart` then name the ' +
         'summary table’s columns. [] groups everything into one row.'
@@ -404,9 +407,13 @@ const PageWidget = z.strictObject({
     .array(ColId)
     .describe(
       'The columns this widget SHOWS, in order — the complete list; the rest are hidden in this ' +
-        'widget only (data untouched). Omit on a new widget → every column (a chart: the first two). ' +
+        'widget only (data untouched). Omitted on a new widget: every column, or, with no groupBy, a ' +
+        'chart’s first two, the table’s Record Card fields for a card or card_list, and a form’s first ' +
+        'nine that are not formulas or attachments. ' +
         'For a chart this is the axes: first = X axis, then one series per column (with ' +
-        'chart.options.multiseries, the second column splits the series instead).'
+        'chart.options.multiseries, the first column splits the series and the second is the X axis). ' +
+        'A form never asks for a formula column, and once its layout is saved in Grist its questions ' +
+        'can only be changed there.'
     )
     .optional(),
   sort: z
@@ -421,7 +428,8 @@ const PageWidget = z.strictObject({
     .array(WidgetFilter)
     .describe(
       'Widget filters, one per column — the complete list ([] clears; omit to leave alone). ' +
-        'Each is included OR excluded values, and/or a min/max range.'
+        'Each is included values, excluded values, or a min/max range on a Numeric, Int, Date or ' +
+        'DateTime column.'
     )
     .optional(),
   chart: z
@@ -444,9 +452,8 @@ const PageWidget = z.strictObject({
       access: z
         .enum(['none', 'read table', 'full'])
         .describe(
-          'Data access granted to the widget. Omit to keep the stored access; omitted with a new ' +
-            'URL, it is "none" on a widget that already has custom settings stored and "read ' +
-            'table" on any other.'
+          'Data access granted to the widget. Omit to keep the stored access; with a new URL it is ' +
+            'then "none", no access to the document.'
         )
         .optional()
     })
@@ -470,8 +477,8 @@ const PageWidget = z.strictObject({
         'same table → this widget follows the selected record (a detail card); this table has a ' +
         'Ref/RefList to the source table → rows referencing the selection; the source table has a ' +
         'Ref to this table → the referenced record; a groupBy source → the rows of the selected ' +
-        'group. See linkVia when several columns qualify. Forward references are fine; self-links ' +
-        'and cycles are rejected. null removes an existing link; omit to leave it alone.'
+        'group. See linkVia when several columns qualify. Forward references are fine; self-links, ' +
+        'cycles and a chart as the source are rejected. null removes an existing link; omit to leave it alone.'
     )
     .optional(),
   linkVia: z
@@ -494,19 +501,25 @@ const PagePosition = z
   .int()
   .describe(
     '0-based position in the page list (0 = first), counting every page of the document, ' +
-      'including pages access rules hide from the caller. Omit to append (create) or keep (set).'
+      'including pages access rules hide from the caller. Omit to append (create) or keep (set). A ' +
+      'position that would change which page any page is nested under is refused.'
   )
   .optional()
 
 const operation = z.union([
   // ── TABLE ──
-  z.strictObject({
-    op: z.literal('add_table'),
-    tableId: TableId,
-    columns: z
-      .array(ColumnDef)
-      .describe('At least one column. Do NOT include manualSort — Grist adds it.')
-  }),
+  z
+    .strictObject({
+      op: z.literal('add_table'),
+      tableId: TableId,
+      columns: z
+        .array(ColumnDef)
+        .describe('At least one column. Do NOT include manualSort — Grist adds it.')
+    })
+    .describe(
+      'When Grist’s stock empty Table1 is the only table and nobody has put it to use, this also removes ' +
+        'it and its page, unless the spec names Table1 or has a set_page or remove_page.'
+    ),
   z.strictObject({
     op: z.literal('rename_table'),
     tableId: TableId,
@@ -515,7 +528,10 @@ const operation = z.union([
   z
     .strictObject({ op: z.literal('remove_table'), tableId: TableId })
     .describe(
-      'HARD delete: schema + all rows + dependent Refs nulled. Reversible only via the undo token.'
+      'HARD delete: the table, its rows, its widgets and its summary tables, and every page then ' +
+        'left with no widget, one that was already empty included. A Ref column to it takes the type ' +
+        'and values of the column it showed, or becomes an Int of row ids; a RefList becomes Text; a ' +
+        'formula that names the table errors. Reversible only via the undo token.'
     ),
   // ── COLUMN ──
   z.strictObject({ op: z.literal('add_column'), tableId: TableId, column: ColumnDef }),
@@ -720,7 +736,7 @@ const operation = z.union([
               .describe(
                 'The LIVE widget this entry reconciles against (from grist_get_schema includePages, ' +
                   'or a prior create_page/set_page result). Omit and it matches the first unclaimed ' +
-                  'live widget on the same tableId — or is created when there is none.'
+                  'live widget on the same tableId and groupBy, or is created when there is none.'
               )
               .optional()
           })
@@ -728,8 +744,8 @@ const operation = z.union([
         .describe(
           'The page’s COMPLETE desired widget set. Any live widget you do not list here is REMOVED ' +
             '(its data table stays, but a summary table no other widget shows goes with it, added ' +
-            'columns included; the undo token restores it). Listed widgets are matched to live ones — by sectionRef ' +
-            'when given, else by tableId in declaration order — and updated in place; unmatched ones ' +
+            'columns included; the undo token restores it). Listed widgets are matched to live ones, by sectionRef ' +
+            'when given and else by tableId and groupBy in declaration order, and updated in place; unmatched ones ' +
             'are created. Individual fields stay partial: omit title/widgetType/linkTo to leave those ' +
             'as they are. [] is rejected — use remove_page to delete a page.'
         )
@@ -1132,51 +1148,58 @@ function buildDocSchema(meta: Record<string, TableDataAction>): DocSchema {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /**
- * True iff Table1 is exactly as doc creation minted it (probe P-T1,
- * .claude/research/pages-phase-a-probes.md): columns A/B/C, each type Any /
- * isFormula true / empty formula / label == colId (manualSort ignored), and
- * ZERO data rows. Any deviation means the user touched it — never drop then.
+ * True iff nobody has put the stock Table1 to use: it is the only table, in the one widget of the one
+ * page, none of them renamed or configured. How the widget looks (a width, sort, column order, hidden
+ * column or theme) does not count. The
+ * rows are read at the drop, not here.
  */
-async function pristineTable1(doc: DocHandle): Promise<boolean> {
-  const tables = doc.meta._grist_Tables
-  const columns = doc.meta._grist_Tables_column
-  if (!tables || !columns) return false
-  const refIndex = metaColumn(tables, 'tableId').indexOf('Table1')
-  if (refIndex === -1) return false
-  const tableRef = tables[2][refIndex]
-
-  const parentIds = metaColumn(columns, 'parentId')
-  const colIds = metaColumn(columns, 'colId')
-  const types = metaColumn(columns, 'type')
-  const isFormulas = metaColumn(columns, 'isFormula')
-  const formulas = metaColumn(columns, 'formula')
-  const labels = metaColumn(columns, 'label')
-
-  const own: string[] = []
-  for (let i = 0; i < colIds.length; i++) {
-    if (parentIds[i] !== tableRef) continue
-    const colId = colIds[i] as string
-    if (colId === 'manualSort') continue
-    const stock =
-      types[i] === 'Any' && isFormulas[i] === true && formulas[i] === '' && labels[i] === colId
-    if (!stock) return false
-    own.push(colId)
+function isStockDoc({ meta }: DocHandle): boolean {
+  const rows = (tableId: string): MetaRow[] => {
+    const table = meta[tableId]
+    return table ? metaRows(table) : []
   }
-  if (own.sort().join(',') !== 'A,B,C') return false
-
-  const [, , rowIds] = await doc.fetchTable('Table1')
-  return rowIds.length === 0
+  const [table, ...otherTables] = rows('_grist_Tables')
+  const [page, ...otherPages] = rows('_grist_Views')
+  const columns = rows('_grist_Tables_column').filter((c) => c.colId !== 'manualSort')
+  // The page's widget, then the raw data and record card views every table has.
+  const sections = rows('_grist_Views_section')
+  const [onPage, ...others] = sections
+  return (
+    table?.tableId === 'Table1' &&
+    page?.name === 'Table1' &&
+    otherTables.length + otherPages.length === 0 &&
+    columns.map((c) => c.colId).join() === 'A,B,C' &&
+    columns.every(
+      (c) =>
+        c.type === 'Any' &&
+        c.isFormula &&
+        c.label === c.colId &&
+        !c.formula &&
+        !c.description &&
+        !c.widgetOptions
+    ) &&
+    onPage?.parentId === page.id &&
+    onPage.parentKey === 'record' &&
+    others.length === 2 &&
+    sections.every((s) => !s.title && !s.description && !s.options) &&
+    rows('_grist_Filters').length === 0 &&
+    rows('_grist_Triggers').length === 0 &&
+    // Grist keeps one default rule in a document that has no access rules.
+    rows('_grist_ACLRules').length === 1
+  )
 }
 
 /**
- * Drop the stock Table1 when this spec builds the doc's first real table.
- * Deliberately conservative on the reference scan: a spec whose JSON mentions
- * "Table1" ANYWHERE (op target, Ref:Table1 type, even a cell value) keeps it —
- * a skipped cleanup is a cosmetic miss, a wrong drop destroys a table.
+ * Whether the spec leaves the stock Table1 with no use. Deliberately conservative: set_page and
+ * remove_page can name its page, and a spec whose JSON mentions "Table1" ANYWHERE (op target,
+ * Ref:Table1 type, even a cell value) keeps it. A skipped cleanup is a cosmetic miss, a wrong drop
+ * destroys a table.
  */
 function wantsTable1Drop(operations: SpecOperation[]): boolean {
   return (
-    operations.some((op) => op.op === 'add_table') && !JSON.stringify(operations).includes('Table1')
+    operations.some((op) => op.op === 'add_table') &&
+    !operations.some(({ op }) => op === 'set_page' || op === 'remove_page') &&
+    !JSON.stringify(operations).includes('Table1')
   )
 }
 
@@ -1746,9 +1769,12 @@ function describeOp(
 
 /** Page ops report the engine-minted ids; the wording mirrors what each one changed. */
 function pagesSummary(op: PagesSpecOp, result: PagesOpResult): string {
+  const custom = (result.customWidgets ?? [])
+    .map(({ url, access }) => `. Custom widget ${url} has access "${access}"`)
+    .join('')
   switch (op.op) {
     case 'create_page':
-      return `Created page "${op.name}" (page id ${result.resolvedViewRef}) with ${op.widgets.length} widget(s)`
+      return `Created page "${op.name}" (page id ${result.resolvedViewRef}) with ${op.widgets.length} widget(s)${custom}`
     case 'remove_page':
       return (
         `Removed page ${op.viewRef} and its widgets (engine cascade; data tables stay, a summary ` +
@@ -1757,12 +1783,12 @@ function pagesSummary(op: PagesSpecOp, result: PagesOpResult): string {
     // Counted from the diff, never guessed: "0 added, 0 updated, 0 removed" is a real, honest
     // outcome here (a faithful re-declaration writes nothing).
     case 'set_page': {
-      const renamed = op.name === undefined ? '' : ` renamed to "${op.name}",`
+      const renamed = result.renamed ? ` renamed to "${op.name}",` : ''
       const c = result.changed
       const widgets = op.widgets
         ? ` ${c?.created ?? 0} widget(s) added, ${c?.updated ?? 0} changed, ${c?.removed ?? 0} removed`
         : ' widgets untouched'
-      return `Page ${op.viewRef}:${renamed}${widgets}`
+      return `Page ${op.viewRef}:${renamed}${widgets}${custom}`
     }
   }
 }
@@ -2144,16 +2170,20 @@ async function runSpec(session: ApplySession, operations: SpecOperation[]): Prom
   // table list: the engine will happily leave a doc with ZERO tables (live-
   // proven: add_table Foo, add_records Foo, remove_table Foo), so Table1 stays
   // whenever it would be the last table standing.
-  const dropTable1 = wantsTable1Drop(operations) && (await pristineTable1(doc))
+  const dropTable1 = wantsTable1Drop(operations) && isStockDoc(doc)
   await walkSpec(session, operations)
   session.walked = true
-  if (!dropTable1) return ''
+  if (!dropTable1 || session.schema.size === 1) return ''
+  // Read last, so that a row somebody typed in while the spec ran is kept.
+  const [, , rowIds] = await doc.fetchTable('Table1')
+  if (rowIds.length > 0) return ''
   // Its own apply, never injected into a compiled batch: CompiledBatch.opIndexes is parallel to
   // actions, and an extra RemoveTable would shift every retValue attribution.
-  const tableIds = metaColumn(await doc.fetchTable('_grist_Tables'), 'tableId')
-  if (tableIds.every((id) => id === 'Table1')) return ''
   await session.apply([['RemoveTable', 'Table1']])
-  return " The stock empty Table1 was removed (undone by the same undoToken if that's unwanted)."
+  return (
+    " The only table was Grist's stock empty Table1, so it and its page were removed (undone by the " +
+    "same undoToken if that's unwanted)."
+  )
 }
 
 const asOpFailure = (err: unknown): OpFailure =>

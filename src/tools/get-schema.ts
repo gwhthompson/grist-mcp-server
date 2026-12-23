@@ -33,7 +33,7 @@
 import { z } from 'zod'
 import type { GristEnv } from '../env.js'
 import { type CellValue, type TableDataAction, withDoc } from '../ws.js'
-import { resolveLink } from './pages.js'
+import { declaredTable, naturalFilter, resolveLink } from './pages.js'
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Meta reading — openDoc's payload is column-major TableData per `_grist_` table
@@ -326,7 +326,7 @@ const WIDGET_TYPE_LABEL: Readonly<Record<string, string>> = {
  */
 /** The meta a page reader needs, indexed once. */
 interface PageMeta {
-  tables: Map<number, MetaRow>
+  tables: MetaRow[]
   columns: Map<number, MetaRow>
   /** All columns, for a table's groupBy / a section's fields. */
   columnRows: MetaRow[]
@@ -338,7 +338,7 @@ function readPages(meta: Record<string, TableDataAction>): PageInfo[] {
   const views = new Map(metaRows(meta, '_grist_Views').map((v) => [v.id, v]))
   const columnRows = metaRows(meta, '_grist_Tables_column')
   const pm: PageMeta = {
-    tables: new Map(metaRows(meta, '_grist_Tables').map((t) => [t.id, t])),
+    tables: metaRows(meta, '_grist_Tables'),
     columns: new Map(columnRows.map((c) => [c.id, c])),
     columnRows,
     fields: metaRows(meta, '_grist_Views_section_field'),
@@ -384,33 +384,17 @@ function decodeSort(sortColRefs: unknown, columns: Map<number, MetaRow>): string
   }
 }
 
-/** A stored filter value back in natural form: Date/DateTime cells are epoch seconds → ISO. */
-function naturalFilterValue(value: unknown, colType: string): unknown {
-  const base = colType.split(':')[0]
-  if (typeof value !== 'number') return value
-  if (base === 'Date') return new Date(value * 1000).toISOString().slice(0, 10)
-  if (base === 'DateTime') return new Date(value * 1000).toISOString()
-  return value
-}
-
 function decodeFilters(sectionRef: number, pm: PageMeta): WidgetFilterInfo[] {
   return pm.filters
     .filter((f) => f.viewSectionRef === sectionRef)
     .flatMap((f) => {
       const column = pm.columns.get(Number(f.colRef))
       if (!column) return []
-      const type = String(column.type)
-      // Grist blanks the id of a hidden column but still sends the cell values its filter names.
-      const spec = column.colId ? parseJson(f.filter) : {}
-      const list = (v: unknown) =>
-        Array.isArray(v) ? v.map((x) => naturalFilterValue(x, type)) : undefined
       return [
         {
           colId: String(column.colId),
-          ...(spec.included !== undefined ? { included: list(spec.included) } : {}),
-          ...(spec.excluded !== undefined ? { excluded: list(spec.excluded) } : {}),
-          ...(spec.min !== undefined ? { min: naturalFilterValue(spec.min, type) } : {}),
-          ...(spec.max !== undefined ? { max: naturalFilterValue(spec.max, type) } : {}),
+          // Grist blanks the id of a hidden column but still sends the cell values its filter names.
+          ...(column.colId ? naturalFilter(f.filter, String(column.type)) : {}),
           pinned: f.pinned === true
         }
       ]
@@ -427,23 +411,6 @@ function typeConfig(section: MetaRow, parentKey: string): Pick<PageWidgetInfo, '
     return { custom: { url: String(custom.url ?? ''), access: String(custom.access || 'none') } }
   }
   return {}
-}
-
-/**
- * The table a section shows, as set_page names (and matches) it: a summary section points at the
- * engine's summary table, and the caller sees its SOURCE table + groupBy.
- */
-function declaredTable(
-  section: MetaRow,
-  pm: PageMeta
-): Pick<PageWidgetInfo, 'tableId' | 'groupBy'> {
-  const table = pm.tables.get(Number(section.tableRef))
-  const source = pm.tables.get(Number(table?.summarySourceTable ?? 0))
-  if (!source) return { tableId: String(table?.tableId ?? '') }
-  const groupBy = pm.columnRows
-    .filter((c) => c.parentId === table?.id && Number(c.summarySourceCol ?? 0) > 0)
-    .map((c) => String(c.colId))
-  return { tableId: String(source.tableId ?? ''), groupBy }
 }
 
 /**
@@ -472,9 +439,9 @@ function linkDetail(
     const resolved = resolveLink(
       'set_page',
       onPage.indexOf(section),
-      { ...declaredTable(section, pm), ...pair },
-      declaredTable(source, pm),
-      [...pm.tables.values()],
+      { ...declaredTable(section, pm.tables, pm.columnRows), ...pair },
+      declaredTable(source, pm.tables, pm.columnRows),
+      pm.tables,
       pm.columnRows
     )
     if (resolved.srcColRef === srcColRef && resolved.targetColRef === targetColRef) return pair
@@ -498,7 +465,7 @@ function pageWidget(section: MetaRow, onPage: readonly MetaRow[], pm: PageMeta):
   const filters = decodeFilters(section.id, pm)
   return {
     sectionRef: section.id,
-    ...declaredTable(section, pm),
+    ...declaredTable(section, pm.tables, pm.columnRows),
     widgetType: WIDGET_TYPE_LABEL[parentKey] ?? parentKey,
     title: String(section.title ?? ''),
     ...linkDetail(section, onPage, pm),
@@ -540,8 +507,8 @@ const PageWidgetInfoSchema = z.object({
     .optional()
     .describe(
       'Present only on a summary widget: the source columns it groups by (set_page’s groupBy). ' +
-        'The summary table itself is "<tableId>_summary_<groupBy ids, sorted>", listed with the ' +
-        'document’s tables; columns/sort/filters below name ITS columns.'
+        'The summary table itself, normally "<tableId>_summary_<groupBy ids, sorted>", is listed ' +
+        'with the document’s tables; columns/sort/filters below name ITS columns.'
     ),
   widgetType: z.string().describe('grid | card | card_list | form | chart | custom.'),
   title: z.string().describe('"" means Grist shows the table name.'),
@@ -563,7 +530,10 @@ const PageWidgetInfoSchema = z.object({
     ),
   columns: z
     .array(z.string())
-    .describe('The columns the widget shows, in order (set_page’s columns).'),
+    .describe(
+      'The columns the widget shows, in order (set_page’s columns). A form whose layout is saved in ' +
+        'Grist can ask for only some of these, in its own order.'
+    ),
   sort: z
     .array(z.string())
     .optional()
@@ -624,8 +594,8 @@ const PageInfoSchema = z.object({
     .describe(
       'In creation order, in set_page’s own vocabulary: pass this array back to set_page ' +
         'as is or edited to re-declare the page, but leave out widgetType "calendar"; a stored ' +
-        'link or filter set_page cannot declare is refused, and so is a filter, sort or link on a ' +
-        'column that access rules hide from this user, whose id is left blank. To keep what is ' +
+        'link set_page cannot declare is refused, and so are links in a circle and a filter, sort or ' +
+        'link on a column that access rules hide from this user, whose id is left blank. To keep what is ' +
         'stored, leave out the widget’s whole filters or sort, or both linkTo and linkVia. linkTo ' +
         'is an index into the array you send: renumber it when you reorder, add or remove ' +
         'widgets. When access rules hide part of the document from this user, columns leaves the ' +
@@ -743,7 +713,7 @@ export const GetSchemaSchema = z.strictObject({
         'these ids. Each widget is set_page’s own PageWidget plus its sectionRef — a summary ' +
         'widget is its source tableId + groupBy, linkTo is the source widget’s index on the page — ' +
         'so a page’s widgets array can be passed back to set_page (leave out widgetType ' +
-        '"calendar"; a stored link or filter it cannot declare is refused). Default false.'
+        '"calendar"; a stored link it cannot declare is refused). Default false.'
     )
     .optional(),
   includeColumns: z

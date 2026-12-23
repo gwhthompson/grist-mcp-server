@@ -384,7 +384,7 @@ describe('mode:"undo"', () => {
     const token = applied.undoToken as Token
     // schema batch + data batch + pristine-Table1 drop (fresh doc), oldest-first
     expect(token.actionNums.length).toBe(3)
-    expect(applied.message).toContain('stock empty Table1 was removed')
+    expect(applied.message).toContain('stock empty Table1, so it and its page were removed')
     expect(await tableIds(docId)).toEqual(['Undoable'])
 
     // The applies of one bundle chain through linkId: 0 on the first, the previous actionNum after.

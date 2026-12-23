@@ -124,9 +124,9 @@ export const CREATE_DOCUMENT_TOOL = {
   description:
     'Create a new, empty Grist document in a workspace, or copy an existing one (forkFromDocId) ' +
     'into a workspace — schema, data and pages included. Needs a workspaceId from grist_get_workspaces; ' +
-    'returns the new docId and its URL. A blank document starts with Grist’s stock empty Table1, which ' +
-    'grist_apply_spec removes automatically when your first add_table runs. Writes a new document and ' +
-    'never modifies an existing one.',
+    'returns the new docId and its URL. A blank document starts with Grist’s stock empty Table1, which the ' +
+    'first grist_apply_spec with an add_table removes, unless somebody has put it to use, or that spec ' +
+    'names Table1 or has a set_page or remove_page. Writes a new document and never modifies an existing one.',
   purpose: 'Create new Grist documents or copy existing ones',
   annotations: {
     readOnlyHint: false,

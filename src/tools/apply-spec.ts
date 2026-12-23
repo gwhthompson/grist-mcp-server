@@ -45,6 +45,7 @@ import {
   type Operation as CompileOp,
   compileOps,
   convertsDays,
+  type DocSchema,
   encodeFilter,
   fillsNewRows,
   givenCells,
@@ -1066,8 +1067,8 @@ export const ApplySpecOutputSchema = z.object({
         .string()
         .optional()
         .describe(
-          'Which type changes left cells that hold text and no value of the new type, and how many; or ' +
-            'why the fork could not be deleted.'
+          'Which type changes left cells that hold text and no value of the new type, and how many; ' +
+            'which tables an undo may not restore exactly; or why the fork could not be deleted.'
         )
     })
     .optional()
@@ -1868,6 +1869,78 @@ interface OpResult extends ApplyResult {
   undoNote?: string
 }
 
+/** Grist undoes schema changes first, and then record changes oldest first: each kind is at risk after those listed. */
+const UNDONE_WRONGLY_AFTER: Readonly<Record<string, string[]>> = {
+  AddRecord: ['RenameTable'],
+  UpdateRecord: ['RenameTable', 'AddColumn', 'RenameColumn'],
+  RemoveRecord: ['RenameTable', 'AddColumn', 'RenameColumn'],
+  RenameTable: ['UpdateRecord', 'RemoveRecord']
+}
+
+/** What an undo can bring back with other values, or with none. */
+const LOSES_VALUES = new Set(['RemoveColumn', 'RemoveTable', 'RetypeColumn'])
+
+/** The types that SQLite stores as it stores another. */
+const STORED_AS: Readonly<Record<string, string>> = { Choice: 'Text', Numeric: 'Int', Ref: 'Int' }
+
+/** Whether an action gives a column a type that can make SQLite store the text there as numbers, or the reverse. */
+function retypes([name, tableId, colId, info, given]: UserAction, schema: DocSchema): boolean {
+  if (name !== 'ConvertFromColumn' && name !== 'ModifyColumn') return false
+  const type = name === 'ModifyColumn' ? (info as Partial<ColumnInfo>).type : String(given)
+  const current = schema.get(String(tableId))?.columns.get(String(colId))?.type ?? ''
+  const stored = (of: string) => STORED_AS[baseType(of)] ?? baseType(of)
+  return type !== undefined && stored(type) !== stored(current)
+}
+
+/** The tables that an undo of the calls recorded may not restore, by the names they had before them. */
+export class OnDemandUndo {
+  private readonly atRisk = new Set<string>()
+  /** `Table change` and `Table row` for what the earlier calls did. */
+  private readonly earlier = new Set<string>()
+  private readonly firstNames = new Map<string, string>()
+  /** Names that a table has given up. Once an on-demand table has one, an undo takes rows under it for that table's. */
+  private readonly leftNames = new Set<string>()
+
+  /** Take in one stored call: what it was sent, and `changes`, which access rules can withhold in part. */
+  record(sent: UserAction[], { retValues, changes = [] }: ApplyResult, schema: DocSchema): void {
+    const made = sent.map((action, i): UserAction => {
+      const [name, table] = action
+      if (name === 'BulkAddRecord') return [name, table, retValues[i]]
+      return retypes(action, schema) ? ['RetypeColumn', table] : action
+    })
+    const call = [...made, ...changes].flatMap(([action, table, target]) => {
+      const name = String(table)
+      const change = action.replace('Bulk', '')
+      if (change === 'RenameTable' || change === 'RemoveTable') this.leftNames.add(name)
+      const tableId = this.firstNames.get(name) ?? (schema.get(name)?.onDemand ? name : undefined)
+      if (tableId === undefined) return []
+      if (change === 'RenameTable') {
+        this.firstNames.set(String(target), tableId)
+        if (this.leftNames.has(String(target))) this.atRisk.add(String(target))
+      }
+      const rowIds = change.endsWith('Record') ? [target].flat() : []
+      return [{ tableId, change, rowIds }]
+    })
+    for (const { tableId, change, rowIds } of call) {
+      const clashes = [...rowIds, ...(UNDONE_WRONGLY_AFTER[change] ?? [])]
+      if (
+        LOSES_VALUES.has(change) ||
+        clashes.some((what) => this.earlier.has(`${tableId} ${what}`))
+      )
+        this.atRisk.add(tableId)
+    }
+    for (const { tableId, change, rowIds } of call)
+      for (const what of [change, ...rowIds]) this.earlier.add(`${tableId} ${what}`)
+  }
+
+  get warning(): string {
+    return this.atRisk.size === 0
+      ? ''
+      : ` An undo or rollback of this spec may not restore table(s) ${[...this.atRisk].join(', ')} exactly, ` +
+          'and Grist can refuse it, so check the rows there afterwards.'
+  }
+}
+
 interface ApplySession {
   env: GristEnv
   /** The document being written: the fork's id in validate mode. */
@@ -1884,6 +1957,7 @@ interface ApplySession {
   timezone: string
   /** What every write did to formula cells. */
   formulas: FormulaCheck
+  onDemandUndo: OnDemandUndo
   /** The type changes that left text behind, for validate mode, which reports no steps. */
   unread: string[]
   /** Whether every operation has run. */
@@ -1906,6 +1980,7 @@ function openSession(
 ): ApplySession {
   const recorded: RecordedApply[] = []
   const formulas = new FormulaCheck()
+  const onDemandUndo = new OnDemandUndo()
   const session: ApplySession = {
     env,
     docId,
@@ -1915,6 +1990,7 @@ function openSession(
     schema: buildDocSchema(doc.meta),
     timezone: String(doc.meta._grist_DocInfo?.[3].timezone?.[0] || 'UTC'),
     formulas,
+    onDemandUndo,
     unread: [],
     walked: false,
     unanswered: false,
@@ -1935,6 +2011,7 @@ function openSession(
       const { actionNum, actionHash, isModification } = result
       // An apply with no hash cannot be undone by id, so it never enters the token.
       if (actionHash !== null) recorded.push({ actionNum, actionHash, isModification })
+      if (isModification) onDemandUndo.record(actions, result, session.schema)
       if (result.resultLost) {
         throw new Error(
           `another undo on this document overlapped this write, so Grist stored it as action #${actionNum} but returned an error in place of its result`
@@ -2775,8 +2852,9 @@ function applyFailure(
     walked,
     clientGone,
     unconfirmedWrite,
-    aftermath
-  }: Pick<ApplySession, 'walked' | 'aftermath'> & {
+    aftermath,
+    onDemandUndo
+  }: Pick<ApplySession, 'walked' | 'aftermath' | 'onDemandUndo'> & {
     clientGone: boolean
     unconfirmedWrite: string | undefined
   }
@@ -2808,6 +2886,7 @@ function applyFailure(
     message:
       `${cause} ${reverted.note}.` +
       (aftermath ? ` ${aftermath}` : '') +
+      onDemandUndo.warning +
       (unconfirmedWrite ? ` ${unconfirmedWrite}` : '') +
       (stranded
         ? ` Any change the committed applies made ${unconfirmedWrite === LOST_ROLLBACK ? 'may still be' : 'is still'} ` +
@@ -2835,7 +2914,7 @@ async function runApply(
       throw new Error(CLIENT_GONE)
     }
     const session = openSession(env, docId, doc, stopIfClientGone)
-    const { applied, recorded } = session
+    const { applied, recorded, onDemandUndo } = session
 
     await doc.startBundle()
     // Everything that can throw after the first commit lives inside this try — the
@@ -2852,7 +2931,13 @@ async function runApply(
       }))
       await doc.stopBundle()
       stopIfClientGone()
-      return applySuccess(docId, applied, undoTokenOf(recorded), note, formulas)
+      return applySuccess(
+        docId,
+        applied,
+        undoTokenOf(recorded),
+        note + onDemandUndo.warning,
+        formulas
+      )
     } catch (err) {
       await doc.stopBundle().catch(() => undefined)
       const token = undoTokenOf(recorded)
@@ -2867,7 +2952,8 @@ async function runApply(
         walked,
         clientGone,
         unconfirmedWrite,
-        aftermath
+        aftermath,
+        onDemandUndo
       })
     }
   })
@@ -2914,14 +3000,15 @@ async function runValidate(
     return {
       structuralError,
       formulas: await session.formulas.report(fork),
-      unread: session.unread
+      unread: session.unread,
+      undoWarning: session.onDemandUndo.warning
     }
   })
-  const { structuralError, formulas, unread } = result
+  const { structuralError, formulas, unread, undoWarning } = result
   const { formulaErrors, formulaCheckIncomplete } = formulas
   const found = structuralError !== null || formulaErrors.length > 0
   const ok = !found && formulaCheckIncomplete === undefined
-  const notes = [...unread, ...(note ? [note] : [])].join(' ')
+  const notes = [...unread, undoWarning.trim(), note].filter(Boolean).join(' ')
   return {
     success: true,
     mode: 'validate',

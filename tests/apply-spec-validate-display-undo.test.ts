@@ -13,9 +13,10 @@
  */
 
 import { afterAll, beforeAll, describe, expect, spyOn, test } from 'bun:test'
+import type { DocSchema } from '../src/compile.js'
 import { type GristEnv, getEnv } from '../src/env.js'
 import { rest } from '../src/rest.js'
-import { type ApplySpecParams, runApplySpec } from '../src/tools/apply-spec.js'
+import { type ApplySpecParams, OnDemandUndo, runApplySpec } from '../src/tools/apply-spec.js'
 import { type ApplyResult, DocHandle, type UserAction, WsConnection, withDoc } from '../src/ws.js'
 import {
   addRecords,
@@ -677,6 +678,258 @@ describe('an undo or rollback of a deletion brings back what the trigger columns
     await undo(own, second)
     expect(await twice(own)).toEqual(before)
   }, 60_000)
+})
+
+describe('a spec that an undo may not take back in an on-demand table', () => {
+  const warningFor = (tableId: string) =>
+    `An undo or rollback of this spec may not restore table(s) ${tableId} exactly, and Grist can refuse it, ` +
+    'so check the rows there afterwards.'
+  const T = { tableId: 'T' } as const
+  const update = (id: number, fields: Record<string, string | number>, tableId = 'T') => ({
+    op: 'update_records' as const,
+    tableId,
+    updates: [{ id, fields }]
+  })
+  const updateWhere = (id: number, set: Record<string, string>) => ({
+    op: 'update_where' as const,
+    ...T,
+    where: { id },
+    set
+  })
+  const add = { op: 'add_records' as const, ...T, records: [{ K: 'new' }] }
+  const remove = (id: number) => ({ op: 'remove_records' as const, ...T, rowIds: [id] })
+  const addColumn = {
+    op: 'add_column' as const,
+    ...T,
+    column: { colId: 'Extra', type: 'Text' as const }
+  }
+  const renameColumn = { op: 'rename_column' as const, ...T, colId: 'K', newColId: 'Kept' }
+  const renameTable = { op: 'rename_table' as const, ...T, newTableId: 'Renamed' }
+  const toInt = {
+    op: 'modify_column' as const,
+    ...T,
+    colId: 'K',
+    changes: { type: 'Int' as const }
+  }
+  const logged = { op: 'add_records' as const, tableId: 'Log', records: [{ K: 'a' }] }
+
+  /** A document with an ordinary table Log, and an on-demand table T whose K holds "000" and the number 5. */
+  async function onDemandDoc(): Promise<string> {
+    const own = await createTestDoc(env, wsId, 'DocOnDemandWarning')
+    await createTable(env, own, 'T', [...textColumns('K'), ...intColumns('N')])
+    await createTable(env, own, 'Log', textColumns('K'))
+    await addRecords(env, own, 'Log', [{ K: 'a' }])
+    await addRecords(env, own, 'T', [
+      { K: '000', N: 1 },
+      { K: 'word', N: 2 }
+    ])
+    await rest(env, 'POST', `/docs/${own}/apply`, [
+      ['UpdateRecord', '_grist_Tables', 2, { onDemand: true }]
+    ])
+    await rest(env, 'POST', `/docs/${own}/force-reload`)
+    await addRecords(env, own, 'T', [{ K: 5, N: 3 }])
+    return own
+  }
+  const rows = (docId: string) =>
+    Promise.all(
+      ['T', 'Log'].map((id) =>
+        rest<{ records: unknown[] }>(env, 'GET', `/docs/${docId}/tables/${id}/records`)
+      )
+    )
+
+  test.each<[string, 'inexact' | 'refused', SpecOperations]>([
+    [
+      'one row changed by two calls',
+      'inexact',
+      [updateWhere(1, { K: 'a' }), updateWhere(1, { K: 'b' })]
+    ],
+    [
+      'one row changed before and after a write to another table',
+      'inexact',
+      [update(1, { K: 'a' }), logged, update(1, { K: 'b' })]
+    ],
+    [
+      'a row added by one call and deleted by a later one',
+      'inexact',
+      [add, { op: 'delete_where', ...T, where: { id: 4 } }]
+    ],
+    ['a new row that takes the id of a deleted one', 'refused', [remove(3), logged, add]],
+    ['a column removed', 'inexact', [{ op: 'remove_column', ...T, colId: 'K' }]],
+    ['a table removed', 'inexact', [{ op: 'remove_table', ...T }]],
+    [
+      'a table renamed, then a column of it removed',
+      'inexact',
+      [renameTable, { op: 'remove_column', tableId: 'Renamed', colId: 'K' }]
+    ],
+    ['text made a number', 'inexact', [toInt]],
+    [
+      'a number in a text column made untyped, then its row changed',
+      'inexact',
+      [{ ...toInt, changes: { type: 'Any' } }, update(3, { N: 9 })]
+    ],
+    [
+      'a number made true or false, then its row deleted',
+      'inexact',
+      [{ ...toInt, colId: 'N', changes: { type: 'Bool' } }, remove(1)]
+    ],
+    ['a column added, then filled in', 'refused', [addColumn, update(1, { Extra: 'a' })]],
+    ['a column added, then a row deleted', 'refused', [addColumn, remove(1)]],
+    [
+      'a column renamed, then changed in a row',
+      'refused',
+      [renameColumn, update(1, { Kept: 'a' })]
+    ],
+    ['a column renamed, then a row deleted', 'refused', [renameColumn, remove(1)]],
+    ['a table renamed, then a row added', 'refused', [renameTable, { ...add, tableId: 'Renamed' }]],
+    [
+      'a table renamed, then a row changed',
+      'refused',
+      [renameTable, update(1, { K: 'a' }, 'Renamed')]
+    ],
+    [
+      'a table renamed, then a row deleted',
+      'refused',
+      [renameTable, { ...remove(1), tableId: 'Renamed' }]
+    ],
+    ['a row changed, then the table renamed', 'refused', [update(1, { K: 'a' }), renameTable]]
+  ])(
+    '%s: the undo is %s, and both validate and apply name the table',
+    async (_, outcome, operations) => {
+      const own = await onDemandDoc()
+      const before = await rows(own)
+      const { validation } = await runApplySpec(env, { docId: own, mode: 'validate', operations })
+      expect(validation?.ok).toBe(true)
+      expect(validation?.note).toEndWith(warningFor('T'))
+      const { message, undoToken } = await runApplySpec(env, { docId: own, operations })
+      expect(message).toContain(warningFor('T'))
+      if (outcome === 'refused') await expect(undo(own, undoToken)).rejects.toThrow()
+      else {
+        await undo(own, undoToken)
+        expect(await rows(own)).not.toEqual(before)
+      }
+    },
+    60_000
+  )
+
+  test('a row deleted, then the table renamed: a formula elsewhere reads the row that comes back', async () => {
+    const own = await onDemandDoc()
+    await rest(env, 'POST', `/docs/${own}/apply`, [
+      ['AddColumn', 'Log', 'Rows', { type: 'Int', isFormula: true, formula: 'len(T.all)' }]
+    ])
+    const before = await rows(own)
+    const { message, undoToken } = await runApplySpec(env, {
+      docId: own,
+      operations: [remove(1), renameTable]
+    })
+    expect(message).toContain(warningFor('T'))
+    await undo(own, undoToken)
+    expect(await rows(own)).not.toEqual(before)
+  }, 60_000)
+
+  test('an ordinary table whose name an on-demand table takes is named, and its rows do not come back', async () => {
+    const own = await onDemandDoc()
+    const before = await rows(own)
+    const { message, undoToken } = await runApplySpec(env, {
+      docId: own,
+      operations: [
+        { op: 'remove_table', tableId: 'Log' },
+        { ...renameTable, newTableId: 'Log' }
+      ]
+    })
+    expect(message).toContain(warningFor('Log'))
+    await undo(own, undoToken)
+    expect(await rows(own)).not.toEqual(before)
+  }, 60_000)
+
+  test('a rollback that did not bring the values back names the table', async () => {
+    const own = await onDemandDoc()
+    const before = await rows(own)
+    const { reverted, message } = await runApplySpec(env, {
+      docId: own,
+      operations: [
+        updateWhere(1, { K: 'a' }),
+        updateWhere(1, { K: 'b' }),
+        update(9, { K: 'a' }, 'Log')
+      ]
+    })
+    expect(reverted?.reverted).toBe(true)
+    expect(message).toContain(warningFor('T'))
+    expect(await rows(own)).not.toEqual(before)
+  }, 60_000)
+
+  test('a spec that the undo takes back exactly carries no warning', async () => {
+    const own = await onDemandDoc()
+    const before = await rows(own)
+    const exact: SpecOperations[] = [
+      [add, update(1, { K: 'a' }), remove(2)],
+      [updateWhere(1, { K: 'a' }), logged, updateWhere(2, { K: 'b' })],
+      [addColumn, add],
+      [renameColumn],
+      [renameTable],
+      [{ ...toInt, changes: { type: 'Choice', choices: ['000'] } }, update(1, { N: 9 })],
+      [{ ...toInt, changes: { label: 'Key' } }, update(1, { K: 'a' })]
+    ]
+    for (const operations of exact) {
+      const { validation } = await runApplySpec(env, { docId: own, mode: 'validate', operations })
+      expect(validation?.ok).toBe(true)
+      expect(validation?.note ?? '').not.toContain('may not restore')
+      const { message, undoToken } = await runApplySpec(env, { docId: own, operations })
+      expect(message).not.toContain('may not restore')
+      await undo(own, undoToken)
+      expect(await rows(own)).toEqual(before)
+    }
+  }, 90_000)
+
+  describe('one call at a time', () => {
+    const schema: DocSchema = new Map([
+      ['T', { columns: new Map(), onDemand: true }],
+      ['Log', { columns: new Map() }]
+    ])
+    type Call = { sent: UserAction[]; retValues?: unknown[]; changes?: UserAction[] }
+    const warningOf = (...calls: Call[]) => {
+      const onDemand = new OnDemandUndo()
+      for (const { sent, retValues = [], changes } of calls)
+        onDemand.record(
+          sent,
+          { actionNum: 1, actionHash: 'a', isModification: true, retValues, changes },
+          schema
+        )
+      return onDemand.warning.trim()
+    }
+    const change = (tableId: string, ...rowIds: number[]): Call => ({
+      sent: [['BulkUpdateRecord', tableId, rowIds, {}]]
+    })
+    const rename = (from: string, to: string): Call => ({ sent: [['RenameTable', from, to]] })
+
+    test('two changes to one row count only when they are in two calls, under each name of the table', () => {
+      expect(warningOf({ sent: [...change('T', 1, 2).sent, ...change('T', 2).sent] })).toBe('')
+      expect(warningOf(change('T', 1, 2), change('T', 3))).toBe('')
+      expect(warningOf(change('Log', 1), change('Log', 1))).toBe('')
+      expect(warningOf(change('T', 1, 2), { sent: [['UpdateRecord', 'T', 2, {}]] })).toBe(
+        warningFor('T')
+      )
+      expect(warningOf(rename('T', 'U'), rename('U', 'V'), change('V', 1))).toBe(warningFor('T'))
+    })
+
+    test('a new row that access rules hide counts by the id Grist returned for it', () => {
+      const added: Call = { sent: [['BulkAddRecord', 'T', [null], {}]], retValues: [[3]] }
+      expect(warningOf(added, { sent: [['BulkRemoveRecord', 'T', [3]]] })).toBe(warningFor('T'))
+    })
+
+    test('an on-demand table that takes a name another table gave up by a rename counts', () => {
+      expect(warningOf(rename('Log', 'Old'), rename('T', 'Log'))).toBe(warningFor('Log'))
+    })
+
+    test('the column Grist removes from a table that showed another through a reference counts', () => {
+      const changes: UserAction[] = [['RemoveColumn', 'T', 'gristHelper_Display']]
+      expect(warningOf({ sent: [['RemoveTable', 'Log']], changes })).toBe(warningFor('T'))
+    })
+
+    test('the type Grist gives a reference while it renames the table it points at does not count', () => {
+      const changes: UserAction[] = [['ModifyColumn', 'T', 'Ref', { type: 'Int' }]]
+      expect(warningOf({ ...rename('Log', 'Old'), changes })).toBe('')
+    })
+  })
 })
 
 describe('a refused write leaves the trigger columns of the rows its spec had changed as they were', () => {

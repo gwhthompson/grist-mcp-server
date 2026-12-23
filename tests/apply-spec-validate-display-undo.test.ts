@@ -199,6 +199,99 @@ describe('visibleCol wires a readable Ref display column', () => {
   }, 60_000)
 })
 
+describe('a column that add_column adds is on the pages that show its table', () => {
+  let docId: string
+  const addsColumns: SpecOperations = [
+    {
+      op: 'add_column',
+      tableId: 'Deals',
+      column: {
+        colId: 'Owner',
+        type: 'Ref:People',
+        visibleCol: 'Name',
+        rules: [{ formula: '$Value > 1', style: { fontBold: true } }]
+      }
+    },
+    {
+      op: 'modify_column',
+      tableId: 'Deals',
+      colId: 'Title',
+      changes: { type: 'Ref:People', visibleCol: 'Name' }
+    },
+    { op: 'add_column', tableId: 'Deals', column: { colId: 'Won', type: 'Bool' } },
+    {
+      op: 'create_page',
+      name: 'Won',
+      widgets: [{ tableId: 'Deals', columns: ['Won', 'Title'] }]
+    }
+  ]
+
+  /** The columns each widget on a page shows, as `kind: column column`, in the order the widgets were made. */
+  async function shownOnPages(): Promise<string[]> {
+    const fields = await sql<{ widget: number; kind: string; colId: string }>(
+      docId,
+      `SELECT s.id AS widget, s.parentKey AS kind, c.colId AS colId
+         FROM _grist_Views_section_field f
+         JOIN _grist_Views_section s ON f.parentId = s.id
+         JOIN _grist_Tables_column c ON f.colRef = c.id
+         JOIN _grist_Tables t ON s.tableRef = t.id
+        WHERE t.tableId = 'Deals' AND s.parentId <> 0
+        ORDER BY s.id, f.parentPos`
+    )
+    const widgets = new Map<number, string>()
+    for (const { widget, kind, colId } of fields)
+      widgets.set(widget, `${widgets.get(widget) ?? `${kind}:`} ${colId}`)
+    return [...widgets.values()]
+  }
+  const widgetsAndFields = async () => [
+    await sql(docId, 'SELECT * FROM _grist_Views_section ORDER BY id'),
+    await sql(docId, 'SELECT * FROM _grist_Views_section_field ORDER BY id')
+  ]
+
+  beforeAll(async () => {
+    docId = await createTestDoc(env, wsId, 'DocVisibleColumn')
+    await createTable(env, docId, 'People', textColumns('Name'))
+    await createTable(env, docId, 'Deals', [...textColumns('Title'), ...intColumns('Value')])
+    const deals = (
+      await sql<{ id: number }>(docId, "SELECT id FROM _grist_Tables WHERE tableId = 'Deals'")
+    )[0]?.id
+    for (const kind of ['record', 'single'])
+      await rest(env, 'POST', `/docs/${docId}/apply`, [
+        ['CreateViewSection', deals, 0, kind, null, null]
+      ])
+  }, 60_000)
+
+  test('last in each grid, on no card, and with no helper column; the undo restores every field', async () => {
+    const before = await widgetsAndFields()
+    const { success, undoToken } = await runApplySpec(env, { docId, operations: addsColumns })
+    expect(success).toBe(true)
+    expect(await colIdsOf(docId, 'Deals')).toEqual(
+      expect.arrayContaining(['gristHelper_Display', 'gristHelper_ConditionalRule'])
+    )
+    expect(await shownOnPages()).toEqual([
+      'record: Title Value Owner Won',
+      'record: Title Value Owner Won',
+      'single: Title Value',
+      'record: Won Title'
+    ])
+    expect((await undo(docId, undoToken)).success).toBe(true)
+    expect(await widgetsAndFields()).toEqual(before)
+  }, 60_000)
+
+  test('a rollback restores every field', async () => {
+    const before = await widgetsAndFields()
+    const { reverted } = await runApplySpec(env, {
+      docId,
+      operations: [
+        ...addsColumns,
+        { op: 'update_records', tableId: 'People', updates: [{ id: 99, fields: { Name: 'x' } }] }
+      ]
+    })
+    expect(reverted?.reverted).toBe(true)
+    expect(await widgetsAndFields()).toEqual(before)
+  }, 60_000)
+})
+
 describe('mid-spec failure reverts committed operations in one compensating undo', () => {
   let docId: string
 
@@ -231,6 +324,8 @@ describe('mid-spec failure reverts committed operations in one compensating undo
     expect(result.reverted?.reverted).toBe(true)
     expect(result.reverted?.note).toMatch(/^Grist applied the rollback as action #\d+\./)
     expect(result.message).toMatch(/Operation 1 .* failed/)
+    expect(result.undoToken).toBeUndefined()
+    expect(result.atomicityNote).toBeUndefined()
 
     // The committed op 0 was rolled back: the table is gone.
     expect(await tableIds(docId)).not.toContain('Keepers')
@@ -908,6 +1003,10 @@ describe('a spec that an undo may not take back in an on-demand table', () => {
       expect(warningOf(change('T', 1, 2), { sent: [['UpdateRecord', 'T', 2, {}]] })).toBe(
         warningFor('T')
       )
+      // As sent, which stands in for the changes when Grist sends none.
+      expect(
+        warningOf({ sent: [['AddVisibleColumn', 'T', 'New', { type: 'Text' }]] }, change('T', 1))
+      ).toBe(warningFor('T'))
       expect(warningOf(rename('T', 'U'), rename('U', 'V'), change('V', 1))).toBe(warningFor('T'))
     })
 
@@ -1441,6 +1540,9 @@ describe('a throw after the last commit keeps the report and the undoToken', () 
     })
     // schema batch + data batch + the pristine-Table1 drop: all committed before the failure.
     expect(result.undoToken?.actionNums).toHaveLength(3)
+    expect(result.atomicityNote).toStartWith(
+      'The undoToken covers every write that Grist confirmed for this spec.'
+    )
     expect(result.message).toMatch(
       /^The spec \(every operation had committed\) failed: WebSocket closed before response\. compensating undo failed/
     )

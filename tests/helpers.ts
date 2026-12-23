@@ -30,6 +30,13 @@ export async function createTestDoc(
 }
 
 export async function deleteWorkspace(env: GristEnv, workspaceId: number): Promise<void> {
+  const { docs } = await rest<{ docs: Array<{ id: string }> }>(
+    env,
+    'GET',
+    `/workspaces/${workspaceId}`
+  )
+  // Grist deletes a workspace's documents one after another, which can outlast one request's time limit.
+  await Promise.all(docs.map(({ id }) => rest(env, 'DELETE', `/docs/${id}`)))
   await rest(env, 'DELETE', `/workspaces/${workspaceId}`)
 }
 

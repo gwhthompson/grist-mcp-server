@@ -176,9 +176,14 @@ const TableId = z
   )
   .refine((v) => v.length > 0 && v.length <= 64, { error: 'Table ID must be 1-64 characters' })
   .refine((v) => TABLE_ID_RE.test(v), {
-    error:
-      'Table ID must start with an uppercase letter, followed by letters, numbers, or underscores. ' +
-      'Grist strips a leading underscore, so later operations would not find the table under the id given.'
+    error: ({ input }) =>
+      String(input).startsWith('_grist_')
+        ? "Table IDs that start with _grist_ are Grist's own metadata tables, which hold the document's " +
+          'structure and access rules, and this server does not write to them by name. Fix: read one with ' +
+          'grist_query, e.g. sql:"SELECT * FROM _grist_ACLRules" with an owner\'s API key; change tables, ' +
+          "columns and pages with their own operations, and access rules in Grist's interface."
+        : 'Table ID must start with an uppercase letter, followed by letters, numbers, or underscores. ' +
+          'Grist strips a leading underscore, so later operations would not find the table under the id given.'
   })
   .refine((v) => !PYTHON_KEYWORDS.has(v), {
     error: 'Table ID cannot be a Python keyword (Grist uses Python for formulas)'
@@ -468,7 +473,8 @@ const PageWidget = z.strictObject({
       'The columns this widget SHOWS, in order — the complete list; the rest are hidden in this ' +
         'widget only (data untouched). Omitted on a new widget: every column, or, with no groupBy, a ' +
         'chart’s first two, the table’s Record Card fields for a card or card_list, and a form’s first ' +
-        'nine that are not formulas or attachments. ' +
+        'nine that are not formulas or attachments. A column that add_column adds later goes last in a ' +
+        'grid, also in one given `columns`, and is not added to the other types. ' +
         'For a chart this is the axes: first = X axis, then one series per column (with ' +
         'chart.options.multiseries, the first column splits the series and the second is the X axis). ' +
         'A form never asks for a formula column, and once its layout is saved in Grist its questions ' +
@@ -593,7 +599,12 @@ const operation = z.union([
         'formula that names the table errors. Reversible only via the undo token.'
     ),
   // ── COLUMN ──
-  z.strictObject({ op: z.literal('add_column'), tableId: TableId, column: ColumnDef }),
+  z
+    .strictObject({ op: z.literal('add_column'), tableId: TableId, column: ColumnDef })
+    .describe(
+      'The new column goes last in every grid that shows the table, and in no card, chart, form or ' +
+        'custom widget. To place, hide or show it in a widget, use set_page with `columns`.'
+    ),
   z.strictObject({
     op: z.literal('modify_column'),
     tableId: TableId,
@@ -1100,9 +1111,8 @@ export type ApplySpecOutput = z.infer<typeof ApplySpecOutputSchema>
 const DEFAULT_MAX_ROWS = 1000
 
 const BUNDLE_NOTE =
-  'Every operation in this spec rode one bundle, so the undoToken reverts all of them as a single ' +
-  'history action. A mid-spec failure is rolled back the same way (see `reverted`); the rollback is ' +
-  'inverse replay, not a database transaction.'
+  'The undoToken covers every write that Grist confirmed for this spec. mode:"undo" reverts them as a ' +
+  'single history action by replaying the inverse of each write; it is not a database transaction.'
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Operation kinds — the DSL union parses straight into compile.ts / pages.ts
@@ -1455,7 +1465,7 @@ async function wireDisplay(
 type ColumnDefSpec = Partial<z.infer<typeof ColumnDef>>
 
 /**
- * The settings a column op cannot carry in its own AddColumn/AddTable payload: each needs an
+ * The settings a column op cannot carry in its own AddVisibleColumn/AddTable payload: each needs an
  * engine-minted id, and `description` is silently dropped by doAddColumn (it copies a fixed key
  * set; ModifyColumn stores it), so on add it follows as a ModifyColumn against the resolved id.
  */
@@ -1910,7 +1920,7 @@ export class OnDemandUndo {
     })
     const call = [...made, ...changes].flatMap(([action, table, target]) => {
       const name = String(table)
-      const change = action.replace('Bulk', '')
+      const change = action.replace('Bulk', '').replace('Visible', '')
       if (change === 'RenameTable' || change === 'RemoveTable') this.leftNames.add(name)
       const tableId = this.firstNames.get(name) ?? (schema.get(name)?.onDemand ? name : undefined)
       if (tableId === undefined) return []
@@ -2880,9 +2890,8 @@ function applyFailure(
     partial: token !== undefined || unconfirmedWrite !== undefined,
     ...(unconfirmedWrite ? { unconfirmedWrite } : {}),
     ...(named && exact && !clientGone ? { failedOpIndex: failure.opIndex } : {}),
-    ...(retryable ? { undoToken: token } : {}),
+    ...(retryable ? { undoToken: token, atomicityNote: BUNDLE_NOTE } : {}),
     reverted,
-    atomicityNote: BUNDLE_NOTE,
     message:
       `${cause} ${reverted.note}.` +
       (aftermath ? ` ${aftermath}` : '') +

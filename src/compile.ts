@@ -243,8 +243,9 @@ function rejectRef(colId: string, value: unknown, columnType: string): void {
       `Column "${colId}" is a reference (${columnType}) but received ${JSON.stringify(value)}. A Grist ` +
         'reference stores the numeric row id of the target row, from 1 to 2147483647, or 0 for none. ' +
         'There is NO lookup by display value on write, and Grist reads true as row 1 and can store ' +
-        "anything else as hidden AltText. Fix: pass the target's numeric row id, or " +
-        `use upsert_records with require:{<keyColumn>: ${JSON.stringify(value)}} to match by a key column.`
+        "anything else as hidden AltText. Fix: pass the target's numeric row id. grist_query with " +
+        `tableId:"${REF_TYPE_RE.exec(columnType)?.[1]}" and where:{<shownColumn>: ${JSON.stringify(value)}} ` +
+        'returns each row that holds it, with its id.'
     )
   }
 }
@@ -906,7 +907,7 @@ function typeToStore(type: string, timezone: string, current: ColumnInfo | undef
 }
 
 /**
- * The colInfo payload shared by AddColumn and ModifyColumn (AddTable adds `id` + a type default).
+ * The colInfo payload shared by AddVisibleColumn and ModifyColumn (AddTable adds `id` + a type default).
  *
  * The DSL promises that a formula makes a formula column unless isFormula:false, and leaves a
  * trigger-formula column a data column. The engine makes neither promise: AddTable/AddColumn with a
@@ -1005,7 +1006,7 @@ function isSchemaOp(op: Operation): op is SchemaOperation {
 }
 
 /**
- * The AddTable / AddColumn payload. The type default is the DSL's own: a formula result forced into
+ * The AddTable / AddVisibleColumn payload. The type default is the DSL's own: a formula result forced into
  * Text would store stringified numbers, and the engine's AddColumn default, an Any column, would
  * become Numeric when "1001" is the first value written.
  */
@@ -1090,7 +1091,10 @@ function emitSchema(
     case 'remove_table':
       return [['RemoveTable', op.tableId]]
     case 'add_column':
-      return [['AddColumn', op.tableId, op.column.colId, addedColInfo(op.column, schema, timezone)]]
+      // AddColumn would leave the column out of the grids on the document's pages.
+      return [
+        ['AddVisibleColumn', op.tableId, op.column.colId, addedColInfo(op.column, schema, timezone)]
+      ]
     case 'modify_column': {
       if (op.changes.colId !== undefined && op.changes.colId !== op.colId) {
         throw new Error(

@@ -51,6 +51,29 @@ export interface FormulaReport {
   formulaCheckIncomplete?: string
 }
 
+/** Grist parses `$A` as `DOLLARA`, and its message for a syntax error can quote the formula in that form. */
+const PARSED_DOLLAR = /DOLLAR(?=[A-Za-z_])/g
+
+/** Puts each `$` back, and takes the same columns out of a line of `^` marks below. */
+function withDollars(text: string): string {
+  return text
+    .replace(/^(.*)\n([ ^]*\^)$/gm, (_, line: string, marks: string) => {
+      const kept = [...line.matchAll(PARSED_DOLLAR)].reduceRight(
+        (rest, { index }) => rest.slice(0, index + 1) + rest.slice(index + 'DOLLAR'.length),
+        marks
+      )
+      return `${line}\n${kept}`
+    })
+    .replaceAll(PARSED_DOLLAR, '$')
+}
+
+/** Whether a message quotes a formula as Grist parsed it, and no formula has such a name of its own. */
+async function quotesParsedDollar(doc: DocHandle, message: string): Promise<boolean> {
+  if (!message.includes('(usercode, line ') || message.search(PARSED_DOLLAR) < 0) return false
+  const columns = metaRows(await doc.fetchTable('_grist_Tables_column'))
+  return !columns.some(({ formula }) => String(formula).search(PARSED_DOLLAR) >= 0)
+}
+
 /** getFormulaError → `['E', name, message, traceback]`. */
 async function explain(
   doc: DocHandle,
@@ -61,19 +84,20 @@ async function explain(
   try {
     const fe = await doc.getFormulaError(tableId, colId, rowId)
     if (!Array.isArray(fe)) return { message: String(fe), traceback: '' }
-    return {
-      message: typeof fe[2] === 'string' ? fe[2] : '',
-      traceback: typeof fe[3] === 'string' ? fe[3] : ''
-    }
+    const message = typeof fe[2] === 'string' ? fe[2] : ''
+    const traceback = typeof fe[3] === 'string' ? fe[3] : ''
+    return (await quotesParsedDollar(doc, message))
+      ? { message: withDollars(message), traceback: withDollars(traceback) }
+      : { message, traceback }
   } catch (err) {
     return { message: `(traceback unavailable: ${(err as Error).message})`, traceback: '' }
   }
 }
 
-/** What each AddColumn and ModifyColumn says of its column. */
+/** What each action that adds or modifies a column, as sent or as Grist reports it, says of the column. */
 function columnInfos(actions: UserAction[]) {
   return actions.flatMap(([name, tableId, colId, info]) =>
-    name === 'AddColumn' || name === 'ModifyColumn'
+    ['AddVisibleColumn', 'AddColumn', 'ModifyColumn'].includes(name)
       ? [{ key: `${tableId}.${colId}`, ...(info as { formula?: string; isFormula?: boolean }) }]
       : []
   )

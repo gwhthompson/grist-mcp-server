@@ -282,6 +282,17 @@ describe('the formula cells a spec puts in error', () => {
     expect(applied.formulaErrors).toEqual(validated.formulaErrors)
   }, 60_000)
 
+  test('a syntax error quotes the formula as it was written, with the marks under the same characters', async () => {
+    const errorOf = async (formula: string) =>
+      (await validate([{ op: 'add_column', tableId: 'Orders', column: { colId: 'Bad', formula } }]))
+        .formulaErrors[0]
+    const error = await errorOf('($Qty + ($Each]')
+    expect(error?.message).toContain('    1: ($Qty + ($Each]\n               ^     ^\n')
+    expect(error?.message + String(error?.traceback)).not.toContain('DOLLAR')
+    // Which of the names the user wrote with a $ is then a guess, so Grist's own text stands.
+    expect((await errorOf('DOLLARS = 1\nreturn SUM($Qty, DOLLARS'))?.message).toContain('DOLLARQty')
+  }, 60_000)
+
   test('200 broken rows are one entry: the count, a sample of 10 and one traceback', async () => {
     const validated = await validate([
       {

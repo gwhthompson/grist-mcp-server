@@ -155,8 +155,8 @@ describe('coerce guard — rejects only what Grist stores as silent AltText', ()
       'Column "Owner" is a reference (Ref:People) but received 2147483648. A Grist reference stores the ' +
         'numeric row id of the target row, from 1 to 2147483647, or 0 for none. There is NO lookup by ' +
         'display value on write, and Grist reads true as row 1 and can store anything else as hidden ' +
-        "AltText. Fix: pass the target's numeric row id, or use upsert_records with " +
-        'require:{<keyColumn>: 2147483648} to match by a key column.'
+        'AltText. Fix: pass the target\'s numeric row id. grist_query with tableId:"People" and ' +
+        'where:{<shownColumn>: 2147483648} returns each row that holds it, with its id.'
     )
     for (const Owner of ['Alice', '1', 1.5, -1, -(2 ** 31) - 1, 2 ** 40, 1e300, true, false])
       expect(write({ Owner })).toThrow(/Column "Owner" is a reference/)
@@ -699,7 +699,7 @@ describe('golden emits — schema ops', () => {
       { op: 'add_column', tableId: 'People', column: { colId: 'Upper', formula: '$Name.upper()' } }
     ])
     expect(column).toEqual([
-      'AddColumn',
+      'AddVisibleColumn',
       'People',
       'Upper',
       { type: 'Any', formula: '$Name.upper()', isFormula: true }
@@ -734,7 +734,7 @@ describe('golden emits — schema ops', () => {
   test('add_column emits colInfo without the id and without visibleCol', () => {
     expect(
       only([{ op: 'add_column', tableId: 'T', column: { colId: 'Notes', type: 'Text' } }])
-    ).toEqual(['AddColumn', 'T', 'Notes', { type: 'Text' }])
+    ).toEqual(['AddVisibleColumn', 'T', 'Notes', { type: 'Text' }])
     expect(
       only([
         {
@@ -743,7 +743,7 @@ describe('golden emits — schema ops', () => {
           column: { colId: 'Lead', type: 'Ref:People', visibleCol: 'Email' }
         }
       ])
-    ).toEqual(['AddColumn', 'T', 'Lead', { type: 'Ref:People' }])
+    ).toEqual(['AddVisibleColumn', 'T', 'Lead', { type: 'Ref:People' }])
   })
 
   test('add_column passes arbitrary widgetOptions keys through as JSON', () => {
@@ -889,7 +889,7 @@ describe('batching', () => {
     expect(batches.map((b) => b.actions.map((a) => a[0]))).toEqual([
       ['AddTable'],
       ['BulkAddRecord', 'BulkAddOrUpdateRecord'],
-      ['AddColumn']
+      ['AddVisibleColumn']
     ])
     // The invariant: no apply carries BulkAddOrUpdateRecord alongside a schema action.
     for (const batch of batches) {
@@ -959,7 +959,7 @@ describe('batching', () => {
     for (const ends of [true, false])
       expect(calls(ends)).toEqual([
         alone(data, ends),
-        together(['ModifyColumn', 'AddColumn', 'ModifyColumn']),
+        together(['ModifyColumn', 'AddVisibleColumn', 'ModifyColumn']),
         [...conversion, ...together(['ModifyColumn'])],
         together(['ModifyColumn']),
         conversion
@@ -2354,6 +2354,15 @@ describe('ids and types the engine would rewrite or store broken: input schema',
     expect(issues([{ op: 'add_table', tableId: 'T_1', columns: [{ colId: 'a_1' }] }])).toEqual([])
   })
 
+  test('a Grist metadata table is refused with where to read it and how to change what it holds', () => {
+    expect(issues([{ op: 'add_records', tableId: '_grist_ACLRules', records: [{}] }])).toEqual([
+      "Table IDs that start with _grist_ are Grist's own metadata tables, which hold the document's " +
+        'structure and access rules, and this server does not write to them by name. Fix: read one with ' +
+        'grist_query, e.g. sql:"SELECT * FROM _grist_ACLRules" with an owner\'s API key; change tables, ' +
+        "columns and pages with their own operations, and access rules in Grist's interface."
+    ])
+  })
+
   test('colId "id" is reserved in any letter case (the engine stores it as id2)', () => {
     for (const colId of ['id', 'ID', 'Id']) {
       expect(issues(column({ colId }))).toEqual([
@@ -2498,12 +2507,12 @@ describe('label, untyped add_column, trigger formula', () => {
     // On add the colId is sent explicitly, so a label there needs no untie.
     expect(
       only([{ op: 'add_column', tableId: 'T', column: { colId: 'Nick', label: 'Nick Name' } }])
-    ).toEqual(['AddColumn', 'T', 'Nick', { label: 'Nick Name', type: 'Text' }])
+    ).toEqual(['AddVisibleColumn', 'T', 'Nick', { label: 'Nick Name', type: 'Text' }])
   })
 
   test('add_column with no type is Text, as add_table makes it', () => {
     const op: Operation = { op: 'add_column', tableId: 'T', column: { colId: 'Code' } }
-    expect(only([op])).toEqual(['AddColumn', 'T', 'Code', { type: 'Text' }])
+    expect(only([op])).toEqual(['AddVisibleColumn', 'T', 'Code', { type: 'Text' }])
   })
 
   test('a formula on a trigger-formula column keeps it a data column, in emit and projection', () => {

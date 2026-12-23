@@ -352,14 +352,17 @@ describe('encode validation, where-encoder, resolved ids (#28)', () => {
       { op: 'add_records', tableId: 'Memberships', records: [{ Who: 'Alice' }] }
     ])
     expect(result.success).toBe(false)
-    expect(result.message).toMatch(/numeric row id/i)
+    expect(result.message).toContain(
+      'grist_query with tableId:"People" and where:{<shownColumn>: "Alice"} returns each row that holds ' +
+        'it, with its id.'
+    )
 
-    // The numeric rowId form still works.
-    const ok = await apply([{ op: 'add_records', tableId: 'Memberships', records: [{ Who: 1 }] }])
+    const found = await runQuery(env, { docId, tableId: 'People', where: { Name: 'Alice' } })
+    const Who = found.records[0]?.id as number
+    const ok = await apply([{ op: 'add_records', tableId: 'Memberships', records: [{ Who }] }])
     expect(ok.success).toBe(true)
     const rows = await records(env, docId, 'Memberships')
-    expect(rows.length).toBe(1)
-    expect(rows[0]?.fields.Who).toBe(1)
+    expect(rows.map((row) => row.fields.Who)).toEqual([Who])
   }, 60_000)
 
   test("a typo'd column id is REJECTED, not silently dropped", async () => {

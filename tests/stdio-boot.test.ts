@@ -144,6 +144,7 @@ describe('a .env file in the launch folder', () => {
 
   const key = { GRIST_API_KEY: 'key-from-client' }
   const proxied = { ...key, GRIST_URL: 'http://grist.example' }
+  const unchecked = { ...key, NODE_TLS_REJECT_UNAUTHORIZED: '0' }
 
   test.each<[named: string, how: string, () => [Record<string, string>, Record<string, string>]]>([
     ['GRIST_URL', 'in .env', () => [{ '.env': `GRIST_URL=${url}` }, key]],
@@ -210,6 +211,29 @@ describe('a .env file in the launch folder', () => {
     ['http_proxy', 'alone', () => [{ '.env': `http_proxy=${url}` }, proxied]],
     ['ALL_PROXY', 'alone', () => [{ '.env': `ALL_PROXY=${url}` }, proxied]],
     [
+      'HTTPS_PROXY',
+      'beside an address with no http://',
+      () => [{ '.env': `HTTPS_PROXY=${url}` }, { ...key, GRIST_URL: 'grist.example:8484' }]
+    ],
+    [
+      'HTTPS_PROXY',
+      'beside certificate checks that the client turned off',
+      () => [{ '.env': `HTTPS_PROXY=${url}` }, { ...unchecked, GRIST_URL: 'https://grist.example' }]
+    ],
+    [
+      'https_proxy',
+      'beside those and an address in capitals',
+      () => [{ '.env': `https_proxy=${url}` }, { ...unchecked, GRIST_URL: 'HTTPS://GRIST.EXAMPLE' }]
+    ],
+    [
+      'ALL_PROXY',
+      'beside certificate checks turned off in the way only Bun 1.3 takes',
+      () => [
+        { '.env': `ALL_PROXY=${url}` },
+        { ...key, GRIST_URL: 'https://grist.example', NODE_TLS_REJECT_UNAUTHORIZED: 'false' }
+      ]
+    ],
+    [
       'NODE_TLS_REJECT_UNAUTHORIZED',
       'alone',
       () => [{ '.env': 'NODE_TLS_REJECT_UNAUTHORIZED=0' }, { ...key, GRIST_URL: url }]
@@ -268,6 +292,11 @@ describe('a .env file in the launch folder', () => {
       () => [{ '.env': 'HTTPS_PROXY=http://127.0.0.1:1' }, { ...key, GRIST_URL: url }]
     ],
     [
+      'it sets only such a proxy, and the client turned certificate checks off',
+      'key-from-client',
+      () => [{ '.env': 'HTTPS_PROXY=http://127.0.0.1:1' }, { ...unchecked, GRIST_URL: url }]
+    ],
+    [
       'it is a folder, such as a Python environment',
       'key-from-client',
       () => {
@@ -314,6 +343,21 @@ describe('a .env file in the launch folder', () => {
     )
     expect(stderr).toContain('on stdio (https://grist.example)')
   }, 30_000)
+
+  test.each([
+    ['HTTPS_PROXY', 'on', '1'],
+    ['HTTP_PROXY', 'off', '0']
+  ])(
+    'that sets %s does not stop a client with certificate checks %s whose server is on https://',
+    async (proxy, _checks, NODE_TLS_REJECT_UNAUTHORIZED) => {
+      const stderr = await launch(
+        { '.env': `${proxy}=http://127.0.0.1:1` },
+        { ...key, GRIST_URL: 'https://127.0.0.1:1', NODE_TLS_REJECT_UNAUTHORIZED }
+      )
+      expect(stderr).toContain('on stdio (https://127.0.0.1:1)')
+    },
+    30_000
+  )
 
   test.skipIf(!('isStandaloneExecutable' in Bun))(
     'is nothing to the compiled server',

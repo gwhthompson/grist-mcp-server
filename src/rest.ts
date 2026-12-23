@@ -64,7 +64,8 @@ export async function rest<T>(
     if (isCancelled(env)) throw new Error(`${method} ${path} was cancelled by the client`)
     if ((err as Error).name === 'TimeoutError') {
       throw new Error(
-        `${method} ${path} timed out after ${REST_TIMEOUT_MS / 1000}s — the Grist instance is unresponsive`
+        `${method} ${path} timed out after ${REST_TIMEOUT_MS / 1000}s — the Grist instance is unresponsive`,
+        { cause: err }
       )
     }
     throw err

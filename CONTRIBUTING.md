@@ -14,7 +14,8 @@ bun run gate           # definition of done (below)
 
 Bun ≥ 1.3 is the only runtime: for development, for the tests, and for the
 product (`bunx grist-mcp-server`, or the `bun build --compile` binary inside the
-per-platform `.mcpb`). There is no Node lane.
+per-platform `.mcpb`). There is no Node lane. Building the macOS arm64 binary
+needs Bun 1.4.1 or newer: older versions write an invalid signature into it.
 
 ## Definition of done
 

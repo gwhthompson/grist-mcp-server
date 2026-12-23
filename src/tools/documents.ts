@@ -66,6 +66,12 @@ export async function createDocument(
           : `Workspace ${workspaceId} not found. Call grist_get_workspaces to list the workspaces you can create documents in.`
       )
     }
+    if (error instanceof Error && (error.cause as Error | undefined)?.name === 'TimeoutError') {
+      throw new Error(
+        `${error.message}. The document may still have been created: look for "${name}" with ` +
+          'grist_get_workspaces before you retry.'
+      )
+    }
     throw error
   }
 

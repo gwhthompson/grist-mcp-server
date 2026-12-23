@@ -1193,9 +1193,17 @@ function groupByRefs(
   index: number,
   widget: PageWidget,
   tableRef: number,
+  tables: MetaRow[],
   columns: MetaRow[]
 ): number[] | null {
   if (!widget.groupBy) return null
+  const summarised = declaredTable({ id: 0, tableRef }, tables, columns)
+  if (summarised.groupBy)
+    throw new Error(
+      `${opName}: widget ${index} groups ${widget.tableId}, which is itself a summary table. Grist removes a ` +
+        'summary table with the last widget that shows it, and a summary made from it goes too. Name its ' +
+        `source table instead, tableId:"${summarised.tableId}", and group by that table's own columns.`
+    )
   const own = columns.filter((c) => c.parentId === tableRef)
   return widget.groupBy.map((colId) => {
     const hit = own.find((c) => c.colId === colId)
@@ -1273,7 +1281,7 @@ async function createPage(
   // auto-create a stray raw table (live-verified gotcha).
   const mint = op.widgets.map((w, i) => {
     const ref = tableRef(w.tableId)
-    return { ref, groupBy: groupByRefs('create_page', i, w, ref, columns) }
+    return { ref, groupBy: groupByRefs('create_page', i, w, ref, tables, columns) }
   })
   const links = planLinks('create_page', op.widgets, tables, columns)
 
@@ -1460,7 +1468,7 @@ async function reconcileWidgets(
   const mint = diff.create.map(({ index }) => {
     const widget = op.widgets[index] as DeclaredWidget
     const ref = tableRef(widget.tableId)
-    const groupBy = groupByRefs('set_page', index, widget, ref, columns)
+    const groupBy = groupByRefs('set_page', index, widget, ref, tables, columns)
     return sectionAction(widget, op.viewRef, ref, groupBy)
   })
   if (op.layout) assertWidgetLayout('set_page', op.layout, op.widgets.length)

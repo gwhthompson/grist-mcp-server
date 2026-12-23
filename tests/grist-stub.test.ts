@@ -8,7 +8,7 @@
  * Docker Grist can be made to produce. No Docker.
  */
 
-import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
+import { afterAll, beforeAll, describe, expect, spyOn, test } from 'bun:test'
 import { Client, InMemoryTransport } from '@modelcontextprotocol/client'
 import { getEnv } from '../src/env.js'
 import { createServer } from '../src/index.js'
@@ -249,6 +249,17 @@ describe('tool-specific error paths', () => {
     const t = await text('grist_create_document', { name: 'x', workspaceId: 7 })
     expect(t).toContain('POST /workspaces/7/docs → 500')
     expect(t).toContain('The Grist server failed')
+  })
+
+  test('create_document that times out says the document may exist, and how to look for it', async () => {
+    const timeout = spyOn(AbortSignal, 'timeout').mockReturnValueOnce(
+      AbortSignal.abort(new DOMException('', 'TimeoutError'))
+    )
+    const t = await text('grist_create_document', { name: 'Budget', workspaceId: 7 })
+    timeout.mockRestore()
+    expect(t).toEndWith(
+      'The document may still have been created: look for "Budget" with grist_get_workspaces before you retry.'
+    )
   })
 
   test('sql lane: rows from a document it could not wait for come with a note that says so', async () => {

@@ -22,6 +22,7 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test'
 import { type GristEnv, getEnv } from '../src/env.js'
 import { rest } from '../src/rest.js'
+import { runApplySpec } from '../src/tools/apply-spec.js'
 import { getSchema } from '../src/tools/get-schema.js'
 import {
   type DeclaredWidget,
@@ -1174,6 +1175,26 @@ describe('summary, chart and custom widgets', () => {
       linkSrcSectionRef: refs[2],
       linkTargetColRef: await colRefOf(own, 'Owner')
     })
+  }, 60_000)
+
+  test('a summary of a summary is refused before any write, naming the source table', async () => {
+    const { viewRef } = await createPage({
+      name: 'ByStage',
+      widgets: [{ tableId: 'Deals' }, { tableId: 'Deals', groupBy: ['Stage'] }]
+    })
+    const before = [await tableIds(), await metaRows('_grist_Views_section')]
+    const widgets = [{ tableId: 'Deals_summary_Stage', groupBy: ['Stage'] }]
+    for (const op of [
+      { op: 'set_page', viewRef, widgets },
+      { op: 'create_page', name: 'x', widgets }
+    ] satisfies PagesOperation[]) {
+      const refusal =
+        /groups Deals_summary_Stage, which is itself a summary table.*tableId:"Deals", and group by that table's own columns/
+      expect((await failure(op)).message).toMatch(refusal)
+      const validated = await runApplySpec(env, { docId, mode: 'validate', operations: [op] })
+      expect(validated.validation?.structuralError).toMatch(refusal)
+    }
+    expect([await tableIds(), await metaRows('_grist_Views_section')]).toEqual(before)
   }, 60_000)
 
   test('an unknown groupBy column is refused before any write, naming the real columns', async () => {

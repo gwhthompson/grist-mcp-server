@@ -46,7 +46,7 @@ claude mcp add grist \
 }
 ```
 
-Without Bun, point `command` at the release binary for your platform instead (`grist-mcp-server-<version>-<os>-<arch>`, with `.exe` on Windows), with no `args`. Each release, and each `.mcpb`, carries `THIRD_PARTY_NOTICES` with the licences of the packages the binary bundles.
+Without Bun, point `command` at the release binary for your platform instead (`grist-mcp-server-<version>-<os>-<arch>`, with `.exe` on Windows), with no `args`. On macOS and Linux, make the downloaded file executable first with `chmod +x`. Each release, and each `.mcpb`, carries `THIRD_PARTY_NOTICES` with the licences of the packages the binary bundles.
 
 ### From source
 
@@ -133,7 +133,7 @@ The last page is a company list, a contact list filtered by the selected company
 - Every tool declares `outputSchema` and returns `structuredContent`, validated before it leaves the server, alongside the same JSON as text.
 - Tool annotations are truthful: the three read tools are `readOnlyHint`, `grist_apply_spec` is the one `destructiveHint`.
 - Read-only calls honour cancellation, and so does an apply, by rolling back; a validate, an undo and `grist_create_document` run to completion. Closed stdin, SIGINT and SIGTERM do the same to the calls in flight, and the process exits once they have ended. When the client did not receive the outcome of a write, stderr gets what is needed to recover: which operations committed, the rollback's outcome, the `undoToken` and the message, or the error.
-- A write has no timeout of its own: one that hangs on an unresponsive Grist holds the process open until a second SIGTERM or a SIGKILL. Either of those stops a write part-way, with no rollback.
+- An apply or an undo has no timeout of its own: one that hangs on an unresponsive Grist holds the process open until a second SIGTERM or a SIGKILL. Either of those stops a write part-way, with no rollback. `grist_create_document` times out after 30 seconds, but the document may exist: check with `grist_get_workspaces` before you retry.
 - Input errors come back as `isError` results that name the field and the rule, so the model can self-correct.
 
 ## Development
@@ -146,6 +146,8 @@ bun run build       # tsc → dist/, regenerates manifest/README tool tables
 bun run compile     # one local binary → build/grist-mcp-server
 bun run package     # binaries + .mcpb for all four platforms → release/
 ```
+
+Bun 1.3 is enough for all of this except building the macOS arm64 binary, which needs Bun 1.4.1 or newer: older versions write an invalid signature into it.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) and [COMPATIBILITY.md](COMPATIBILITY.md) for the wire-fact policy and the Grist versions tested.
 

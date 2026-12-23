@@ -32,8 +32,11 @@ const DOTENV_FILES = ['', '.development', '.production', '.test'].flatMap((mode)
 ])
 const CONNECTION_VARIABLE =
   /^(?:GRIST_(?:(?:BASE_)?URL|API_KEY)|NODE_TLS_REJECT_UNAUTHORIZED|BUN_CONFIG_VERBOSE_FETCH)$/i
-/** A proxy receives the key of an http:// server; of an https:// one it sees only the encrypted connection. */
-const PROXY = /^(?:HTTP|ALL)_PROXY$/i
+const HTTP_PROXY = /^(?:HTTP|ALL)_PROXY$/i
+/** Bun's fetch uses this one, unencrypted, for an address with no scheme too, such as "localhost:8484". */
+const HTTPS_PROXY = /^(?:HTTPS|ALL)_PROXY$/i
+/** With the checks off, a proxy can read what an https:// server is sent. Bun 1.3 takes "false" too. */
+const CERTIFICATE_CHECKS_OFF = /^(?:0|false)$/
 
 /**
  * Refuses an API key that may go where the client did not send it. The client's own values win over a
@@ -50,10 +53,15 @@ function refuseMixedSources(baseUrl: string) {
       return {} // missing, or as unreadable to Bun as it is here
     }
   })
+  const scheme = URL.parse(`${baseUrl}/api`)?.protocol
+  const proxy = scheme === 'http:' ? HTTP_PROXY : HTTPS_PROXY
+  const proxyCanReadKey =
+    scheme !== 'https:' ||
+    CERTIFICATE_CHECKS_OFF.test(process.env.NODE_TLS_REJECT_UNAUTHORIZED ?? '')
   const inUse = Object.entries(process.env).filter(
     ([name, value]) =>
       value &&
-      (CONNECTION_VARIABLE.test(name) || (PROXY.test(name) && !baseUrl.startsWith('https:'))) &&
+      (CONNECTION_VARIABLE.test(name) || (proxyCanReadKey && proxy.test(name))) &&
       !(name === 'GRIST_BASE_URL' && process.env.GRIST_URL)
   )
   const sources = inUse.map(([name, value]) => {
@@ -68,7 +76,7 @@ function refuseMixedSources(baseUrl: string) {
     `a .env file in ${process.cwd()} sets ${inFile.map(([name]) => name).join(' and ')}, and this ` +
       'connection may mix its settings with those of your MCP client, so the API key could be sent or ' +
       "shown where it should not be. Set BUN_OPTIONS=--env-file=/dev/null in this server's environment in " +
-      'your MCP client to leave the file unread, and set GRIST_API_KEY and GRIST_URL there too.'
+      'your MCP client to leave the file unread, and set GRIST_API_KEY, GRIST_URL and any proxy you need there too.'
   )
 }
 

@@ -1,0 +1,10 @@
+grist-mcp-server
+Copyright 2025-2026 George Thompson
+
+This product contains code derived from grist-core, developed by Grist Labs Inc.
+(https://github.com/gristlabs/grist-core), licensed under the Apache License,
+Version 2.0. See LICENSE for the full license text.
+
+The column-type mapping in src/tools/get-schema.ts is ported from grist-core's
+`formula_prompt.column_type`; the upsert match semantics in
+src/tools/apply-spec.ts are derived from grist-core's `TableOperationsImpl`.

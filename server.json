@@ -1,8 +1,10 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.gwhthompson/grist-mcp-server",
-  "description": "11 tools for managing Grist documents with AI",
-  "version": "2.0.38",
+  "title": "Grist",
+  "description": "5 tools for managing Grist documents with AI. Runs on Bun >= 1.3 (bunx); .mcpb needs no runtime.",
+  "version": "3.1.0",
+  "websiteUrl": "https://github.com/gwhthompson/grist-mcp-server",
   "repository": {
     "url": "https://github.com/gwhthompson/grist-mcp-server",
     "source": "github"
@@ -11,26 +13,36 @@
     {
       "registryType": "npm",
       "identifier": "grist-mcp-server",
-      "version": "2.0.38",
+      "version": "3.1.0",
+      "runtimeHint": "bunx",
       "transport": {
         "type": "stdio"
       },
       "environmentVariables": [
         {
           "name": "GRIST_API_KEY",
-          "description": "Your Grist API key",
+          "description": "Your Grist API key (Profile Settings → API)",
           "format": "string",
           "isRequired": true,
           "isSecret": true
         },
         {
-          "name": "GRIST_BASE_URL",
-          "description": "Base URL for Grist instance (default: https://docs.getgrist.com)",
+          "name": "GRIST_URL",
+          "description": "Grist server origin (default: https://docs.getgrist.com; self-hosted: your URL, with the org subdomain on multi-org hosts)",
           "format": "string",
           "isRequired": false,
           "isSecret": false,
           "default": "https://docs.getgrist.com"
         }
+      ]
+    }
+  ],
+  "icons": [
+    {
+      "src": "https://raw.githubusercontent.com/gwhthompson/grist-mcp-server/v3.1.0/icon.png",
+      "mimeType": "image/png",
+      "sizes": [
+        "512x512"
       ]
     }
   ]

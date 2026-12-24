@@ -10,6 +10,8 @@ on:
   workflow_dispatch:
 
 env:
+  # Bun before 1.4.1 writes an invalid signature into the macOS arm64 binary, which macOS 27 can kill.
+  BUN_VERSION: '1.4.3'
   NODE_VERSION: '20.x'
 
 jobs:
@@ -46,6 +48,17 @@ jobs:
 
           echo "✅ Version sync check passed: $PACKAGE_VERSION"
 
+      - name: Check tag matches package version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          TAG_VERSION="${GITHUB_REF#refs/tags/v}"
+          PACKAGE_VERSION=$(node -p "require('./package.json').version")
+          if [ "$TAG_VERSION" != "$PACKAGE_VERSION" ]; then
+            echo "::error::Tag v$TAG_VERSION does not match package.json $PACKAGE_VERSION"
+            exit 1
+          fi
+          echo "✅ Tag v$TAG_VERSION matches package.json"
+
   # ========================================
   # Security Scanning
   # ========================================
@@ -64,10 +77,11 @@ jobs:
         uses: actions/setup-node@v6
         with:
           node-version: ${{ env.NODE_VERSION }}
-          cache: 'npm'
 
-      - name: Install dependencies
-        run: npm ci
+      # bun.lock is the only lockfile in this repo; npm audit needs a package-lock,
+      # so generate one in place (no node_modules install) just for the scan.
+      - name: Generate lockfile for audit
+        run: npm install --package-lock-only --ignore-scripts
 
       - name: Run npm audit
         run: |
@@ -121,23 +135,40 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v6
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v6
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          node-version: ${{ env.NODE_VERSION }}
-          cache: 'npm'
+          bun-version: ${{ env.BUN_VERSION }}
 
       - name: Install dependencies
-        run: npm ci
+        run: bun install --frozen-lockfile
 
       - name: Run Biome linting
-        run: npm run lint
+        run: bun run lint
 
-      - name: Run TypeScript type checking
-        run: npx tsc --noEmit
+      - name: Run strict-mode schema lint
+        run: bun run lint:strict-mode
+
+      - name: Run /apply chokepoint lint (single gated write path, FM3)
+        run: bun run lint:apply
+
+      - name: Run TypeScript type checking (src)
+        run: bunx tsc --noEmit
+
+      - name: Run TypeScript type checking (tests)
+        run: bunx tsc -p tests --noEmit
 
       - name: Build project
-        run: npm run build
+        run: bun run build
+
+      - name: Check generated artifacts are up to date
+        run: |
+          if ! git diff --exit-code -- manifest.json README.md server.json package.json; then
+            echo "::error::Generated artifacts are stale. Run 'bun run build' and commit the result."
+            echo "Tool count + tools table are generated from the tool files by scripts/generate.mjs."
+            exit 1
+          fi
+          echo "Generated artifacts are in sync with the tool metadata"
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
@@ -147,10 +178,10 @@ jobs:
           retention-days: 7
 
   # ========================================
-  # Unit Tests (Fast, No Docker)
+  # Test Suite (bun test + Docker via tests/preload.ts)
   # ========================================
-  test-unit:
-    name: Unit Tests
+  test:
+    name: Tests (Bun)
     runs-on: ubuntu-latest
     needs: lint-and-typecheck
     permissions:
@@ -160,17 +191,16 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v6
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v6
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          node-version: ${{ env.NODE_VERSION }}
-          cache: 'npm'
+          bun-version: ${{ env.BUN_VERSION }}
 
       - name: Install dependencies
-        run: npm ci
+        run: bun install --frozen-lockfile
 
-      - name: Run unit tests with coverage
-        run: npm run test:unit -- --coverage
+      - name: Run test suite with coverage
+        run: bun test tests --timeout 30000 --coverage --coverage-reporter=lcov
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v5
@@ -179,12 +209,12 @@ jobs:
           fail_ci_if_error: false
 
   # ========================================
-  # Integration Tests (Docker via Vitest globalSetup)
+  # Package: one self-contained binary + .mcpb per platform (bun cross-compiles)
   # ========================================
-  test-integration:
-    name: Integration Tests
+  package:
+    name: Package (binaries + MCPB)
     runs-on: ubuntu-latest
-    needs: lint-and-typecheck
+    needs: [test]
     permissions:
       contents: read
 
@@ -192,61 +222,42 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v6
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v6
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          node-version: ${{ env.NODE_VERSION }}
-          cache: 'npm'
+          bun-version: ${{ env.BUN_VERSION }}
 
       - name: Install dependencies
-        run: npm ci
+        run: bun install --frozen-lockfile
 
-      - name: Run integration tests
-        run: npm run test:integration
+      - name: Validate the MCPB manifest
+        run: bun run pack:validate
 
-  # ========================================
-  # Bundle and Package (MCPB)
-  # ========================================
-  bundle-and-package:
-    name: Bundle & Package
-    runs-on: ubuntu-latest
-    needs: [test-unit, test-integration]
-    permissions:
-      contents: read
+      - name: Build binaries and bundles for every platform
+        run: bun run package
 
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v6
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v6
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-          cache: 'npm'
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Create bundle (Vite tree-shaking + MCPB)
-        run: npm run bundle
-
-      - name: Verify bundle was created
+      - name: Verify the release set
         run: |
-          if [ ! -f grist-mcp-server.mcpb ]; then
-            echo "❌ ERROR: MCPB bundle was not created!"
-            exit 1
-          fi
+          ls -lh release/
+          for suffix in darwin-arm64 darwin-x64 linux-x64 windows-x64; do
+            ls release/grist-mcp-server-*-"$suffix".mcpb > /dev/null
+          done
+          ls release/grist-mcp-server-*-windows-x64.exe > /dev/null
+          echo "✅ 4 binaries + 4 MCPB bundles"
 
-          BUNDLE_SIZE=$(du -h grist-mcp-server.mcpb | cut -f1)
-          echo "✅ MCPB bundle created successfully"
-          echo "📦 Bundle size: $BUNDLE_SIZE (tree-shaken with Vite)"
-          ls -lh grist-mcp-server.mcpb
+      - name: Smoke the Linux binary over stdio (initialize round-trip)
+        run: |
+          BIN=$(ls release/grist-mcp-server-*-linux-x64)
+          REQ='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"ci","version":"0"}}}'
+          OUT=$(printf '%s\n' "$REQ" | GRIST_URL=http://127.0.0.1:1 GRIST_API_KEY=ci "$BIN" 2>/dev/null)
+          echo "$OUT" | grep -q '"serverInfo":{"name":"grist-mcp-server"' || { echo "::error::binary did not answer initialize"; echo "$OUT"; exit 1; }
+          echo "✅ compiled binary answers initialize"
 
-      - name: Upload MCPB bundle
+      - name: Upload release artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: mcpb-bundle
-          path: grist-mcp-server.mcpb
+          name: release
+          path: release/
           retention-days: 30
 
   # ========================================
@@ -255,7 +266,7 @@ jobs:
   quality-gates:
     name: Quality Gates
     runs-on: ubuntu-latest
-    needs: [test-unit, test-integration, bundle-and-package]
+    needs: [test, package]
     permissions:
       contents: read
 
@@ -263,10 +274,11 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v6
 
-      - name: Download MCPB bundle
+      - name: Download release artifacts
         uses: actions/download-artifact@v5
         with:
-          name: mcpb-bundle
+          name: release
+          path: release
 
       - name: Extract version info
         run: |
@@ -281,22 +293,20 @@ jobs:
           echo ""
           echo "### Build Information"
           echo "- **Version:** ${{ steps.version.outputs.version }}"
-          echo "- **Node Version:** ${{ env.NODE_VERSION }}"
+          echo "- **Bun Version:** ${{ env.BUN_VERSION }}"
           echo "- **Commit:** ${{ github.sha }}"
           echo "- **Branch:** ${{ github.ref_name }}"
           echo ""
           echo "### Completed Checks"
           echo "- ✅ Version synchronization (package.json ↔ manifest.json)"
-          echo "- ✅ Security vulnerability scanning (npm audit)"
           echo "- ✅ Biome linting and formatting"
           echo "- ✅ TypeScript type checking"
           echo "- ✅ Build compilation"
-          echo "- ✅ Unit tests"
-          echo "- ✅ Integration tests (Docker)"
-          echo "- ✅ MCPB bundle generation"
+          echo "- ✅ Test suite (bun test, Docker-backed)"
+          echo "- ✅ Binaries + MCPB bundles for darwin-arm64, darwin-x64, linux-x64, windows-x64"
           echo ""
           echo "### Artifacts"
-          echo "- 📦 MCPB Bundle: \`grist-mcp-server.mcpb\`"
+          echo "- 📦 release/ (binaries + .mcpb per platform)"
           echo "- 📁 Build Output: \`dist/\`"
           echo ""
           echo "**Ready for deployment!** 🚀"
@@ -307,19 +317,20 @@ jobs:
   release:
     name: Create GitHub Release
     runs-on: ubuntu-latest
-    needs: [quality-gates]
+    needs: [quality-gates, npm-publish]
     if: startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: write
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
-      - name: Download MCPB bundle
+      - name: Download release artifacts
         uses: actions/download-artifact@v5
         with:
-          name: mcpb-bundle
+          name: release
+          path: release
 
       - name: Extract version from tag
         run: |
@@ -333,8 +344,13 @@ jobs:
           VERSION="${{ steps.version.outputs.version }}"
 
           if [ -f CHANGELOG.md ]; then
-            # Extract changelog section for this version
-            awk "/## \[$VERSION\]/,/## \[/" CHANGELOG.md | grep -v "^## \[" | tail -n +1 > release-notes.md
+            # Extract this version's section: from its "## [x.y.z]" heading to the next "## [" heading.
+            # (A one-line awk range would end on the very line it started on, producing no notes.)
+            awk -v ver="$VERSION" '
+              $0 ~ "^## \\[" ver "\\]" { found=1; next }
+              found && /^## \[/ { exit }
+              found { print }
+            ' CHANGELOG.md > release-notes.md
 
             if [ -s release-notes.md ]; then
               echo "✅ Extracted changelog for version $VERSION"
@@ -349,12 +365,12 @@ jobs:
           fi
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
           name: v${{ steps.version.outputs.version }}
           body_path: release-notes.md
           files: |
-            grist-mcp-server.mcpb
+            release/*
           draft: false
           prerelease: false
           token: ${{ secrets.GITHUB_TOKEN }}
@@ -365,7 +381,7 @@ jobs:
           echo ""
           echo "- **Version:** v${{ steps.version.outputs.version }}"
           echo "- **Tag:** ${{ github.ref_name }}"
-          echo "- **Bundle:** grist-mcp-server.mcpb"
+          echo "- **Assets:** one binary + one .mcpb per platform (see release/)"
           echo ""
           echo "🔗 View release: ${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ github.ref_name }}"
 
@@ -382,16 +398,20 @@ jobs:
       id-token: write
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
-          node-version: ${{ env.NODE_VERSION }}
+          node-version: '24'
           registry-url: 'https://registry.npmjs.org'
 
-      - run: npm install -g npm@latest
-      - run: npm ci
-      - run: npm run build
+      # The build's prebuild/postbuild hooks run under bun; npm publishes.
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - run: bun install --frozen-lockfile
+      - run: bun run build
       - run: npm publish --provenance --access public
 
   # ========================================
@@ -408,13 +428,19 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
       - name: Download mcp-publisher
         run: |
           set -euo pipefail
-          curl -fSL "https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_linux_amd64.tar.gz" -o mcp-publisher.tar.gz
+          # Pinned and checked: this binary runs with the job's OIDC identity. To move the pin, take
+          # the version and the asset's sha256 digest from the registry's release page together.
+          curl -fSL "https://github.com/modelcontextprotocol/registry/releases/download/v1.8.41/mcp-publisher_linux_amd64.tar.gz" -o mcp-publisher.tar.gz
+          echo "19c312e8ca959461cdcd66dd64439a0cbfba0ba0ad546faf9ab2b69d66955821  mcp-publisher.tar.gz" | sha256sum -c -
           tar xzf mcp-publisher.tar.gz mcp-publisher
+
+      - name: Wait for the npm versions in server.json
+        run: ./mcp-publisher wait-for-npm
 
       - name: Authenticate with OIDC
         run: ./mcp-publisher login github-oidc

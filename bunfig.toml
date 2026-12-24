@@ -1,0 +1,12 @@
+# Bun test harness. The preload provides the Docker Grist lifecycle:
+# lazy ensureGrist() + run-scoped teardown.
+[test]
+preload = ["./tests/preload.ts"]
+# Coverage measures product src only. Thresholds are a ratchet just under the
+# current figure — raise them as coverage grows, never lower them.
+coverageSkipTestFiles = true
+# The harness (scripts/, tests/) is not product code, and src/bin.ts is the process
+# shell that only runs in a spawned child — covered by tests/stdio-boot.test.ts, but
+# invisible to in-process coverage.
+coveragePathIgnorePatterns = ["scripts/**", "tests/**", "src/bin.ts"]
+coverageThreshold = { line = 0.95, function = 0.95 }

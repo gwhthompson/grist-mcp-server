@@ -5,35 +5,37 @@
  * Provides a clean class-based API with proper cleanup handling.
  */
 
-import { execFile, execFileSync, type ExecFileException } from 'node:child_process'
+import { execFile, execFileSync } from 'node:child_process'
 import { promisify } from 'node:util'
 
 const execFileAsync = promisify(execFile)
 
 // Single boot key for all environments (dev + test)
-export const BOOT_KEY = 'grist_mcp_boot_key'
+const BOOT_KEY = 'grist_mcp_boot_key'
 
-// Docker image
-export const GRIST_IMAGE = 'gristlabs/grist:latest'
+// The gate's reproducible baseline. Drift is caught by the weekly full-suite run on :latest
+// (grist-compatibility.yml); bump only when that run fails or a newer Grist feature is needed.
+const GRIST_IMAGE = 'gristlabs/grist:1.7.20'
 
 // Container port inside Docker
 const CONTAINER_PORT = 8484
 
-export interface ContainerStatus {
+interface ContainerStatus {
   running: boolean
   port?: string
   url?: string
 }
 
-export interface ContainerInfo {
+interface ContainerInfo {
   url: string
   port: string
   apiKey: string
 }
 
-export interface GristContainerConfig {
+interface GristContainerConfig {
   name: string
   webhookDomains?: string[]
+  singleOrg?: boolean
 }
 
 /**
@@ -42,11 +44,13 @@ export interface GristContainerConfig {
 export class GristContainer {
   readonly name: string
   private readonly webhookDomains: string[]
+  private readonly singleOrg: boolean
   private started = false
 
   constructor(config: GristContainerConfig) {
     this.name = config.name
     this.webhookDomains = config.webhookDomains ?? ['webhook.site', 'example.com']
+    this.singleOrg = config.singleOrg ?? true
   }
 
   /**
@@ -199,26 +203,32 @@ export class GristContainer {
 
     // Start with ephemeral port (Docker assigns available port)
     console.log('Starting Grist container with ephemeral port...')
+    this.started = true
     await execFileAsync('docker', [
       'run',
       '-d',
       '--name',
       this.name,
       '-p',
-      `0:${CONTAINER_PORT}`,
+      `127.0.0.1:0:${CONTAINER_PORT}`,
       '-e',
       `GRIST_BOOT_KEY=${BOOT_KEY}`,
+      // grist-core ≥1.7.14 seeds GRIST_IN_SERVICE=false into install prefs on a fresh
+      // install with a boot key, gating all non-admin API calls behind /boot setup with
+      // 503 "Grist is not yet configured" (FlexServer.addSetupGate). Internal home→doc
+      // worker calls (e.g. doc deletion) carry no admin identity, so they get gated too.
+      // The env var takes priority over the DB pref and marks the install in service.
+      '-e',
+      'GRIST_IN_SERVICE=true',
       '-e',
       'GRIST_FORCE_LOGIN=true',
       '-e',
       'GRIST_DEFAULT_EMAIL=test@example.com',
-      '-e',
-      'GRIST_SINGLE_ORG=example',
+      ...(this.singleOrg ? ['-e', 'GRIST_SINGLE_ORG=example'] : []),
       '-e',
       `ALLOWED_WEBHOOK_DOMAINS=${this.webhookDomains.join(',')}`,
       GRIST_IMAGE
     ])
-    this.started = true
 
     // Get assigned port via docker inspect
     const { stdout } = await execFileAsync('docker', [
@@ -276,10 +286,14 @@ export class GristContainer {
   }
 
   /**
-   * Register SIGINT/SIGTERM handlers for cleanup.
+   * Register SIGINT/SIGTERM handlers that clean up, then exit.
    */
   registerCleanupHandlers(): void {
-    const cleanup = () => this.cleanupSync()
+    const cleanup = () => {
+      this.cleanupSync()
+      // Deferred so that every other container's handler runs first.
+      setImmediate(() => process.exit(1))
+    }
     process.on('SIGINT', cleanup)
     process.on('SIGTERM', cleanup)
   }

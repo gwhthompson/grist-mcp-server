@@ -12,7 +12,7 @@ on:
         default: 'latest'
 
 env:
-  NODE_VERSION: '20.x'
+  BUN_VERSION: '1.3.x'
 
 jobs:
   compatibility-test:
@@ -26,19 +26,25 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v6
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v6
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          node-version: ${{ env.NODE_VERSION }}
-          cache: 'npm'
+          bun-version: ${{ env.BUN_VERSION }}
 
       - name: Install dependencies
-        run: npm ci
+        run: bun install --frozen-lockfile
 
       - name: Get Grist version to test
         id: grist-version
+        env:
+          REQUESTED: ${{ github.event.inputs.grist_version || 'latest' }}
         run: |
-          VERSION="${{ github.event.inputs.grist_version || 'latest' }}"
+          # Later steps paste this output into shell and script text, so only a plain image tag passes.
+          if [[ ! "$REQUESTED" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+            echo "The Grist image tag may hold only letters, digits, dots, hyphens and underscores." >&2
+            exit 1
+          fi
+          VERSION="$REQUESTED"
           echo "version=$VERSION" >> $GITHUB_OUTPUT
           echo "Testing against gristlabs/grist:$VERSION"
 
@@ -50,24 +56,29 @@ jobs:
         run: |
           # Run container briefly to get version info
           VERSION=$(docker run --rm gristlabs/grist:${{ steps.grist-version.outputs.version }} \
-            node -e "console.log(require('/grist/core/package.json').version)" 2>/dev/null || echo "unknown")
+            node -e "console.log(require('/grist/package.json').version)" 2>/dev/null || echo "unknown")
+          # The image wrote this text and later steps paste it into shell and script text.
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$ ]]; then
+            VERSION="unknown"
+          fi
           echo "actual=$VERSION" >> $GITHUB_OUTPUT
           echo "Actual Grist version: $VERSION"
 
       - name: Start Grist container
         run: |
-          docker run -d --name grist-compat-test -p 8989:8484 \
+          docker run -d --name grist-compat-test -p 127.0.0.1:8989:8484 \
             -e GRIST_BOOT_KEY=test_boot_key \
             -e GRIST_FORCE_LOGIN=true \
             -e GRIST_DEFAULT_EMAIL=test@example.com \
             -e GRIST_SINGLE_ORG=example \
+            -e GRIST_IN_SERVICE=true \
             gristlabs/grist:${{ steps.grist-version.outputs.version }}
 
       - name: Wait for Grist to be ready
         run: |
           echo "Waiting for Grist to start..."
           for i in {1..60}; do
-            if curl -sf http://localhost:8989/api/profile -H "x-boot-key: test_boot_key" > /dev/null 2>&1; then
+            if curl -sf "http://localhost:8989/status?ready=1" > /dev/null; then
               echo "Grist is ready!"
               break
             fi
@@ -78,20 +89,24 @@ jobs:
       - name: Get API key
         id: api-key
         run: |
-          API_KEY=$(curl -sf http://localhost:8989/api/profile/apiKey -H "x-boot-key: test_boot_key" | tr -d '"')
+          API_KEY=$(curl -sf -X POST http://localhost:8989/api/profile/apiKey -H "x-boot-key: test_boot_key" | tr -d '"')
           echo "::add-mask::$API_KEY"
           echo "key=$API_KEY" >> $GITHUB_OUTPUT
 
       - name: Build project
-        run: npm run build
+        run: bun run build
 
       - name: Run tests
         id: tests
         env:
           GRIST_API_KEY: ${{ steps.api-key.outputs.key }}
-          GRIST_BASE_URL: http://localhost:8989
+          # tests/preload.ts treats a preset GRIST_URL as an external instance:
+          # no Docker management, no teardown — exactly right for this container.
+          GRIST_URL: http://localhost:8989
+        # Named, bash runs with -o pipefail, so a test failure is not hidden by tee's exit code.
+        shell: bash
         run: |
-          npm test 2>&1 | tee test-output.txt
+          bun test tests --timeout 30000 2>&1 | tee test-output.txt
           echo "result=success" >> $GITHUB_OUTPUT
         continue-on-error: true
 
@@ -110,6 +125,11 @@ jobs:
           GRIST_VERSION="${{ steps.actual-version.outputs.actual }}"
           DATE=$(date -u +"%Y-%m-%d")
 
+          if [ "$GRIST_VERSION" = "unknown" ]; then
+            echo "Could not read the Grist version from the image; not recording a row."
+            exit 0
+          fi
+
           if [ ! -f COMPATIBILITY.md ]; then
             cat > COMPATIBILITY.md << 'EOF'
           # Grist Compatibility
@@ -123,9 +143,15 @@ jobs:
           EOF
           fi
 
-          # Add new row (avoid duplicates)
-          if ! grep -q "$GRIST_VERSION" COMPATIBILITY.md; then
-            echo "| $GRIST_VERSION | $DATE | ✅ Passed |" >> COMPATIBILITY.md
+          # Insert the row at the top of the Tested Versions table (newest first) rather than
+          # at the end of the file, and match a table row — not any mention of the version in
+          # prose — when checking for duplicates. The status says what this run proves: the
+          # full suite passed on an unpinned image; nothing was hand-probed.
+          if grep -q "^| $GRIST_VERSION |" COMPATIBILITY.md; then
+            echo "Grist $GRIST_VERSION is already in the table."
+          else
+            ROW="| $GRIST_VERSION | $DATE | ✅ Passed (full suite against gristlabs/grist:${{ steps.grist-version.outputs.version }}, not hand-probed) |"
+            sed -i "/^|---------------|-----------|--------|$/a $ROW" COMPATIBILITY.md
             git config --local user.email "github-actions[bot]@users.noreply.github.com"
             git config --local user.name "github-actions[bot]"
             git add COMPATIBILITY.md

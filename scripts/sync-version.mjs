@@ -34,23 +34,5 @@ if (existsSync(serverJsonPath)) {
   }
 }
 
-// Check worker.ts version matches package.json
-// Note: Workers can't do dynamic imports, so version is hardcoded. Validate it here.
-const workerPath = './src/worker.ts'
-if (existsSync(workerPath)) {
-  const workerContent = readFileSync(workerPath, 'utf8')
-  // Match version specifically within createGristMcpServer call to avoid false positives
-  const versionMatch = workerContent.match(/createGristMcpServer\(\{[\s\S]*?version:\s*['"]([^'"]+)['"]/)
-  if (versionMatch) {
-    const workerVersion = versionMatch[1]
-    if (workerVersion !== pkg.version) {
-      console.error(`✗ worker.ts version (${workerVersion}) does not match package.json (${pkg.version})`)
-      console.error('  Update the version in src/worker.ts to match package.json')
-      process.exit(1)
-    }
-    console.log(`✓ worker.ts version in sync: ${pkg.version}`)
-  }
-}
-
 // Note: Tool count validation happens in generate.mjs which has access to ALL_TOOLS
 // The manifest is auto-generated from ALL_TOOLS, so count should always match

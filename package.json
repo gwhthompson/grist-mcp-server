@@ -1,42 +1,48 @@
 {
   "name": "grist-mcp-server",
-  "version": "2.0.38",
+  "version": "3.1.0",
   "mcpName": "io.github.gwhthompson/grist-mcp-server",
-  "description": "11 tools for managing Grist documents with AI",
+  "description": "5 tools for managing Grist documents with AI",
+  "license": "Apache-2.0",
   "repository": {
     "type": "git",
     "url": "https://github.com/gwhthompson/grist-mcp-server.git"
   },
+  "homepage": "https://github.com/gwhthompson/grist-mcp-server",
   "type": "module",
   "main": "dist/index.js",
   "bin": {
-    "grist-mcp-server": "dist/index.js"
+    "grist-mcp-server": "dist/bin.js"
   },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    "NOTICE",
+    "CHANGELOG.md"
+  ],
   "scripts": {
-    "prebuild": "node scripts/sync-version.mjs",
+    "prebuild": "bun scripts/sync-version.mjs",
     "build": "tsc",
-    "postbuild": "node scripts/generate.mjs",
-    "clean": "rm -rf dist",
-    "start": "node dist/index.js",
-    "dev": "tsx watch src/index.ts",
-    "grist": "tsx scripts/docker-grist.ts",
-    "test": "vitest run",
-    "test:unit": "vitest run --project unit",
-    "test:integration": "vitest run --project integration",
-    "test:protocol": "vitest run --project protocol",
-    "test:scenarios": "vitest run --project scenarios",
-    "test:watch": "vitest",
+    "postbuild": "bun scripts/generate.mjs",
+    "clean": "rm -rf dist build release tsconfig.tsbuildinfo",
+    "prepack": "bun run clean && bun run build",
+    "start": "bun dist/bin.js",
+    "dev": "bun --watch src/bin.ts",
+    "compile": "bun build --compile --minify --no-compile-autoload-dotenv --no-compile-autoload-bunfig src/bin.ts --outfile build/grist-mcp-server",
+    "package": "bun scripts/package.ts",
+    "pack:validate": "bunx mcpb validate manifest.json",
+    "grist": "bun scripts/docker-grist.ts",
+    "test": "bun test tests --timeout 30000",
+    "test:watch": "bun test tests --timeout 30000 --watch",
+    "test:coverage": "bun test tests --timeout 30000 --coverage",
+    "gate": "bun run lint && bunx tsc --noEmit && bunx tsc -p tests --noEmit && bun run lint:strict-mode && bun run lint:apply && bun test tests --timeout 30000",
     "check": "biome check --write .",
     "ci": "biome ci .",
     "lint": "biome check .",
-    "pack": "npx @anthropic-ai/mcpb@2.0.1 pack",
-    "pack:validate": "npx @anthropic-ai/mcpb@2.0.1 validate .",
-    "bundle:vite": "vite build",
-    "bundle": "npm run build && npm run bundle:vite && npm run pack",
-    "prepare": "husky || true",
-    "worker:dev": "wrangler dev",
-    "worker:deploy": "wrangler deploy",
-    "worker:types": "wrangler types"
+    "lint:strict-mode": "bun scripts/lint-strict-mode-schemas.ts",
+    "lint:apply": "bash scripts/check-apply-chokepoint.sh",
+    "prepare": "husky || true"
   },
   "keywords": [
     "mcp",
@@ -48,26 +54,19 @@
     "llm"
   ],
   "engines": {
-    "node": ">=18"
+    "bun": ">=1.3"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.25.2",
-    "axios": "^1.13.2",
-    "zod": "^4.0"
+    "@modelcontextprotocol/server": "2.5.0",
+    "zod": "^4.6.6"
   },
   "devDependencies": {
+    "@anthropic-ai/mcpb": "2.1.2",
     "@biomejs/biome": "^2.3.10",
-    "@cloudflare/workers-types": "^4.20251225.0",
+    "@modelcontextprotocol/client": "2.5.0",
     "@types/node": "^25.0.3",
-    "@vitest/coverage-v8": "^4.0.16",
-    "@vitest/ui": "^4.0.15",
-    "agents": "^0.3.0",
-    "dotenv-cli": "^11.0.0",
+    "bun-types": "^1.3.14",
     "husky": "^9.1.7",
-    "tsx": "^4.21.0",
-    "typescript": "^5.7.2",
-    "vite": "^7.3.0",
-    "vitest": "^4.0.15",
-    "wrangler": "^4.0.0"
+    "typescript": "^5.7.2"
   }
 }

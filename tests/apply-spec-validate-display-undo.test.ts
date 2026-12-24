@@ -13,7 +13,7 @@
  */
 
 import { afterAll, beforeAll, describe, expect, spyOn, test } from 'bun:test'
-import type { DocSchema } from '../src/compile.js'
+import type { ColumnInfo, DocSchema } from '../src/compile.js'
 import { type GristEnv, getEnv } from '../src/env.js'
 import { rest } from '../src/rest.js'
 import { type ApplySpecParams, OnDemandUndo, runApplySpec } from '../src/tools/apply-spec.js'
@@ -832,6 +832,34 @@ describe('a spec that an undo may not take back in an on-demand table', () => {
       )
     )
 
+  /** The cells of T as SQLite holds them, because a read can show two of its values alike. */
+  async function stored(docId: string) {
+    const cells = (await colIdsOf(docId, 'T')).map(
+      (colId) => `typeof("${colId}") || ' ' || quote("${colId}") AS "${colId}"`
+    )
+    return await sql<Record<string, string>>(docId, `SELECT ${cells.join()} FROM T ORDER BY id`)
+  }
+
+  /** A document with an on-demand table T of an Int column N, which holds 1 and 2, and the columns and cells given. */
+  async function onDemandCells(
+    columns: Array<{ id: string; fields: Record<string, unknown> }>,
+    cells: Record<string, unknown[]>
+  ) {
+    const own = await createTestDoc(env, wsId, 'DocOnDemandCells')
+    await createTable(env, own, 'T', [...intColumns('N'), ...columns])
+    await addRecords(env, own, 'T', [{ N: 1 }, { N: 2 }])
+    await rest(env, 'POST', `/docs/${own}/apply`, [
+      ['ApplyDocActions', [['BulkUpdateRecord', 'T', [1, 2], cells]]],
+      ['UpdateRecord', '_grist_Tables', 2, { onDemand: true }]
+    ])
+    await rest(env, 'POST', `/docs/${own}/force-reload`)
+    return own
+  }
+
+  /** SQLite stores every cell of a row again when anyone writes one of them, by the types the columns then have. */
+  const someoneWrites = (docId: string) =>
+    rest(env, 'POST', `/docs/${docId}/apply`, [['BulkUpdateRecord', 'T', [1, 2], { N: [1, 2] }]])
+
   test.each<[string, 'inexact' | 'refused', SpecOperations]>([
     [
       'one row changed by two calls',
@@ -847,6 +875,11 @@ describe('a spec that an undo may not take back in an on-demand table', () => {
       'a row added by one call and deleted by a later one',
       'inexact',
       [add, { op: 'delete_where', ...T, where: { id: 4 } }]
+    ],
+    [
+      'a row changed by one call and deleted by a later one',
+      'inexact',
+      [update(1, { K: 'a' }), { op: 'delete_where', ...T, where: { id: 1 } }]
     ],
     ['a new row that takes the id of a deleted one', 'refused', [remove(3), logged, add]],
     ['a column removed', 'inexact', [{ op: 'remove_column', ...T, colId: 'K' }]],
@@ -874,7 +907,22 @@ describe('a spec that an undo may not take back in an on-demand table', () => {
       'refused',
       [renameColumn, update(1, { Kept: 'a' })]
     ],
+    [
+      'a column added, then filled in a row that the spec added',
+      'refused',
+      [addColumn, add, updateWhere(4, { Extra: 'a' })]
+    ],
     ['a column renamed, then a row deleted', 'refused', [renameColumn, remove(1)]],
+    [
+      'two columns that swap names, then one changed: the undo writes into the other',
+      'inexact',
+      [
+        renameColumn,
+        { ...renameColumn, colId: 'N', newColId: 'K' },
+        { ...renameColumn, colId: 'Kept', newColId: 'N' },
+        update(1, { N: 'a' })
+      ]
+    ],
     ['a table renamed, then a row added', 'refused', [renameTable, { ...add, tableId: 'Renamed' }]],
     [
       'a table renamed, then a row changed',
@@ -954,7 +1002,7 @@ describe('a spec that an undo may not take back in an on-demand table', () => {
 
   test('a spec that the undo takes back exactly carries no warning', async () => {
     const own = await onDemandDoc()
-    const before = await rows(own)
+    const before = [await rows(own), await stored(own)]
     const exact: SpecOperations[] = [
       [add, update(1, { K: 'a' }), remove(2)],
       [updateWhere(1, { K: 'a' }), logged, updateWhere(2, { K: 'b' })],
@@ -962,7 +1010,11 @@ describe('a spec that an undo may not take back in an on-demand table', () => {
       [renameColumn],
       [renameTable],
       [{ ...toInt, changes: { type: 'Choice', choices: ['000'] } }, update(1, { N: 9 })],
-      [{ ...toInt, changes: { label: 'Key' } }, update(1, { K: 'a' })]
+      [{ ...toInt, changes: { label: 'Key' } }, update(1, { K: 'a' })],
+      [updateWhere(1, { K: 'a' }), update(1, { N: 9 })],
+      [add, updateWhere(4, { K: 'a' }), updateWhere(4, { K: 'b' })],
+      [addColumn, update(1, { K: 'a' })],
+      [renameColumn, update(1, { N: 9 })]
     ]
     for (const operations of exact) {
       const { validation } = await runApplySpec(env, { docId: own, mode: 'validate', operations })
@@ -971,13 +1023,136 @@ describe('a spec that an undo may not take back in an on-demand table', () => {
       const { message, undoToken } = await runApplySpec(env, { docId: own, operations })
       expect(message).not.toContain('may not restore')
       await undo(own, undoToken)
-      expect(await rows(own)).toEqual(before)
+      expect([await rows(own), await stored(own)]).toEqual(before)
     }
   }, 90_000)
 
+  test('SQLite stores Text as Choice, a number as a reference and a date, and Any as a DateTime with a zone', async () => {
+    const alike = [
+      ['Text', 'Choice'],
+      ['Choice', 'Text'],
+      ['Int', 'Numeric'],
+      ['Numeric', 'Ref:Table1'],
+      ['Ref:Table1', 'Date'],
+      ['Date', 'Int'],
+      ['Any', 'DateTime:UTC'],
+      ['DateTime:UTC', 'Any']
+    ] as const
+    const columns = alike.map(([type]) => ({ id: type.replace(':', '_'), fields: { type } }))
+    const cells = Object.fromEntries(columns.map(({ id }) => [id, ['0', 1]]))
+    const own = await onDemandCells(columns, cells)
+    const before = await stored(own)
+    expect(before[0]).toMatchObject({ Text: "text '0'", Int: "blob X'750100000030'" })
+    const operations = alike.map(([, type], i) => ({
+      ...toInt,
+      colId: columns[i]?.id ?? '',
+      changes: { type }
+    }))
+    const { message, undoToken } = await runApplySpec(env, { docId: own, operations })
+    expect(message).not.toContain('may not restore')
+    await someoneWrites(own)
+    await undo(own, undoToken)
+    await someoneWrites(own)
+    expect(await stored(own)).toEqual(before)
+  }, 60_000)
+
+  test.each<[string, Record<string, unknown>, unknown[], object[], string, string]>([
+    [
+      'a DateTime that names no zone is given one: text comes back as a number',
+      { type: 'DateTime' },
+      ['0', 5],
+      [{ type: 'DateTime:UTC' }],
+      "blob X'750100000030'",
+      'integer 0'
+    ],
+    [
+      'an untyped formula column is made data, which Grist types as Text: a number comes back as text',
+      { type: 'Any', isFormula: true, formula: '$N' },
+      [],
+      [{ isFormula: false }],
+      'integer 1',
+      "text '1'"
+    ],
+    [
+      'a DateTime made an untyped formula and then data in one call: a number comes back as text',
+      { type: 'DateTime:UTC' },
+      [5, 6],
+      [{ type: 'Any', isFormula: true, formula: '$N' }, { isFormula: false }],
+      'integer 5',
+      "text '5'"
+    ]
+  ])(
+    '%s',
+    async (_, column, cells, changes, held, comesBack) => {
+      const own = await onDemandCells(
+        [{ id: 'C', fields: column }],
+        cells.length > 0 ? { C: cells } : {}
+      )
+      const operations = changes.map((change) => ({ ...toInt, colId: 'C', changes: change }))
+      const { validation } = await runApplySpec(env, { docId: own, mode: 'validate', operations })
+      expect(validation?.note).toEndWith(warningFor('T'))
+      expect((await stored(own))[0]?.C).toBe(held)
+      const { message, undoToken } = await runApplySpec(env, { docId: own, operations })
+      expect(message).toContain(warningFor('T'))
+      await someoneWrites(own)
+      await undo(own, undoToken)
+      await someoneWrites(own)
+      expect((await stored(own))[0]?.C).toBe(comesBack)
+    },
+    60_000
+  )
+
+  test('a column that three calls make untyped, a formula and data counts, though Grist sends no changes for the first', async () => {
+    const own = await onDemandCells([{ id: 'C', fields: { type: 'DateTime:UTC' } }], { C: [5, 6] })
+    await addRecords(env, own, 'Table1', [{ A: 'x' }])
+    await addAccessRule(own, 'Table1', 'rec.A != user.Email', '-R')
+    const noChanges = {
+      op: 'add_column' as const,
+      tableId: 'Table1',
+      column: { colId: 'F', formula: '$A' }
+    }
+    const endsCall = { op: 'add_records' as const, tableId: 'Table1', records: [{ A: 'y' }] }
+    const toC = (changes: object) => ({ ...toInt, colId: 'C', changes })
+    const untyped = toC({ type: 'Any' })
+    const formula = toC({ isFormula: true })
+    for (const [first, second] of [
+      [untyped, formula],
+      [formula, untyped]
+    ] as const) {
+      const operations = [first, noChanges, endsCall, second, endsCall, toC({ isFormula: false })]
+      const { validation } = await runApplySpec(env, { docId: own, mode: 'validate', operations })
+      expect(validation?.note).toEndWith(warningFor('T'))
+    }
+  }, 60_000)
+
+  test('a formula column removed: the values that Grist stored in it, and those typed there while it had no formula, are lost', async () => {
+    const own = await onDemandCells(
+      [{ id: 'Doubled', fields: { type: 'Numeric', isFormula: true, formula: '$N * 2' } }],
+      {}
+    )
+    await rest(env, 'POST', `/docs/${own}/apply`, [
+      ['AddColumn', 'T', 'Typed', { isFormula: true }]
+    ])
+    await rest(env, 'POST', `/docs/${own}/apply`, [['UpdateRecord', 'T', 1, { Typed: 'mine' }]])
+    expect((await stored(own))[0]).toMatchObject({ Doubled: 'integer 2', Typed: "text 'mine'" })
+    for (const [colId, comesBack] of [
+      ['Doubled', 'integer 0'],
+      ['Typed', 'null NULL']
+    ] as const) {
+      const operations: SpecOperations = [{ op: 'remove_column', ...T, colId }]
+      const { message, undoToken } = await runApplySpec(env, { docId: own, operations })
+      expect(message).toContain(warningFor('T'))
+      await undo(own, undoToken)
+      expect((await stored(own))[0]?.[colId]).toBe(comesBack)
+    }
+  }, 60_000)
+
   describe('one call at a time', () => {
     const schema: DocSchema = new Map([
-      ['T', { columns: new Map(), onDemand: true }],
+      [
+        'T',
+        { columns: new Map([['At', { type: 'DateTime:UTC', isFormula: true }]]), onDemand: true }
+      ],
       ['Log', { columns: new Map() }]
     ])
     type Call = { sent: UserAction[]; retValues?: unknown[]; changes?: UserAction[] }
@@ -992,27 +1167,96 @@ describe('a spec that an undo may not take back in an on-demand table', () => {
       return onDemand.warning.trim()
     }
     const change = (tableId: string, ...rowIds: number[]): Call => ({
-      sent: [['BulkUpdateRecord', tableId, rowIds, {}]]
+      sent: [['BulkUpdateRecord', tableId, rowIds, { K: rowIds.map(() => 'a') }]]
     })
+    const changeOne = (id: number, colId: string): Call => ({
+      sent: [['UpdateRecord', 'T', id, { [colId]: 'b' }]]
+    })
+    const adds: Call = { sent: [['BulkAddRecord', 'T', [null], {}]], retValues: [[3]] }
+    const removes: Call = { sent: [['BulkRemoveRecord', 'T', [3]]] }
     const rename = (from: string, to: string): Call => ({ sent: [['RenameTable', from, to]] })
 
-    test('two changes to one row count only when they are in two calls, under each name of the table', () => {
+    test('two changes to one cell count only when they are in two calls, under each name of the table', () => {
       expect(warningOf({ sent: [...change('T', 1, 2).sent, ...change('T', 2).sent] })).toBe('')
       expect(warningOf(change('T', 1, 2), change('T', 3))).toBe('')
       expect(warningOf(change('Log', 1), change('Log', 1))).toBe('')
-      expect(warningOf(change('T', 1, 2), { sent: [['UpdateRecord', 'T', 2, {}]] })).toBe(
-        warningFor('T')
-      )
-      // As sent, which stands in for the changes when Grist sends none.
-      expect(
-        warningOf({ sent: [['AddVisibleColumn', 'T', 'New', { type: 'Text' }]] }, change('T', 1))
-      ).toBe(warningFor('T'))
+      expect(warningOf(change('T', 1, 2), changeOne(2, 'N'))).toBe('')
+      expect(warningOf(change('T', 1, 2), changeOne(2, 'K'))).toBe(warningFor('T'))
       expect(warningOf(rename('T', 'U'), rename('U', 'V'), change('V', 1))).toBe(warningFor('T'))
     })
 
+    test('a change counts after its column was added or renamed, and no other column does', () => {
+      // As sent, which stands in for the changes when Grist sends none.
+      const made: Call[] = [
+        { sent: [['AddVisibleColumn', 'T', 'New', { type: 'Text' }]] },
+        { sent: [['RenameColumn', 'T', 'Old', 'New']] }
+      ]
+      for (const call of made) {
+        expect(warningOf(call, changeOne(1, 'K'))).toBe('')
+        expect(warningOf(call, changeOne(1, 'New'))).toBe(warningFor('T'))
+        expect(warningOf(call, adds, changeOne(3, 'New'))).toBe(warningFor('T'))
+        expect(warningOf(call, removes)).toBe(warningFor('T'))
+      }
+    })
+
+    test('a row counts when it is changed and then deleted, or deleted and then added, and not when it is new and changed twice', () => {
+      expect(warningOf(change('T', 3), removes)).toBe(warningFor('T'))
+      expect(warningOf(removes, adds)).toBe(warningFor('T'))
+      expect(warningOf(adds, change('T', 3), change('T', 3))).toBe('')
+      expect(warningOf(adds, change('T', 3), removes)).toBe(warningFor('T'))
+    })
+
+    const warnsOn = (column: ColumnInfo, ...sent: Partial<ColumnInfo>[]) => {
+      const onDemand = new OnDemandUndo()
+      onDemand.record(
+        sent.map((info) => ['ModifyColumn', 'T', 'C', info]),
+        { actionNum: 1, actionHash: 'a', isModification: true, retValues: [] },
+        new Map([['T', { columns: new Map([['C', column]]), onDemand: true }]])
+      )
+      return onDemand.warning !== ''
+    }
+
+    test('a change of type counts unless the two types are stored alike', () => {
+      const classes = [
+        ['Text', 'Choice'],
+        ['Int', 'Numeric', 'Ref:P', 'Date'],
+        ['Any', 'DateTime:UTC', 'DateTime:Europe/London'],
+        ['Bool'],
+        ['ChoiceList'],
+        ['RefList:P', 'RefList:Q']
+      ]
+      const pairs = (from: string, to: string[]) => to.map((type) => `${from} to ${type}`)
+      const alike = classes.flatMap((types) => types.flatMap((from) => pairs(from, types)))
+      const silent = classes.flat().flatMap((from) =>
+        pairs(
+          from,
+          classes.flat().filter((type) => !warnsOn({ type: from }, { type }))
+        )
+      )
+      expect(silent).toEqual(alike)
+      expect(warnsOn({ type: 'DateTime' }, { type: 'DateTime:UTC' })).toBe(true)
+    })
+
+    test('an untyped formula column that becomes data counts, also when the spec made it untyped or a formula', () => {
+      const untyped = { type: 'Any', isFormula: true }
+      const toData = { isFormula: false }
+      expect(warnsOn(untyped, toData)).toBe(true)
+      expect(warnsOn({ type: 'Any' }, { isFormula: true, formula: '1' }, toData)).toBe(true)
+      expect(warnsOn({ type: 'DateTime:UTC', isFormula: true }, { type: 'Any' }, toData)).toBe(true)
+      expect(warnsOn(untyped, { type: 'DateTime:UTC' }, toData)).toBe(false)
+      expect(warnsOn(untyped, { type: 'DateTime:UTC', ...toData })).toBe(false)
+      expect(warnsOn({ type: 'Any' }, { formula: '1', ...toData })).toBe(false)
+      expect(warnsOn({ type: 'Numeric', isFormula: true }, toData)).toBe(false)
+      expect(warnsOn(untyped, { widgetOptions: '{}' })).toBe(false)
+      // Grist can store a call and send no changes for it.
+      const change = (info: Partial<ColumnInfo>): Call => ({
+        sent: [['ModifyColumn', 'T', 'At', info]]
+      })
+      expect(warningOf(change({ type: 'Any' }), change(toData))).toBe(warningFor('T'))
+    })
+
     test('a new row that access rules hide counts by the id Grist returned for it', () => {
-      const added: Call = { sent: [['BulkAddRecord', 'T', [null], {}]], retValues: [[3]] }
-      expect(warningOf(added, { sent: [['BulkRemoveRecord', 'T', [3]]] })).toBe(warningFor('T'))
+      expect(warningOf(adds, removes)).toBe(warningFor('T'))
     })
 
     test('an on-demand table that takes a name another table gave up by a rename counts', () => {

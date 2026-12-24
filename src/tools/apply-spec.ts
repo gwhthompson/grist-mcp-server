@@ -51,6 +51,7 @@ import {
   givenCells,
   READS_WHOLE_COLUMN,
   recomputesColumns,
+  type TableColumns,
   triggersOnNewRows,
   type WorkingSchema
 } from '../compile.js'
@@ -1882,7 +1883,7 @@ interface OpResult extends ApplyResult {
 /** Grist undoes schema changes first, and then record changes oldest first: each kind is at risk after those listed. */
 const UNDONE_WRONGLY_AFTER: Readonly<Record<string, string[]>> = {
   AddRecord: ['RenameTable'],
-  UpdateRecord: ['RenameTable', 'AddColumn', 'RenameColumn'],
+  UpdateRecord: ['RenameTable'],
   RemoveRecord: ['RenameTable', 'AddColumn', 'RenameColumn'],
   RenameTable: ['UpdateRecord', 'RemoveRecord']
 }
@@ -1891,34 +1892,50 @@ const UNDONE_WRONGLY_AFTER: Readonly<Record<string, string[]>> = {
 const LOSES_VALUES = new Set(['RemoveColumn', 'RemoveTable', 'RetypeColumn'])
 
 /** The types that SQLite stores as it stores another. */
-const STORED_AS: Readonly<Record<string, string>> = { Choice: 'Text', Numeric: 'Int', Ref: 'Int' }
+const STORED_AS: Readonly<Record<string, string>> = {
+  Choice: 'Text',
+  Numeric: 'Int',
+  Ref: 'Int',
+  Date: 'Int'
+}
 
-/** Whether an action gives a column a type that can make SQLite store the text there as numbers, or the reverse. */
-function retypes([name, tableId, colId, info, given]: UserAction, schema: DocSchema): boolean {
-  if (name !== 'ConvertFromColumn' && name !== 'ModifyColumn') return false
-  const type = name === 'ModifyColumn' ? (info as Partial<ColumnInfo>).type : String(given)
-  const current = schema.get(String(tableId))?.columns.get(String(colId))?.type ?? ''
-  const stored = (of: string) => STORED_AS[baseType(of)] ?? baseType(of)
-  return type !== undefined && stored(type) !== stored(current)
+/** SQLite stores a DateTime that names its zone as it stores Any. */
+const storedAs = (type: string): string =>
+  type.startsWith('DateTime:') ? 'Any' : (STORED_AS[baseType(type)] ?? baseType(type))
+
+/** A column as an action that can change its type leaves it. */
+function retyped(column: ColumnInfo, [name, , , info, given]: UserAction): ColumnInfo {
+  const sent = name === 'ModifyColumn' ? (info as Partial<ColumnInfo>) : { type: String(given) }
+  // Grist gives an Any formula column that becomes data the type Text, because its engine holds none of the rows.
+  const isGuessed = column.isFormula && column.type === 'Any' && sent.isFormula === false
+  return { ...column, ...(isGuessed && { type: 'Text' }), ...sent }
 }
 
 /** The tables that an undo of the calls recorded may not restore, by the names they had before them. */
 export class OnDemandUndo {
   private readonly atRisk = new Set<string>()
-  /** `Table change` and `Table row` for what the earlier calls did. */
+  /** `Table change` and `Table trace` for what the earlier calls did. */
   private readonly earlier = new Set<string>()
   private readonly firstNames = new Map<string, string>()
   /** Names that a table has given up. Once an on-demand table has one, an undo takes rows under it for that table's. */
   private readonly leftNames = new Set<string>()
+  /** What the calls have made of each table's columns since the schema was read. Grist can leave it out of `changes`. */
+  private readonly columns = new WeakMap<TableColumns, Map<string, ColumnInfo>>()
 
   /** Take in one stored call: what it was sent, and `changes`, which access rules can withhold in part. */
   record(sent: UserAction[], { retValues, changes = [] }: ApplyResult, schema: DocSchema): void {
     const made = sent.map((action, i): UserAction => {
-      const [name, table] = action
+      const [name, table, colId] = action
       if (name === 'BulkAddRecord') return [name, table, retValues[i]]
-      return retypes(action, schema) ? ['RetypeColumn', table] : action
+      if (name !== 'ModifyColumn' && name !== 'ConvertFromColumn') return action
+      const read: TableColumns = schema.get(String(table))?.columns ?? new Map()
+      const known = this.columns.get(read) ?? new Map<string, ColumnInfo>()
+      const before = known.get(String(colId)) ?? read.get(String(colId)) ?? { type: '' }
+      const after = retyped(before, action)
+      this.columns.set(read, known.set(String(colId), after))
+      return storedAs(after.type) === storedAs(before.type) ? action : ['RetypeColumn', table]
     })
-    const call = [...made, ...changes].flatMap(([action, table, target]) => {
+    const call = [...made, ...changes].flatMap(([action, table, target, info]) => {
       const name = String(table)
       const change = action.replace('Bulk', '').replace('Visible', '')
       if (change === 'RenameTable' || change === 'RemoveTable') this.leftNames.add(name)
@@ -1928,19 +1945,44 @@ export class OnDemandUndo {
         this.firstNames.set(String(target), tableId)
         if (this.leftNames.has(String(target))) this.atRisk.add(String(target))
       }
-      const rowIds = change.endsWith('Record') ? [target].flat() : []
-      return [{ tableId, change, rowIds }]
+      return [{ tableId, change, ...this.traces(tableId, change, target, info) }]
     })
-    for (const { tableId, change, rowIds } of call) {
-      const clashes = [...rowIds, ...(UNDONE_WRONGLY_AFTER[change] ?? [])]
+    for (const { tableId, change, meets } of call) {
+      const clashes = [...meets, ...(UNDONE_WRONGLY_AFTER[change] ?? [])]
       if (
         LOSES_VALUES.has(change) ||
         clashes.some((what) => this.earlier.has(`${tableId} ${what}`))
       )
         this.atRisk.add(tableId)
     }
-    for (const { tableId, change, rowIds } of call)
-      for (const what of [change, ...rowIds]) this.earlier.add(`${tableId} ${what}`)
+    for (const { tableId, change, leaves } of call)
+      for (const what of [change, ...leaves]) this.earlier.add(`${tableId} ${what}`)
+  }
+
+  /** The traces of earlier calls that an undo of this change goes wrong after, and those it leaves itself. */
+  private traces(tableId: string, change: string, target: unknown, info: unknown) {
+    const rowIds = change.endsWith('Record') ? [target].flat() : []
+    const rows = (kind: string) => rowIds.map((rowId) => `${kind} ${rowId}`)
+    switch (change) {
+      case 'AddRecord':
+        return { meets: rows('removed'), leaves: rows('added') }
+      case 'RemoveRecord':
+        return { meets: [...rows('added'), ...rows('changed')], leaves: rows('removed') }
+      case 'UpdateRecord': {
+        const colIds = Object.keys(info as object)
+        // An undo first takes out a row that the spec added, so the undo of a later change to it does nothing.
+        const kept = rowIds.filter((rowId) => !this.earlier.has(`${tableId} added ${rowId}`))
+        const cells = kept.flatMap((rowId) => colIds.map((colId) => `cell ${rowId} ${colId}`))
+        const columns = colIds.map((colId) => `column ${colId}`)
+        return { meets: [...cells, ...columns], leaves: [...cells, ...rows('changed')] }
+      }
+      case 'AddColumn':
+        return { meets: [], leaves: [`column ${target}`] }
+      case 'RenameColumn':
+        return { meets: [], leaves: [`column ${info}`] }
+      default:
+        return { meets: [], leaves: [] }
+    }
   }
 
   get warning(): string {

@@ -231,6 +231,29 @@ describe('row rules on a table (set_row_rules)', () => {
     expect((await helpers('Orders')).size).toBe(0)
   }, 60_000)
 
+  test('records of two shapes added after it are stored in one history action', async () => {
+    const own = await createTestDoc(env, wsId)
+    await rest(env, 'POST', `/docs/${own}/tables`, {
+      tables: [{ id: 'T', columns: [{ id: 'K' }, { id: 'N', fields: { type: 'Int' } }] }]
+    })
+    const rule = { formula: '$N > 1', style: { fontBold: true } }
+    const { success, undoToken } = await runApplySpec(env, {
+      docId: own,
+      operations: [
+        { op: 'set_row_rules', tableId: 'T', rules: [rule] },
+        { op: 'add_records', tableId: 'T', records: [{ K: 'a' }, { N: 2 }] }
+      ]
+    })
+    expect(success).toBe(true)
+    // The first two store the rule.
+    expect(undoToken?.actionNums).toHaveLength(3)
+    const { records } = await rest<{ records: Row[] }>(env, 'GET', `/docs/${own}/tables/T/records`)
+    expect(records).toMatchObject([
+      { id: 1, fields: { K: 'a', N: 0 } },
+      { id: 2, fields: { K: '', N: 2 } }
+    ])
+  }, 60_000)
+
   test('an unknown table is a clear error naming the tables', async () => {
     const r = await apply([{ op: 'set_row_rules', tableId: 'Nope', rules: [] }])
     expect(r.success).toBe(false)

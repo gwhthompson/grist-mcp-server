@@ -46,7 +46,7 @@ claude mcp add grist \
 }
 ```
 
-Without Bun, point `command` at the release binary for your platform instead (`grist-mcp-server-<version>-<os>-<arch>`, with `.exe` on Windows), with no `args`. On macOS and Linux, make the downloaded file executable first with `chmod +x`. Each release, and each `.mcpb`, carries `THIRD_PARTY_NOTICES` with the licences of the packages the binary bundles.
+Without Bun, point `command` at the release binary for your platform instead (`grist-mcp-server-<version>-<os>-<arch>`, with `.exe` on Windows), with no `args`. On macOS and Linux, make the downloaded file executable first with `chmod +x`. The macOS binaries are signed by UNFETTER LTD and notarised by Apple. macOS asks once before it first starts one that a browser downloaded. Run it once in a terminal and choose Open before you point `command` at it. That first run then stops with a message that `GRIST_API_KEY` must be set, which is expected. Each release, and each `.mcpb`, carries `THIRD_PARTY_NOTICES` with the licences of the packages the binary bundles.
 
 ### From source
 

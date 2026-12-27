@@ -8,6 +8,11 @@ on:
   pull_request:
     branches: [main, master, develop]
   workflow_dispatch:
+    inputs:
+      sign:
+        description: 'Sign and notarise the macOS binaries (waits for approval)'
+        type: boolean
+        default: false
 
 env:
   # Bun before 1.4.1 writes an invalid signature into the macOS arm64 binary, which macOS 27 can kill.
@@ -245,14 +250,6 @@ jobs:
           ls release/grist-mcp-server-*-windows-x64.exe > /dev/null
           echo "✅ 4 binaries + 4 MCPB bundles"
 
-      - name: Smoke the Linux binary over stdio (initialize round-trip)
-        run: |
-          BIN=$(ls release/grist-mcp-server-*-linux-x64)
-          REQ='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"ci","version":"0"}}}'
-          OUT=$(printf '%s\n' "$REQ" | GRIST_URL=http://127.0.0.1:1 GRIST_API_KEY=ci "$BIN" 2>/dev/null)
-          echo "$OUT" | grep -q '"serverInfo":{"name":"grist-mcp-server"' || { echo "::error::binary did not answer initialize"; echo "$OUT"; exit 1; }
-          echo "✅ compiled binary answers initialize"
-
       - name: Upload release artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -261,24 +258,168 @@ jobs:
           retention-days: 30
 
   # ========================================
+  # Sign and notarise the macOS binaries (a tag, or a manual run with `sign`)
+  # ========================================
+  sign:
+    name: Sign & Notarise (macOS)
+    runs-on: macos-latest
+    needs: [package]
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.sign
+    environment: release
+    timeout-minutes: 60
+    permissions: {}
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Download the unsigned set
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: release
+
+      - name: Import the certificate into a temporary keychain
+        env:
+          CERTIFICATE_P12_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+        run: |
+          KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
+          KEYCHAIN_PASSWORD=$(openssl rand -hex 24)
+          printf '%s' "$CERTIFICATE_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/certificate.p12" -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign -t cert -f pkcs12 -k "$KEYCHAIN"
+          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" > /dev/null
+          security list-keychains -d user -s "$KEYCHAIN"
+
+      - name: Sign each binary and put it back in its bundle
+        env:
+          SIGNING_IDENTITY: 'Developer ID Application: UNFETTER LTD (5WC9ANX77A)'
+        run: |
+          ENTITLEMENTS="$RUNNER_TEMP/entitlements.plist"
+          /usr/libexec/PlistBuddy -c 'Add :com.apple.security.cs.allow-jit bool true' "$ENTITLEMENTS"
+          mkdir server
+          for binary in release/*-darwin-arm64 release/*-darwin-x64; do
+            cp "$binary" server/grist-mcp-server
+            chmod +x server/grist-mcp-server
+            codesign --force --sign "$SIGNING_IDENTITY" --options runtime --timestamp --entitlements "$ENTITLEMENTS" server/grist-mcp-server
+            zip "$binary.mcpb" server/grist-mcp-server
+            cp server/grist-mcp-server "$binary"
+          done
+
+      - name: Notarise the binaries
+        env:
+          API_KEY_P8_BASE64: ${{ secrets.NOTARY_API_KEY_P8_BASE64 }}
+          API_KEY_ID: ${{ secrets.NOTARY_API_KEY_ID }}
+          API_ISSUER_ID: ${{ secrets.NOTARY_API_ISSUER_ID }}
+        run: |
+          printf '%s' "$API_KEY_P8_BASE64" | base64 --decode > "$RUNNER_TEMP/notary.p8"
+          CREDENTIALS=(--key "$RUNNER_TEMP/notary.p8" --key-id "$API_KEY_ID" --issuer "$API_ISSUER_ID")
+          SUBMISSION="$RUNNER_TEMP/submission.json"
+          zip -j "$RUNNER_TEMP/binaries.zip" release/*-darwin-arm64 release/*-darwin-x64
+          xcrun notarytool submit "$RUNNER_TEMP/binaries.zip" "${CREDENTIALS[@]}" --wait --output-format json | tee "$SUBMISSION"
+          xcrun notarytool log "$(jq -r .id "$SUBMISSION")" "${CREDENTIALS[@]}"
+          jq -e '.status == "Accepted"' "$SUBMISSION"
+
+      - name: Remove the keychain and the key files
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/certificate.p12" "$RUNNER_TEMP/notary.p8"
+          security delete-keychain "$RUNNER_TEMP/signing.keychain-db"
+
+      - name: Check that each binary is notarised, bare and out of its bundle
+        run: |
+          for binary in release/*-darwin-arm64 release/*-darwin-x64; do
+            BUNDLE="$RUNNER_TEMP/$(basename "$binary")"
+            unzip -q "$binary.mcpb" -d "$BUNDLE"
+            codesign -v --test-requirement='=notarized' --check-notarization "$binary" "$BUNDLE/server/grist-mcp-server"
+          done
+
+      - name: Upload the signed set
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-signed
+          path: release/
+          retention-days: 30
+
+  # ========================================
+  # Start every binary on its own kind of machine, as its bundle starts it
+  # ========================================
+  smoke:
+    name: Start on ${{ matrix.suffix }}
+    runs-on: ${{ matrix.runner }}
+    needs: [package, sign]
+    if: ${{ !cancelled() && needs.package.result == 'success' && (needs.sign.result == 'success' || needs.sign.result == 'skipped') }}
+    timeout-minutes: 10
+    permissions: {}
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-latest, platform: linux, suffix: linux-x64 }
+          - { runner: macos-latest, platform: darwin, suffix: darwin-arm64 }
+          - { runner: macos-15-intel, platform: darwin, suffix: darwin-x64 }
+          - { runner: windows-latest, platform: win32, suffix: windows-x64, exe: .exe }
+
+    steps:
+      - name: Download the set to release
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.sign.result == 'success' && 'release-signed' || 'release' }}
+          path: release
+
+      - name: Start the binary as the bundle's manifest says
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          SUFFIX: ${{ matrix.suffix }}
+          EXE: ${{ matrix.exe }}
+        run: |
+          unzip -q release/*-"$SUFFIX".mcpb -d bundle
+          COMMAND=$(jq -rb --arg platform "$PLATFORM" '
+            .server.mcp_config | .platform_overrides[$platform].command // .command
+            | sub("\\$\\{__dirname\\}"; "./bundle")' bundle/manifest.json)
+          diff -q release/*-"$SUFFIX$EXE" "$COMMAND"
+
+          SETTINGS=()
+          while IFS= read -r setting; do SETTINGS+=("$setting"); done < <(jq -rb '
+            .user_config as $fields | .server.mcp_config.env | to_entries[]
+            | "\(.key)=\(.value | sub("\\$\\{user_config\\.(?<field>\\w+)\\}"; $fields[.field].default // "smoke"))"' bundle/manifest.json)
+
+          printf '%s\n' \
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"smoke","version":"0"}}}' \
+            '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+            '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+            | env "${SETTINGS[@]}" "$COMMAND" > answers.jsonl
+          jq -se '
+            (.[] | select(.id == 1) | .result.serverInfo.name == "grist-mcp-server")
+            and (.[] | select(.id == 2) | .result.tools | length == 5)' answers.jsonl \
+            || { echo "::error::$SUFFIX did not answer with five tools"; cat answers.jsonl; exit 1; }
+
+      - name: Check that the binary is notarised
+        if: matrix.platform == 'darwin' && needs.sign.result == 'success'
+        env:
+          SUFFIX: ${{ matrix.suffix }}
+        run: codesign -v --test-requirement='=notarized' --check-notarization release/*-"$SUFFIX"
+
+  # ========================================
   # Quality Gates (Final Verification)
   # ========================================
   quality-gates:
     name: Quality Gates
     runs-on: ubuntu-latest
-    needs: [test, package]
+    needs: [test, package, smoke]
+    if: ${{ !cancelled() && needs.smoke.result == 'success' }}
     permissions:
       contents: read
 
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
-
-      - name: Download release artifacts
-        uses: actions/download-artifact@v5
-        with:
-          name: release
-          path: release
 
       - name: Extract version info
         run: |
@@ -303,7 +444,7 @@ jobs:
           echo "- ✅ TypeScript type checking"
           echo "- ✅ Build compilation"
           echo "- ✅ Test suite (bun test, Docker-backed)"
-          echo "- ✅ Binaries + MCPB bundles for darwin-arm64, darwin-x64, linux-x64, windows-x64"
+          echo "- ✅ Binaries + MCPB bundles for darwin-arm64, darwin-x64, linux-x64, windows-x64, each started on its own system"
           echo ""
           echo "### Artifacts"
           echo "- 📦 release/ (binaries + .mcpb per platform)"
@@ -327,9 +468,9 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
       - name: Download release artifacts
-        uses: actions/download-artifact@v5
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: release
+          name: release-signed
           path: release
 
       - name: Extract version from tag

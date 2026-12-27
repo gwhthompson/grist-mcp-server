@@ -2,7 +2,7 @@
 
 ## Context
 
-`.claude/research/v6-rewrite-plan.md` (branch `v6-clean-slate`, off gate-green `6833eda`) defines the Bun-native rewrite. This plan supersedes it after (a) validating it against the actual tree (10,322 src LOC / 13,192 test LOC) and (b) a **full sweep of the grist-core WS Comm surface at v1.7.14** — confirmed the latest release (published 2026-05-28; checked 2026-06-10). Every claim below has file:line grounding in v1.7.14 source.
+The earlier rewrite plan (branch `v6-clean-slate`, off gate-green `6833eda`) defines the Bun-native rewrite. This plan supersedes it after (a) validating it against the actual tree (10,322 src LOC / 13,192 test LOC) and (b) a **full sweep of the grist-core WS Comm surface at v1.7.14** — confirmed the latest release (published 2026-05-28; checked 2026-06-10). Every claim below has file:line grounding in v1.7.14 source.
 
 The sweep answers "what can WS achieve" decisively, and it tightens the architecture into one coherent rule:
 

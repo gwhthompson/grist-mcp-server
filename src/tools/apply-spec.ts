@@ -373,7 +373,9 @@ const LayoutRow = z.union([
     size: z
       .number()
       .describe(
-        'Relative HEIGHT weight of this row against the other rows (default 1; 2 is twice as tall).'
+        'Relative HEIGHT weight of this row against the other rows, above 0 (default 1; 2 is twice as ' +
+          'tall). A row with no size counts as 1, so give small numbers such as 0.5, 1 or 2, not ' +
+          'percentages or pixels.'
       )
       .optional()
   }),
@@ -387,8 +389,8 @@ const LayoutRow = z.union([
     sizes: z
       .array(z.number())
       .describe(
-        'Relative WIDTH weights, one per entry in `columns`, same order and same length. Omit for ' +
-          'equal widths.'
+        'Relative WIDTH weights above 0, one per entry in `columns`, same order and same length. Omit ' +
+          'for equal widths.'
       )
       .optional()
   })
@@ -765,7 +767,8 @@ const operation = z.union([
     .describe(
       'HARD delete of a page and ALL its widgets. Data tables stay, but a summary table that no ' +
         'other widget shows is removed with its widget, including any columns added to it. ' +
-        'Reversible only via the undo token, which restores the summary table too.'
+        'Reversible only via the undo token, which restores the summary table too. Refused when ' +
+        'access rules hide the table of any widget on the page from you.'
     ),
   z
     .strictObject({
@@ -822,7 +825,8 @@ const operation = z.union([
             'columns included; the undo token restores it). Listed widgets are matched to live ones, by sectionRef ' +
             'when given and else by tableId and groupBy in declaration order, and updated in place; unmatched ones ' +
             'are created. Individual fields stay partial: omit title/widgetType/linkTo to leave those ' +
-            'as they are. [] is rejected — use remove_page to delete a page.'
+            'as they are. [] is rejected — use remove_page to delete a page. Refused when access rules ' +
+            'hide the table of any widget on the page from you.'
         )
         .optional(),
       layout: z

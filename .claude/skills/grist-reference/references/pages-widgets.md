@@ -54,10 +54,11 @@ A page's `layoutSpec` is a tree of boxes with only these keys. Upstream: `app/co
 This page has two widgets side by side, then one below:
 
 ```json
-{"children": [{"children": [{"leaf": 10, "size": 2}, {"leaf": 11, "size": 1}]}, {"leaf": 12}]}
+{"children": [{"children": [{"leaf": 10, "size": 200}, {"leaf": 11, "size": 100}]}, {"leaf": 12}]}
 ```
 
 - The root stacks its children from top to bottom, and the direction alternates with each level. Upstream: `app/client/components/Layout.ts`. The tree is locked by `pages.test.ts`, "multiple widgets with a side-by-side layout produce a nested box".
+- A box with no `size` weighs 100. The server multiplies a caller's size by 100, so that 1 equals an unsized box. Upstream: `app/client/components/Layout.ts`, `flexSize`. Locked for the stored size: `pages.test.ts`, "a row of size 2 is stored as twice the 100".
 - The root can be a bare leaf when one widget is shown. A widget in the tray stays in `collapsed` when others are added or removed. Locked: `pages.test.ts`, "a collapsed widget stays collapsed".
 - Removing a section removes its fields, but leaves its leaf in `layoutSpec`. Locked: `pages.test.ts`, "removes an undeclared widget: fields cascade".
 
@@ -143,5 +144,6 @@ Upstream: `app/client/components/ChartView.ts`, the call to `groupSeries` and `_
 - `_grist_Pages.pagePos` orders the pages. A page moves when it takes a number between its new neighbours. Locked: `pages.test.ts`, "create_page position:0 puts the page first".
 - `indentation` nests a page under the one before it, so a move can change which page is the parent of another. Locked: `pages.test.ts`, "a move that would nest a page elsewhere".
 - Removing the `_grist_Views` row removes the page, its sections and their fields, and leaves the data. Locked: `pages.test.ts`, "cascades the whole view but leaves the underlying data table intact".
+- When access rules deny a user a whole table, Grist sends that user its sections with `tableRef` 0 and a blank title but the true `parentId`, and still lets them remove the section. The server refuses. Upstream: `app/server/lib/GranularAccess.ts`, `CensorshipInfo` and `getCensorMethod`. Locked: `pages.test.ts`, "set_page with widgets and remove_page are refused".
 - Removing a table removes its widgets, its summaries and each page left empty. Locked: `apply-spec.test.ts`, "remove_table takes its widgets, summaries and every page left empty".
 - A new document has an empty `Table1` with columns `A`, `B` and `C`, each an empty formula column of type Any, and no rows. Probed: 1.7.14, `.claude/research/pages-phase-a-probes.md`, P-T1.

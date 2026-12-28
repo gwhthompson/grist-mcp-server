@@ -534,9 +534,9 @@ describe('Architect end to end over stdio', () => {
       expect(spec.children[0]?.leaf).toBe(clients)
       const row = spec.children[1] as { children: Array<{ leaf: number; size?: number }> }
       expect(row.children.map((c) => c.leaf)).toEqual([projects, people])
-      expect(row.children.map((c) => c.size)).toEqual([3, 1])
+      expect(row.children.map((c) => c.size)).toEqual([300, 100])
       expect(spec.children[2]?.leaf).toBe(tasks)
-      expect(spec.children[2]?.size).toBe(2)
+      expect(spec.children[2]?.size).toBe(200)
       expect(view.fields.name).toBe('Portfolio')
     },
     T
@@ -911,8 +911,8 @@ describe('Architect end to end over stdio', () => {
       }
       expect(spec.children[0]?.children.map((c) => c.leaf)).toEqual([clients, projects])
       expect(spec.children[1]?.children.map((c) => [c.leaf, c.size])).toEqual([
-        [tasks, 2],
-        [form, 1]
+        [tasks, 200],
+        [form, 100]
       ])
     },
     T

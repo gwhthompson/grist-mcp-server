@@ -19,7 +19,7 @@
  * tests/pages-diff.test.ts owns the pure matching rules; this file owns the wire.
  */
 
-import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test'
+import { afterAll, afterEach, beforeAll, describe, expect, spyOn, test } from 'bun:test'
 import { type GristEnv, getEnv } from '../src/env.js'
 import { rest } from '../src/rest.js'
 import { runApplySpec } from '../src/tools/apply-spec.js'
@@ -27,13 +27,22 @@ import { getSchema } from '../src/tools/get-schema.js'
 import {
   type DeclaredWidget,
   executePagesOp,
+  type LayoutRow,
   type PagesOperation,
   type PagesOpResult,
   type WidgetFilter
 } from '../src/tools/pages.js'
-import { type ApplyResult, type DocHandle, WsConnection } from '../src/ws.js'
+import {
+  type ApplyResult,
+  DocHandle,
+  metaRows as rowsOf,
+  type TableDataAction,
+  WsConnection,
+  withDoc
+} from '../src/ws.js'
 import {
   addRecords,
+  asEditor,
   createTable,
   createTestDoc,
   createTestWorkspace,
@@ -111,6 +120,20 @@ async function failure(op: PagesOperation): Promise<Error> {
     return err as Error
   }
   throw new Error(`expected ${op.op} to be rejected, but it succeeded`)
+}
+
+/** What `act` returns, and how many writes and undos it sent. */
+async function countingWrites<T>(act: () => Promise<T>): Promise<{ result: T; writes: number }> {
+  const spies = [
+    spyOn(DocHandle.prototype, 'applyUserActions'),
+    spyOn(DocHandle.prototype, 'applyUserActionsById')
+  ]
+  try {
+    const result = await act()
+    return { result, writes: spies.reduce((sent, { mock }) => sent + mock.calls.length, 0) }
+  } finally {
+    for (const spy of spies) spy.mockRestore()
+  }
 }
 
 /** Fresh (post-write) meta read, row-major. */
@@ -262,10 +285,29 @@ describe('create_page', () => {
     })
     const spec = await layoutOf(viewRef)
     expect(spec.children?.[0]?.children).toEqual([
-      { leaf: refs[0] as number, size: 2 },
-      { leaf: refs[1] as number, size: 1 }
+      { leaf: refs[0] as number, size: 200 },
+      { leaf: refs[1] as number, size: 100 }
     ])
-    expect(spec.children?.[1]).toEqual({ leaf: refs[2] as number, size: 3 })
+    expect(spec.children?.[1]).toEqual({ leaf: refs[2] as number, size: 300 })
+  }, 60_000)
+
+  test('a row of size 2 is stored as twice the 100 Grist gives an unsized row, and set_page keeps it', async () => {
+    const widgets = [{ tableId: 'People' }, { tableId: 'Deals' }]
+    const { viewRef, refs } = await createPage({
+      name: 'Half weighted',
+      widgets,
+      layout: [{ widget: 0, size: 2 }, { widget: 1 }]
+    })
+    const rows = [{ leaf: refs[0] as number, size: 200 }, { leaf: refs[1] as number }]
+    expect((await layoutOf(viewRef)).children).toEqual(rows)
+
+    const { result } = await run({
+      op: 'set_page',
+      viewRef,
+      widgets: [...widgets, { tableId: 'Notes' }]
+    })
+    const added = result.resolvedSectionRefs?.[2] as number
+    expect((await layoutOf(viewRef)).children).toEqual([...rows, { leaf: added }])
   }, 60_000)
 
   test('an empty widgets list is a clear, actionable error (not a crash)', async () => {
@@ -337,6 +379,21 @@ describe('create_page', () => {
       layout: [{ columns: [0, 1], sizes: [1] }]
     })
     expect(sizes.message).toMatch(/2 column\(s\) but 1 size\(s\)/)
+
+    const unusable: Array<[number, LayoutRow[]]> = [
+      [0, [{ widget: 0, size: 0 }, { widget: 1 }]],
+      [-1, [{ widget: 0 }, { widget: 1, size: -1 }]],
+      [0, [{ columns: [0, 1], sizes: [1, 0] }]]
+    ]
+    for (const [size, layout] of unusable) {
+      const refused = await failure({
+        op: 'create_page',
+        name: 'BadLayout5',
+        widgets: [{ tableId: 'People' }, { tableId: 'Deals' }],
+        layout
+      })
+      expect(refused.message).toContain(`has a size of ${size}, but`)
+    }
 
     expect((await metaRows('_grist_Views')).length).toBe(pagesBefore)
   }, 60_000)
@@ -767,6 +824,18 @@ describe('set_page — layout and links', () => {
     const bare = await failure({ op: 'set_page', viewRef, layout: [{ widget: 0 }] })
     expect(bare.message).toMatch(/needs "widgets" beside it/)
 
+    const unusable: Array<[LayoutRow[], RegExp]> = [
+      [[{ columns: [0, 1, 2], sizes: [1, 1, 0] }], /set_page layout row 0 has a size of 0, but/],
+      [[{ columns: [0, 1] }], /omits widget index 2/]
+    ]
+    for (const [layout, message] of unusable) {
+      const { result, writes } = await countingWrites(() =>
+        failure({ op: 'set_page', viewRef, widgets: [...declared, { tableId: 'Notes' }], layout })
+      )
+      expect(result.message).toMatch(message)
+      expect(writes).toBe(0)
+    }
+
     // Every rejection wrote nothing: the round-tripped order still stands.
     expect(leaves(await layoutOf(viewRef))).toEqual([refs[1] as number, refs[0] as number])
   }, 60_000)
@@ -959,6 +1028,195 @@ describe('remove_page', () => {
     )
     expect(await columnsOf('Deals_summary_Title')).toContain('Titles')
     expect(await pageRow(viewRef)).toBeDefined()
+  }, 60_000)
+})
+
+describe('a widget whose table access rules hide from the caller', () => {
+  const REFUSED = /holds a widget whose table access rules hide from this API key's user/
+  const NOT_OWNER = 'user.Access != OWNER'
+  const META = [
+    '_grist_Views',
+    '_grist_Pages',
+    '_grist_Views_section',
+    '_grist_Views_section_field',
+    '_grist_Filters'
+  ]
+
+  const addRule = (own: string, tableId: string, aclFormula: string, text: string, colIds = '*') =>
+    rest(env, 'POST', `/docs/${own}/apply`, [
+      ['AddRecord', '_grist_ACLResources', -1, { tableId, colIds }],
+      ['AddRecord', '_grist_ACLRules', null, { resource: -1, aclFormula, permissionsText: text }]
+    ])
+
+  /** A document with the page "Mixed", which shows Open and Secret, and the page "Clear", which shows Open. */
+  async function twoPages() {
+    const own = await createTestDoc(env, wsId, 'DocHiddenWidget')
+    await createTable(env, own, 'Open', textColumns('A'))
+    await createTable(env, own, 'Secret', textColumns('S', 'Dept'))
+    const { applied } = await runApplySpec(env, {
+      docId: own,
+      operations: [
+        {
+          op: 'create_page',
+          name: 'Mixed',
+          widgets: [
+            { tableId: 'Open' },
+            { tableId: 'Secret', title: 'Payroll', filters: [{ colId: 'S', included: ['s'] }] }
+          ],
+          layout: [{ columns: [0, 1], sizes: [2, 1] }]
+        },
+        { op: 'create_page', name: 'Clear', widgets: [{ tableId: 'Open' }] }
+      ]
+    })
+    const [mixed, clear] = (applied ?? []).map((step) => step.resolvedViewRef as number)
+    return {
+      own,
+      mixed: mixed as number,
+      clear: clear as number,
+      secretSection: applied?.[0]?.resolvedSectionRefs?.[1] as number
+    }
+  }
+
+  const onlyOpen = (viewRef: number) => ({
+    op: 'set_page' as const,
+    viewRef,
+    widgets: [{ tableId: 'Open', title: 'Kept' }]
+  })
+  const removal = (viewRef: number) => ({ op: 'remove_page' as const, viewRef })
+  const stored = (own: string) => Promise.all(META.map((tableId) => records(env, own, tableId)))
+  const sectionsStored = async (own: string, viewRef: number) =>
+    (await records(env, own, '_grist_Views_section')).filter((s) => s.fields.parentId === viewRef)
+
+  test('set_page with widgets and remove_page are refused, and the page stays as the owner left it', async () => {
+    const { own, mixed, secretSection } = await twoPages()
+    await addRule(own, 'Secret', NOT_OWNER, '-R')
+
+    const sent = await asEditor(() =>
+      withDoc(env, own, async (opened) => [
+        opened.meta._grist_Views_section as TableDataAction,
+        await opened.fetchTable('_grist_Views_section')
+      ])
+    )
+    for (const sections of sent)
+      expect(rowsOf(sections).find((s) => s.id === secretSection)).toMatchObject({
+        parentId: mixed,
+        tableRef: 0,
+        title: ''
+      })
+
+    const before = await stored(own)
+    for (const operation of [
+      onlyOpen(mixed),
+      { ...onlyOpen(mixed), name: 'Renamed' },
+      { ...onlyOpen(mixed), layout: [{ widget: 0 }] },
+      removal(mixed)
+    ]) {
+      const { result: report, writes } = await countingWrites(() =>
+        asEditor(() => runApplySpec(env, { docId: own, operations: [operation] }))
+      )
+      expect(writes).toBe(0)
+      expect(report.success).toBe(false)
+      expect(report.message).toMatch(REFUSED)
+      expect(report.message).toContain(`${operation.op}: page ${mixed}`)
+      expect(report.undoToken).toBeUndefined()
+      expect(await stored(own)).toEqual(before)
+    }
+  }, 60_000)
+
+  test('the page can still be renamed and moved, and a page the caller sees in full reconciled and removed', async () => {
+    const { own, mixed, clear } = await twoPages()
+    await addRule(own, 'Secret', NOT_OWNER, '-R')
+    const before = await sectionsStored(own, mixed)
+    for (const operation of [
+      { op: 'set_page' as const, viewRef: mixed, name: 'Renamed' },
+      { op: 'set_page' as const, viewRef: mixed, position: 0 },
+      onlyOpen(clear),
+      removal(clear)
+    ]) {
+      const report = await asEditor(() =>
+        runApplySpec(env, { docId: own, operations: [operation] })
+      )
+      expect(report.message).toStartWith('Committed 1 operation')
+    }
+    expect(before).toHaveLength(2)
+    expect(await sectionsStored(own, mixed)).toEqual(before)
+    const views = await records(env, own, '_grist_Views')
+    expect(views.find((v) => v.id === mixed)?.fields.name).toBe('Renamed')
+    expect(views.some((v) => v.id === clear)).toBe(false)
+    const pages = await records(env, own, '_grist_Pages')
+    pages.sort((a, b) => Number(a.fields.pagePos) - Number(b.fields.pagePos))
+    expect(pages[0]?.fields.viewRef).toBe(mixed)
+  }, 60_000)
+
+  test('an owner who sees every table removes the widget, takes it back, and removes the page', async () => {
+    const { own, mixed } = await twoPages()
+    await addRule(own, 'Secret', NOT_OWNER, '-R')
+    const before = await stored(own)
+
+    const reconciled = await runApplySpec(env, { docId: own, operations: [onlyOpen(mixed)] })
+    expect(reconciled.applied?.[0]?.summary).toContain('1 removed')
+    const undone = await runApplySpec(env, {
+      docId: own,
+      mode: 'undo',
+      undoToken: reconciled.undoToken
+    })
+    expect(undone.success).toBe(true)
+    expect(await stored(own)).toEqual(before)
+
+    const removed = await runApplySpec(env, { docId: own, operations: [removal(mixed)] })
+    expect(removed.success).toBe(true)
+    expect(await sectionsStored(own, mixed)).toEqual([])
+  }, 60_000)
+
+  test('an owner under a rule for everyone is refused, by apply and by validate', async () => {
+    const { own, mixed } = await twoPages()
+    await addRule(own, 'Secret', 'True', '-R')
+    for (const operation of [onlyOpen(mixed), removal(mixed)]) {
+      const applied = await runApplySpec(env, { docId: own, operations: [operation] })
+      expect(applied.success).toBe(false)
+      expect(applied.message).toMatch(REFUSED)
+
+      const validated = await runApplySpec(env, {
+        docId: own,
+        mode: 'validate',
+        operations: [operation]
+      })
+      expect(validated.success).toBe(true)
+      expect(validated.validation?.ok).toBe(false)
+      expect(validated.validation?.structuralError).toMatch(REFUSED)
+    }
+  }, 60_000)
+
+  test('a widget with one hidden column is still the caller’s to remove', async () => {
+    const { own, mixed } = await twoPages()
+    await addRule(own, 'Secret', NOT_OWNER, '-R', 'S')
+    const report = await asEditor(() =>
+      runApplySpec(env, { docId: own, operations: [onlyOpen(mixed)] })
+    )
+    expect(report.applied?.[0]?.summary).toContain('1 removed')
+  }, 60_000)
+
+  test('where a default rule hides the metadata, remove_page fails with Grist’s own refusal before any write', async () => {
+    const { own, clear } = await twoPages()
+    await addRule(own, '*', NOT_OWNER, '-R')
+    await addRule(own, 'Open', NOT_OWNER, '+R')
+    const before = await stored(own)
+    const { result: report, writes } = await countingWrites(() =>
+      asEditor(() => runApplySpec(env, { docId: own, operations: [removal(clear)] }))
+    )
+
+    expect(writes).toBe(0)
+    expect(report.message).toContain('Blocked by table read access rules')
+    expect(report.message).not.toMatch(REFUSED)
+    expect(report).toMatchObject({
+      success: false,
+      partial: false,
+      failedOpIndex: 0,
+      applied: [],
+      reverted: { attempted: false, reverted: false, note: 'nothing to undo' }
+    })
+    expect(report.undoToken).toBeUndefined()
+    expect(await stored(own)).toEqual(before)
   }, 60_000)
 })
 

@@ -48,7 +48,7 @@ import {
 
 /**
  * One row of a page layout: a full-width widget, or 2+ side-by-side columns.
- * `size` / `sizes` are relative weights (Grist's BoxSpec `size`), not pixels.
+ * `size` / `sizes` are relative weights, not pixels; stored multiplied by 100 as Grist's BoxSpec `size`.
  */
 export type LayoutRow = { widget: number; size?: number } | { columns: number[]; sizes?: number[] }
 
@@ -182,6 +182,8 @@ export function declaredTable(
   return { tableId: String(source.tableId ?? ''), groupBy }
 }
 
+const UNSIZED_BOX_WEIGHT = 100
+
 /** Every widget id a layout references, in order (a row contributes its widget, or all its columns). */
 function layoutItems(rows: LayoutRow[]): number[] {
   return rows.flatMap((r) => ('widget' in r ? [r.widget] : r.columns))
@@ -194,23 +196,28 @@ function layoutItems(rows: LayoutRow[]): number[] {
  * intended. `resolve` maps a widget slot to the sectionRef it ended up with.
  */
 function buildLayoutSpec(rows: LayoutRow[], resolve: (slot: number) => number): BoxSpec {
+  const box = (slot: number, size: number | undefined): BoxSpec => ({
+    leaf: resolve(slot),
+    ...(size === undefined ? {} : { size: size * UNSIZED_BOX_WEIGHT })
+  })
   return {
     children: rows.map((r) =>
       'widget' in r
-        ? { leaf: resolve(r.widget), ...(r.size === undefined ? {} : { size: r.size }) }
-        : {
-            children: r.columns.map((w, i) => {
-              const size = r.sizes?.[i]
-              return { leaf: resolve(w), ...(size === undefined ? {} : { size }) }
-            })
-          }
+        ? box(r.widget, r.size)
+        : { children: r.columns.map((w, i) => box(w, r.sizes?.[i])) }
     )
   }
 }
 
-/** Layout leaves are 0-based widget indexes; every widget placed exactly once, sizes aligned. */
+/** Layout leaves are 0-based widget indexes; every widget placed exactly once, sizes aligned and above 0. */
 function assertWidgetLayout(opName: string, rows: LayoutRow[], widgetCount: number): void {
   for (const [i, row] of rows.entries()) {
+    const unusable = ('widget' in row ? [row.size ?? 1] : (row.sizes ?? [])).find((s) => s <= 0)
+    if (unusable !== undefined)
+      throw new Error(
+        `${opName} layout row ${i} has a size of ${unusable}, but a size is a share of the page and ` +
+          'must be above 0. Give a number such as 0.5, 1 or 2, or omit "size" or "sizes" for equal shares.'
+      )
     if ('widget' in row || row.sizes === undefined) continue
     if (row.sizes.length !== row.columns.length)
       throw new Error(
@@ -1578,6 +1585,19 @@ export async function executePagesOp(
   doc: DocHandle,
   apply: ApplyRecorder
 ): Promise<PagesOpResult> {
+  if (
+    (op.op === 'remove_page' || (op.op === 'set_page' && op.widgets)) &&
+    metaRows(await doc.fetchTable('_grist_Views_section')).some(
+      (s) => s.parentId === op.viewRef && !s.tableRef
+    )
+  )
+    throw new Error(
+      `${op.op}: page ${op.viewRef} holds a widget whose table access rules hide from this API key's ` +
+        "user, so this operation cannot change or remove the page's widgets with this key. Fix: have a " +
+        'user who can see the table make the change, or change the rule. To rename or move the page, ' +
+        'use set_page with "name" or "position" and no "widgets".'
+    )
+
   switch (op.op) {
     case 'create_page':
       return createPage({ ...op, widgets: op.widgets.map(withImpliedType) }, doc, apply)

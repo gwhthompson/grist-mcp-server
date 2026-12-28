@@ -342,7 +342,12 @@ jobs:
           SUFFIX: ${{ matrix.suffix }}
           EXE: ${{ matrix.exe }}
         run: |
-          unzip -q release/*-"$SUFFIX".mcpb -d bundle
+          # Git Bash may have no unzip; 7z can lose the executable bit elsewhere
+          if [ "$PLATFORM" = win32 ]; then
+            7z x -bso0 -obundle release/*-"$SUFFIX".mcpb
+          else
+            unzip -q release/*-"$SUFFIX".mcpb -d bundle
+          fi
           COMMAND=$(jq -rb --arg platform "$PLATFORM" '
             .server.mcp_config | .platform_overrides[$platform].command // .command
             | sub("\\$\\{__dirname\\}"; "./bundle")' bundle/manifest.json)

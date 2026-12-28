@@ -35,6 +35,7 @@ const savedEnv = { url: process.env.GRIST_URL, key: process.env.GRIST_API_KEY }
 beforeAll(async () => {
   stub = Bun.serve({
     port: 0,
+    hostname: '127.0.0.1',
     fetch(req, server) {
       if (server.upgrade(req, { data: undefined })) return
       const path = new URL(req.url).pathname.replace(/^\/api/, '')
@@ -158,6 +159,7 @@ describe('a redirect is refused, because following one loses the API key or the 
     let reached = 0
     const elsewhere = Bun.serve({
       port: 0,
+      hostname: '127.0.0.1',
       fetch: () => {
         reached++
         return Response.json([])
@@ -278,7 +280,11 @@ describe('tool-specific error paths', () => {
 
   test('sql lane: rows from a document it could not wait for come with a note that says so', async () => {
     const records = [{ fields: { N: 7 } }]
-    const noSockets = Bun.serve({ port: 0, fetch: () => Response.json({ records }) })
+    const noSockets = Bun.serve({
+      port: 0,
+      hostname: '127.0.0.1',
+      fetch: () => Response.json({ records })
+    })
     const env = { baseUrl: `http://127.0.0.1:${noSockets.port}`, apiKey: 'x' }
     const report = await runQuery(env, { docId: DOC, sql: 'select N from T' })
     noSockets.stop(true)
@@ -402,6 +408,7 @@ describe('a document that opens at a worker', () => {
     lookup = namesPath(WORKER)
     grist = Bun.serve<{ path: string }>({
       port: 0,
+      hostname: '127.0.0.1',
       fetch(req, server) {
         const { pathname: path } = new URL(req.url)
         if (req.headers.has('upgrade') && path !== '/dead/') {
@@ -473,6 +480,7 @@ describe('a document that opens at a worker', () => {
     let reached = 0
     const elsewhere = Bun.serve({
       port: 0,
+      hostname: '127.0.0.1',
       fetch: () => {
         reached++
         return new Response('')
@@ -622,6 +630,7 @@ describe('env + transport edges (pure)', () => {
     const sent: Array<string | null> = []
     const server = Bun.serve({
       port: 0,
+      hostname: '127.0.0.1',
       fetch(req) {
         sent.push(req.headers.get('authorization'))
         return Response.json([])
@@ -700,6 +709,7 @@ describe('env + transport edges (pure)', () => {
   test('ws: a server that redirects says a WebSocket follows none', async () => {
     const redirecting = Bun.serve({
       port: 0,
+      hostname: '127.0.0.1',
       fetch: () => Response.redirect('https://grist.example.com/', 301)
     })
     const baseUrl = `http://127.0.0.1:${redirecting.port}`
@@ -729,6 +739,7 @@ describe('env + transport edges (pure)', () => {
   test('a socket closed with a code before the handshake says so and does not blame the key', async () => {
     const restarting = Bun.serve({
       port: 0,
+      hostname: '127.0.0.1',
       fetch: (req, server) => (server.upgrade(req) ? undefined : new Response('')),
       websocket: { open: (ws) => ws.close(1012, 'Service Restart'), message() {} }
     })

@@ -42,6 +42,14 @@ async function sql<T>(docId: string, query: string, args: unknown[] = []): Promi
   return res.records.map((r) => (r.fields ?? (r as unknown)) as T)
 }
 
+/** Grist's reads of the document wait their turn behind this one, which it stops after a second. */
+function holdReads(docId: string): void {
+  const endless = 'SELECT 1 UNION ALL SELECT n FROM endless'
+  sql(docId, `WITH RECURSIVE endless(n) AS (${endless}) SELECT count(*) FROM endless`).catch(
+    () => undefined
+  )
+}
+
 const tableIds = async (docId: string): Promise<string[]> =>
   (await sql<{ tableId: string }>(docId, 'SELECT tableId FROM _grist_Tables')).map((t) => t.tableId)
 
@@ -2096,10 +2104,23 @@ describe('mode:"undo"', () => {
     ]
     const real = WsConnection.prototype.call
     let engineErrors: string[] = []
+    let undosReady = 0
+    let firstMayGo = Promise.withResolvers<void>()
     const spy = spyOn(WsConnection.prototype, 'call').mockImplementation(async function (
       this: WsConnection,
       ...args
     ) {
+      const turn = args[0] === 'applyUserActionsById' ? ++undosReady : 0
+      if (turn === 1) await firstMayGo.promise
+      if (turn === 2) {
+        // So Grist looks up the second undo when it has run the first but not checked it, and refuses both.
+        holdReads(docId)
+        await Bun.sleep(250)
+        firstMayGo.resolve()
+        await Bun.sleep(250)
+        holdReads(docId)
+        await Bun.sleep(250)
+      }
       try {
         return await real.apply(this, args)
       } catch (err) {
@@ -2108,14 +2129,16 @@ describe('mode:"undo"', () => {
       }
     })
     try {
-      // Whether the two overlap inside Grist is a matter of milliseconds, so race until they do.
-      for (let attempt = 0; attempt < 300; attempt++) {
+      const deadline = Date.now() + 60_000
+      for (let attempt = 0; Date.now() < deadline; attempt++) {
         const added = await runApplySpec(env, {
           docId,
           operations: [{ op: 'add_records', tableId: 'Raced', records: [{ N: attempt }] }]
         })
         const token = added.undoToken as Token
         engineErrors = []
+        undosReady = 0
+        firstMayGo = Promise.withResolvers<void>()
         const outcomes = await Promise.allSettled([undo(docId, token), undo(docId, token)])
         if (!Bun.deepEquals(engineErrors.sort(), overlapErrors)) continue
 
@@ -2130,7 +2153,7 @@ describe('mode:"undo"', () => {
         expect((await undo(docId, token)).success).toBe(true)
         return
       }
-      throw new Error('300 pairs of concurrent undos never overlapped inside Grist')
+      throw new Error('60 seconds of concurrent undos never overlapped inside Grist')
     } finally {
       spy.mockRestore()
     }
@@ -2138,23 +2161,30 @@ describe('mode:"undo"', () => {
 })
 
 describe('a write Grist stores and then fails, because another undo overlapped it', () => {
-  const rowCount = async (docId: string) =>
-    (await sql<{ n: number }>(docId, 'SELECT count(*) AS n FROM Mine'))[0]?.n as number
-
-  async function docWithTwoTables(name: string): Promise<string> {
+  async function docWithTwoTables(name: string, rows = 1): Promise<string> {
     const docId = await createTestDoc(env, wsId, name)
     await createTable(env, docId, 'Mine', intColumns('N'))
     await createTable(env, docId, 'Theirs', intColumns('N'))
-    await addRecords(env, docId, 'Mine', [{ N: 1 }])
+    await addRecords(
+      env,
+      docId,
+      'Mine',
+      Array.from({ length: rows }, () => ({ N: 1 }))
+    )
     await addRecords(env, docId, 'Theirs', [{ N: 1 }])
     return docId
   }
 
-  /** Another client undoes its own change over and over while the target call of `run` is in flight. */
+  /**
+   * Another client undoes its own change while the target call of `run` is in flight: once the document
+   * shows a row in which that call stores N = `stored`, or, without `stored`, just before it stores any.
+   * An undo sent sooner than that leaves the call alone, and holds one of the 10 requests Grist takes at once.
+   */
   async function overlapped(
     docId: string,
     isTarget: (method: string, args: unknown[]) => boolean,
-    run: () => ReturnType<typeof runApplySpec>
+    run: () => ReturnType<typeof runApplySpec>,
+    stored?: number
   ) {
     const other = await WsConnection.connect(env)
     const { docFD } = (await other.call('openDoc', docId)) as { docFD: number }
@@ -2162,6 +2192,10 @@ describe('a write Grist stores and then fails, because another undo overlapped i
       ['UpdateRecord', 'Theirs', 1, { N: 2 }]
     ])) as ApplyResult
     const real = WsConnection.prototype.call
+    const undoTheirs = () =>
+      real
+        .call(other, 'applyUserActionsById', docFD, [theirs.actionNum], [theirs.actionHash], true)
+        .catch(() => undefined)
     let targetSeen = false
     let engineError: string | undefined
     const spy = spyOn(WsConnection.prototype, 'call').mockImplementation(async function (
@@ -2169,9 +2203,14 @@ describe('a write Grist stores and then fails, because another undo overlapped i
       method,
       ...args
     ) {
-      const call = real.call(this, method, ...args)
-      if (targetSeen || !isTarget(method, args)) return call
+      if (targetSeen || !isTarget(method, args)) return real.call(this, method, ...args)
       targetSeen = true
+      if (stored === undefined) {
+        holdReads(docId)
+        await Bun.sleep(500)
+        undoTheirs()
+      }
+      const call = real.call(this, method, ...args)
       let inFlight = true
       call
         .catch((err: Error) => {
@@ -2180,13 +2219,14 @@ describe('a write Grist stores and then fails, because another undo overlapped i
         .finally(() => {
           inFlight = false
         })
-      const undos: Promise<unknown>[] = []
-      while (inFlight) {
-        const undoOfTheirs = [docFD, [theirs.actionNum], [theirs.actionHash], true]
-        undos.push(real.call(other, 'applyUserActionsById', ...undoOfTheirs).catch(() => undefined))
+      while (stored !== undefined && inFlight) {
+        const rows = await sql(docId, 'SELECT id FROM Mine WHERE N = ? LIMIT 1', [stored])
+        if (rows.length > 0) break
         await Bun.sleep(1)
       }
-      await Promise.all(undos)
+      await undoTheirs()
+      // Stored right after the call, so that the document's newest action is not the call's own.
+      await undoTheirs()
       return call
     })
     try {
@@ -2198,78 +2238,100 @@ describe('a write Grist stores and then fails, because another undo overlapped i
     }
   }
 
-  test('an apply: rolled back with the applies before it, though access rules censor the history', async () => {
-    const docId = await docWithTwoTables('DocOverlappedApply')
-    await addAccessRule(docId, 'Theirs', 'rec.N == 12345', '-R')
-    expect((await historyOf(docId)).censored).toBe(true)
+  test.each<[string, number, number | undefined, string, RegExp]>([
+    [
+      'an apply: rolled back with the applies before it, though access rules censor the history',
+      5000,
+      7,
+      'no active bundle',
+      /^Operation 1 \(add_records\) failed: another undo on this document overlapped this write, so Grist stored it as action #\d+ but returned an error in place of its result\. Grist applied the rollback/
+    ],
+    [
+      'an apply overlapped before Grist stores it: refused, and rolled back with the applies before it',
+      1,
+      undefined,
+      "Cannot read properties of null (reading 'isDirect')",
+      /^Operation 1 \(add_records\) failed: another write was in progress on this document, so Grist did not apply this one\. Grist applied the rollback/
+    ]
+  ])(
+    '%s',
+    async (_name, length, stored, gristError, message) => {
+      const docId = await docWithTwoTables('DocOverlappedApply')
+      await addAccessRule(docId, 'Theirs', 'rec.N == 12345', '-R')
+      expect((await historyOf(docId)).censored).toBe(true)
 
-    for (let attempt = 0; attempt < 300; attempt++) {
-      const { outcome, engineError } = await overlapped(
-        docId,
-        (method, args) =>
-          method === 'applyUserActions' && JSON.stringify(args).includes('BulkAddRecord'),
-        () =>
-          runApplySpec(env, {
-            docId,
-            operations: [
-              { op: 'update_where', tableId: 'Mine', where: { N: 1 }, set: { N: 2 } },
-              {
-                op: 'add_records',
-                tableId: 'Mine',
-                records: Array.from({ length: 1000 }, () => ({ N: 7 }))
-              }
-            ]
-          })
-      )
-      if (outcome.status === 'rejected') throw outcome.reason
-      const result = outcome.value
-      if (result.success) {
-        const { actionNums, actionHashes } = result.undoToken as Token
-        await withDoc(env, docId, (doc) => doc.applyUserActionsById(actionNums, actionHashes, true))
-        continue
-      }
-      expect(result.failedOpIndex).toBe(1)
-      expect(result.reverted?.reverted).toBe(true)
-      expect(await sql(docId, 'SELECT N FROM Mine')).toEqual([{ N: 1 }])
-      if (engineError !== 'no active bundle') {
-        expect(result.message).toMatch(
-          /^Operation 1 \(add_records\) failed: another write was in progress on this document, so Grist did not apply this one\. Grist applied the rollback/
+      const deadline = Date.now() + 90_000
+      while (Date.now() < deadline) {
+        const { outcome, engineError } = await overlapped(
+          docId,
+          (method, args) =>
+            method === 'applyUserActions' && JSON.stringify(args).includes('BulkAddRecord'),
+          () =>
+            runApplySpec(env, {
+              docId,
+              operations: [
+                { op: 'update_where', tableId: 'Mine', where: { N: 1 }, set: { N: 2 } },
+                {
+                  op: 'add_records',
+                  tableId: 'Mine',
+                  records: Array.from({ length }, () => ({ N: 7 }))
+                }
+              ]
+            }),
+          stored
         )
-        continue
+        if (outcome.status === 'rejected') throw outcome.reason
+        const result = outcome.value
+        if (result.success) {
+          expect(engineError).toBeUndefined()
+          const { actionNums, actionHashes } = result.undoToken as Token
+          await withDoc(env, docId, (doc) =>
+            doc.applyUserActionsById(actionNums, actionHashes, true)
+          )
+          continue
+        }
+        expect(result.failedOpIndex).toBe(1)
+        expect(result.reverted?.reverted).toBe(true)
+        expect(await sql(docId, 'SELECT N FROM Mine')).toEqual([{ N: 1 }])
+        expect(engineError).toBe(gristError)
+        expect(result.message).toMatch(message)
+        return
       }
-      expect(result.message).toMatch(
-        /^Operation 1 \(add_records\) failed: another undo on this document overlapped this write, so Grist stored it as action #\d+ but returned an error in place of its result\. Grist applied the rollback/
-      )
-      return
-    }
-    throw new Error('Grist never failed a stored apply in 300 overlaps')
-  }, 120_000)
+      throw new Error('Grist never failed an overlapped apply in 90 seconds of overlaps')
+    },
+    120_000
+  )
 
   test('an undo: reported as landed, and the token is spent', async () => {
-    const docId = await docWithTwoTables('DocOverlappedUndo')
-    for (let attempt = 0; attempt < 300; attempt++) {
-      const before = await rowCount(docId)
-      const added = await runApplySpec(env, {
+    const docId = await docWithTwoTables('DocOverlappedUndo', 5000)
+    const deadline = Date.now() + 90_000
+    while (Date.now() < deadline) {
+      const changed = await runApplySpec(env, {
         docId,
         operations: [
           {
-            op: 'add_records',
+            op: 'update_where',
             tableId: 'Mine',
-            records: Array.from({ length: 200 }, () => ({ N: 7 }))
+            where: { N: 1 },
+            set: { N: 2 },
+            maxRows: 5000
           }
         ]
       })
-      const token = added.undoToken as Token
+      const token = changed.undoToken as Token
       const { outcome, engineError } = await overlapped(
         docId,
         (method) => method === 'applyUserActionsById',
-        () => undo(docId, token)
+        () => undo(docId, token),
+        1
       )
-      const landed = outcome.status === 'fulfilled'
-      expect(await rowCount(docId)).toBe(before + (landed ? 0 : 200))
-      if (engineError !== 'no active bundle' || !landed) continue
-
+      if (outcome.status === 'rejected') throw outcome.reason
       expect(outcome.value.success).toBe(true)
+      expect(await sql(docId, 'SELECT N, count(*) AS total FROM Mine GROUP BY N')).toEqual([
+        { N: 1, total: 5000 }
+      ])
+      if (engineError !== 'no active bundle') continue
+
       const recordedUndo = (await historyOf(docId)).actions.find(
         (action) => action.isUndo && action.otherId === token.actionNums[0]
       )
@@ -2277,7 +2339,7 @@ describe('a write Grist stores and then fails, because another undo overlapped i
       await expect(undo(docId, token)).rejects.toThrow(/already records an undo of this token/)
       return
     }
-    throw new Error('Grist never failed a stored undo in 300 overlaps')
+    throw new Error('Grist never failed a stored undo in 90 seconds of overlaps')
   }, 120_000)
 })
 

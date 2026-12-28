@@ -2,8 +2,9 @@
  * The process shell (src/bin.ts), spawned for real and driven over stdio with
  * no Grist behind it: the protocol comes up, the identity and instructions are
  * right, tools are listed, a bad call is rejected before any network, closing
- * stdin ends the process cleanly, and a missing key, or one that a .env file in
- * the launch folder could send elsewhere, is refused at the door.
+ * stdin ends the process cleanly, and a missing key, an address it cannot use, or
+ * a key that a .env file in the launch folder could send elsewhere, is refused at
+ * the door.
  * No Docker — everything here fails before, or instead of, reaching Grist.
  */
 
@@ -92,6 +93,29 @@ describe('bin.ts over stdio', () => {
     expect(stderr).toContain('failed to start')
     expect(stderr).toContain('GRIST_API_KEY')
   }, 30_000)
+
+  test.each([
+    ['https://docs.getgrist.com', 'https://docs.getgrist.com'],
+    ['https://team.getgrist.com/', 'https://team.getgrist.com'],
+    ['https://grist.example/grist/o/team', 'https://grist.example/grist/o/team'],
+    ['http://localhost:8484', 'http://localhost:8484'],
+    ['http://[::1]:8484', 'http://[::1]:8484'],
+    ['http://user:p@ss@nas:8484', 'http://nas:8484'],
+    ['HTTPS://GRIST.EXAMPLE', 'HTTPS://GRIST.EXAMPLE'],
+    [' http://user:p@ss@nas:8484/ \n', 'http://nas:8484']
+  ])(
+    'starts with GRIST_URL %j',
+    async (GRIST_URL, shown) => {
+      const proc = Bun.spawn(['bun', 'src/bin.ts'], {
+        env: { ...ENV, GRIST_URL },
+        stdin: 'ignore',
+        stderr: 'pipe'
+      })
+      expect(await new Response(proc.stderr).text()).toEndWith(` on stdio (${shown})\n`)
+      expect(await proc.exited).toBe(0)
+    },
+    30_000
+  )
 })
 
 describe('a .env file in the launch folder', () => {
@@ -210,11 +234,6 @@ describe('a .env file in the launch folder', () => {
     ['HTTP_PROXY', 'alone', () => [{ '.env': `HTTP_PROXY=${url}` }, proxied]],
     ['http_proxy', 'alone', () => [{ '.env': `http_proxy=${url}` }, proxied]],
     ['ALL_PROXY', 'alone', () => [{ '.env': `ALL_PROXY=${url}` }, proxied]],
-    [
-      'HTTPS_PROXY',
-      'beside an address with no http://',
-      () => [{ '.env': `HTTPS_PROXY=${url}` }, { ...key, GRIST_URL: 'grist.example:8484' }]
-    ],
     [
       'HTTPS_PROXY',
       'beside certificate checks that the client turned off',
@@ -343,6 +362,61 @@ describe('a .env file in the launch folder', () => {
     )
     expect(stderr).toContain('on stdio (https://grist.example)')
   }, 30_000)
+
+  test.each([
+    ['GRIST_URL', ''],
+    ['GRIST_URL', ' '],
+    ['GRIST_URL', `\${user_config.grist_base_url}`],
+    ['GRIST_URL', 'grist.example'],
+    ['GRIST_URL', 'grist.example:8484'],
+    ['GRIST_URL', 'https://'],
+    ['GRIST_URL', 'ftp://grist.example'],
+    ['GRIST_URL', 'http://user:p@ss@nas:99999'],
+    ['GRIST_URL', 'user:p@ss@nas:8484'],
+    ['GRIST_URL', 'https:user:p@ss@nas'],
+    ['GRIST_URL', 'https:\t//user:p@ss@nas'],
+    ['GRIST_URL', 'https://user:p/ss@nas'],
+    ['GRIST_URL', 'https://user:p@ss/word@nas'],
+    ['GRIST_URL', 'https://user:12/pw@nas'],
+    ['GRIST_URL', 'https://user:12/pw@nas/..'],
+    ['GRIST_URL', 'https://user:#pw@nas'],
+    ['GRIST_URL', 'https://tok/pw@nas'],
+    ['GRIST_URL', 'https://nas me@elsewhere'],
+    ['GRIST_URL', 'https://nas /'],
+    ['GRIST_URL', 'https://nas/o/te am'],
+    ['GRIST_URL', 'https://nas/o/a@b'],
+    ['GRIST_URL', 'https://nas\\@elsewhere'],
+    ['GRIST_URL', 'https://nas/?x=1'],
+    ['GRIST_URL', 'https://nas/#x'],
+    ['GRIST_URL', 'https://nas?x=1'],
+    ['GRIST_URL', 'https://nas#x'],
+    ['GRIST_URL', 'http://https://nas'],
+    ['GRIST_URL', 'http://https:/nas'],
+    ['GRIST_URL', 'https://nas,https://elsewhere'],
+    ['GRIST_URL', 'https:///o/team'],
+    ['GRIST_URL', 'https://\\o/team'],
+    ['GRIST_URL', 'https://nas/o\\team'],
+    ['GRIST_URL', 'view-source:https://nas'],
+    ['GRIST_BASE_URL', ''],
+    ['GRIST_BASE_URL', 'grist.example']
+  ])(
+    'that sets a proxy gains nothing from %s=%j, which the server refuses',
+    async (setting, address) => {
+      const stderr = await launch(
+        { '.env': `HTTP_PROXY=${url}\nHTTPS_PROXY=${url}` },
+        { ...key, GRIST_BASE_URL: 'http://grist.example', [setting]: address }
+      )
+      expect(stderr).toBe(
+        `grist-mcp-server failed to start: ${setting} is blank or is not a valid address. It must be the ` +
+          'address of your Grist, with one https:// or http:// at the start and no other //. Leave out any ' +
+          'user name, password or @, and anything from a ? or # on. Enter https://docs.getgrist.com for Grist ' +
+          "Cloud, or your own server's address, such as https://grist.example.com. In Claude Desktop this is " +
+          'the Grist URL setting.\n'
+      )
+      expect(requests).toEqual([])
+    },
+    30_000
+  )
 
   test.each([
     ['HTTPS_PROXY', 'on', '1'],

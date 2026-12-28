@@ -18,16 +18,29 @@ export const HOSTED_GRIST_URL = 'https://docs.getgrist.com'
 
 const TRAILING_SLASHES = /\/+$/
 /** Never sent, because the key takes the Authorization header. Dropped so that no message shows it. */
-const USER_AND_PASSWORD = /^\s*([a-z]+:[/\\]+)?[^/\\?#]*@/i
+const USER_AND_PASSWORD = /^([a-z]+:\/\/)[^\s/\\?#]*@/i
+/** Leaves a URL parser no host to read but the text between "://" and the next slash. */
+const USABLE_ADDRESS =
+  /^https?:\/\/(?:\[[\da-f:.]+\]|[^\s\p{Cc}/\\@?#:%]+)(?::\d+)?(?:\/[^\s\p{Cc}/\\@?#]+)*$/iu
 
 /**
  * GRIST_URL is canonical; 2.x's GRIST_BASE_URL still works; with neither set
  * the server talks to hosted Grist, as 2.x did. Only the API key has no default.
  */
 export function getEnv(): GristEnv {
-  const baseUrl = (process.env.GRIST_URL || process.env.GRIST_BASE_URL || HOSTED_GRIST_URL)
+  const setting = process.env.GRIST_URL === undefined ? 'GRIST_BASE_URL' : 'GRIST_URL'
+  const baseUrl = (process.env[setting] ?? HOSTED_GRIST_URL)
+    .trim()
     .replace(USER_AND_PASSWORD, '$1')
     .replace(TRAILING_SLASHES, '')
+  if (!USABLE_ADDRESS.test(baseUrl) || !URL.canParse(baseUrl)) {
+    throw new Error(
+      `${setting} is blank or is not a valid address. It must be the address of your Grist, with one ` +
+        'https:// or http:// at the start and no other //. Leave out any user name, password or @, and ' +
+        `anything from a ? or # on. Enter ${HOSTED_GRIST_URL} for Grist Cloud, or your own server's ` +
+        'address, such as https://grist.example.com. In Claude Desktop this is the Grist URL setting.'
+    )
+  }
   const apiKey = process.env.GRIST_API_KEY
   if (!apiKey) {
     throw new Error(

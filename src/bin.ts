@@ -33,7 +33,6 @@ const DOTENV_FILES = ['', '.development', '.production', '.test'].flatMap((mode)
 const CONNECTION_VARIABLE =
   /^(?:GRIST_(?:(?:BASE_)?URL|API_KEY)|NODE_TLS_REJECT_UNAUTHORIZED|BUN_CONFIG_VERBOSE_FETCH)$/i
 const HTTP_PROXY = /^(?:HTTP|ALL)_PROXY$/i
-/** Bun's fetch uses this one, unencrypted, for an address with no scheme too, such as "localhost:8484". */
 const HTTPS_PROXY = /^(?:HTTPS|ALL)_PROXY$/i
 /** With the checks off, a proxy can read what an https:// server is sent. Bun 1.3 takes "false" too. */
 const CERTIFICATE_CHECKS_OFF = /^(?:0|false)$/

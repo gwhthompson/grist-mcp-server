@@ -636,19 +636,59 @@ describe('env + transport edges (pure)', () => {
 
     const url = process.env.GRIST_URL
     try {
-      for (const [address, shown] of [
-        [`${env.baseUrl}/o/team/`, `http://${host}/o/team`],
-        ['http://user:p@ss@nas:99999', 'http://nas:99999'],
-        ['user:p@ss@nas:8484', 'nas:8484'],
-        ['https://nas/o/a@b', 'https://nas/o/a@b'],
-        ['https://nas\\@elsewhere', 'https://nas\\@elsewhere']
-      ]) {
-        process.env.GRIST_URL = address
-        expect(getEnv().baseUrl).toBe(shown as string)
-      }
+      process.env.GRIST_URL = `${env.baseUrl}/o/team/`
+      expect(getEnv().baseUrl).toBe(`http://${host}/o/team`)
     } finally {
       process.env.GRIST_URL = url
     }
+  })
+
+  test('getEnv accepts only an address whose host is the text after its ://', () => {
+    const slash = ['', '/', '\\']
+    const pieces = [
+      ['https:', 'http:\t', 'http://https:'],
+      slash,
+      slash,
+      slash,
+      ['', 'user:p@ss@', 'nas me@', 'user:12/pw@', 'user:12\\pw@', 'user:?pw@', 'user:#pw@'],
+      ['', 'nas', 'nas:8484', '[::1]:8484'],
+      [
+        '',
+        '/',
+        '/o/team/',
+        '/..',
+        '/%2e%2e',
+        '\\..',
+        '\\o/team',
+        '//o',
+        '/a@b',
+        '/?x=1',
+        '/#x',
+        '/\t/'
+      ]
+    ]
+    const values = pieces.reduce(
+      (starts, ends) => [...new Set(starts.flatMap((start) => ends.map((end) => start + end)))],
+      ['']
+    )
+    const wrong: string[] = []
+    let accepted = 0
+    const url = process.env.GRIST_URL
+    for (const value of values) {
+      process.env.GRIST_URL = value
+      let baseUrl: string
+      try {
+        baseUrl = getEnv().baseUrl
+      } catch {
+        continue
+      }
+      accepted++
+      const written = /:\/\/(?:[^\s/\\?#]*@)?([^/\\?#@]*)/.exec(value)?.[1]
+      if (URL.parse(baseUrl)?.host !== written || /[@?#\p{Cc}]/u.test(baseUrl)) wrong.push(value)
+    }
+    process.env.GRIST_URL = url
+    expect(wrong).toEqual([])
+    expect(accepted).toBe(49)
   })
 
   test('ws: a connection failure is reported as one, not as a hang', async () => {

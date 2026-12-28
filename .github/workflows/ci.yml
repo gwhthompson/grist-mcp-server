@@ -356,7 +356,7 @@ jobs:
           SETTINGS=()
           while IFS= read -r setting; do SETTINGS+=("$setting"); done < <(jq -rb '
             .user_config as $fields | .server.mcp_config.env | to_entries[]
-            | "\(.key)=\(.value | sub("\\$\\{user_config\\.(?<field>\\w+)\\}"; $fields[.field].default // "smoke"))"' bundle/manifest.json)
+            | "\(.key)=\(.value | sub("\\$\\{user_config\\.(?<field>\\w+)\\}"; $fields[.field].default // "https://smoke.invalid"))"' bundle/manifest.json)
 
           printf '%s\n' \
             '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"smoke","version":"0"}}}' \

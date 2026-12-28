@@ -62,7 +62,7 @@ GRIST_API_KEY=… GRIST_URL=… bun src/bin.ts     # or: bun run dev (watch)
 | Variable | Required | Meaning |
 |----------|----------|---------|
 | `GRIST_API_KEY` | yes | Your Grist API key (Profile Settings → API). |
-| `GRIST_URL` | no | Server origin. Default `https://docs.getgrist.com`; self-hosted: your URL, including the org subdomain on multi-org hosts. `GRIST_BASE_URL` is accepted as an alias. |
+| `GRIST_URL` | no | Server origin. Default `https://docs.getgrist.com`, except in the Claude Desktop bundle, which has no default and asks for the address; self-hosted: your URL, including the org subdomain on multi-org hosts. Give it one `https://` or `http://` at the start, no other `//`, and no user name, password, `@`, `?` or `#`: the server does not start on a blank address or one it cannot use. `GRIST_BASE_URL` is accepted as an alias when `GRIST_URL` is not set. |
 
 The key is never returned in a tool result. It is sent to `GRIST_URL`, and to one other place: some servers, Grist Cloud among them, open documents on separate workers, so when `GRIST_URL` answers that it does not open a document, the key is also sent to the worker address it names for that document. That address must be `https://`, or have the same scheme, host and port as `GRIST_URL`. Any other is refused.
 
@@ -153,13 +153,13 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) and [COMPATIBILITY.md](COMPATIBILITY.md) 
 
 ## Troubleshooting
 
-**Server won't start:** `GRIST_API_KEY` is missing, or the process is not running under Bun. Under Node the server exits at startup with a message naming the fix: launch with `bunx grist-mcp-server`, or use the release binary.
+**Server won't start:** `GRIST_API_KEY` is missing, `GRIST_URL` is blank or is an address the server cannot use (see [Configuration](#configuration)), or the process is not running under Bun. Under Bun, a `.env` file in the folder the server is started from can set the address too: set `BUN_OPTIONS=--env-file=/dev/null` in the server's environment in your MCP client to leave that file unread. Under Node the server exits at startup with a message naming the fix: launch with `bunx grist-mcp-server`, or use the release binary.
 
 **Authentication fails:** check the key in Grist under Profile Settings → API.
 
 **Empty workspace list:** `GRIST_URL` must be the origin of the instance that owns the key; on multi-org hosts include the org subdomain.
 
-**Connection errors:** the URL needs `https://` (or `http://`) and the server must accept WebSocket connections — the write and schema tools use Grist's engine channel. When a document opens on a separate worker, as on Grist Cloud, the error names the worker's address, and your machine must be able to reach that too. On a self-hosted Grist with several workers, a worker that is not at the scheme, host and port of `GRIST_URL` needs an `https://` address in its `APP_DOC_URL` setting, which is the address Grist names for it.
+**Connection errors:** the server must accept WebSocket connections, because the write and schema tools use Grist's engine channel. When a document opens on a separate worker, as on Grist Cloud, the error names the worker's address, and your machine must be able to reach that too. On a self-hosted Grist with several workers, a worker that is not at the scheme, host and port of `GRIST_URL` needs an `https://` address in its `APP_DOC_URL` setting, which is the address Grist names for it.
 
 ## Links
 

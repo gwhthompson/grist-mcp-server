@@ -36,7 +36,7 @@
       "args": [],
       "env": {
         "GRIST_API_KEY": "${user_config.grist_api_key}",
-        "GRIST_URL": "${user_config.grist_url}"
+        "GRIST_URL": "${user_config.grist_base_url}"
       },
       "platform_overrides": {
         "win32": {
@@ -53,12 +53,11 @@
       "required": true,
       "sensitive": true
     },
-    "grist_url": {
+    "grist_base_url": {
       "type": "string",
       "title": "Grist URL",
-      "description": "The Grist server origin. https://docs.getgrist.com for Grist Cloud, or your self-hosted URL (for multi-org hosts, include the org subdomain).",
-      "required": false,
-      "default": "https://docs.getgrist.com"
+      "description": "Enter the address of your Grist: https://docs.getgrist.com for Grist Cloud, or your own server's address, such as https://grist.example.com, if you host Grist yourself. If that server gives each org its own subdomain, include your org's.",
+      "required": true
     }
   },
   "compatibility": {

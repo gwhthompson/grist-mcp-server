@@ -18,7 +18,7 @@ Five tools that let a model discover documents, read a typed schema, query table
 
 1. Download the `.mcpb` for your platform from [Releases](https://github.com/gwhthompson/grist-mcp-server/releases) (macOS arm64/x64, Linux x64, Windows x64).
 2. Claude Desktop → Settings → Extensions → install the file.
-3. Enter your Grist API key (Profile Settings → API in Grist) and, for self-hosted Grist, your server URL.
+3. Enter your Grist API key (Profile Settings → API in Grist). Then enter your Grist URL: `https://docs.getgrist.com` for Grist Cloud, or your own server's address if you host Grist yourself.
 
 ### Claude Code
 

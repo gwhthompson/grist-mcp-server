@@ -17,16 +17,17 @@ export interface GristEnv {
 export const HOSTED_GRIST_URL = 'https://docs.getgrist.com'
 
 const TRAILING_SLASHES = /\/+$/
+/** Never sent, because the key takes the Authorization header. Dropped so that no message shows it. */
+const USER_AND_PASSWORD = /^\s*([a-z]+:[/\\]+)?[^/\\?#]*@/i
 
 /**
  * GRIST_URL is canonical; 2.x's GRIST_BASE_URL still works; with neither set
  * the server talks to hosted Grist, as 2.x did. Only the API key has no default.
  */
 export function getEnv(): GristEnv {
-  const baseUrl = (process.env.GRIST_URL || process.env.GRIST_BASE_URL || HOSTED_GRIST_URL).replace(
-    TRAILING_SLASHES,
-    ''
-  )
+  const baseUrl = (process.env.GRIST_URL || process.env.GRIST_BASE_URL || HOSTED_GRIST_URL)
+    .replace(USER_AND_PASSWORD, '$1')
+    .replace(TRAILING_SLASHES, '')
   const apiKey = process.env.GRIST_API_KEY
   if (!apiKey) {
     throw new Error(

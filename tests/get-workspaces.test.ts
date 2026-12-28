@@ -99,7 +99,7 @@ describe('success cases', () => {
 
     expect(ws?.docCount).toBe(2)
     expect(ws?.docs.map((d) => d.docId).sort()).toEqual([...docIds].sort())
-    for (const doc of ws?.docs ?? []) expect(doc.name).toMatch(/^DocDisc[AB]_/)
+    for (const doc of ws?.docs ?? []) expect(doc.name).toMatch(/^grist-mcp-scratch-DocDisc[AB]_/)
 
     expect(find(result.items, emptyWsId)?.docs).toEqual([])
     expect(find(result.items, emptyWsId)?.docCount).toBe(0)

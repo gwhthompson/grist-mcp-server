@@ -52,6 +52,7 @@ gh api 'repos/gristlabs/grist-core/contents/PATH?ref=vVERSION' -H 'Accept: appli
 | What an undo stores | `sandbox/grist/docactions.py` |
 | Storing, refusing and answering a call | `app/server/lib/Sharing.ts`, `app/server/lib/ActiveDoc.ts` |
 | Access rules | `app/server/lib/GranularAccess.ts` |
+| Which server opens a document | `app/server/lib/AppEndpoint.ts` |
 | On-demand tables | `app/common/AlternateActions.ts`, `app/server/lib/OnDemandActions.ts` |
 | Page layouts | `app/common/BoxSpec.ts` |
 | Charts | `app/client/components/ChartView.ts` |

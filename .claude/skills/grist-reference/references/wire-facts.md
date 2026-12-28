@@ -6,7 +6,7 @@ Each fact ends with its source.
 - **Upstream** names a file in grist-core, read at the version pinned in `scripts/grist-docker.ts`.
 - **Probed** gives the version and the file that records the probe. No test locks it.
 
-Contents: [socket](#the-socket), [calls and trigger formulas](#calls-and-trigger-formulas), [change messages](#change-messages), [ids](#ids), [cell values](#cell-values), [filters and reads](#filters-and-reads), [type changes](#type-changes), [undo and history](#undo-and-history), [overlap](#overlapping-writes), [access rules](#access-rules), [on-demand tables](#on-demand-tables), [forks](#forks).
+Contents: [socket](#the-socket), [document workers](#document-workers), [calls and trigger formulas](#calls-and-trigger-formulas), [change messages](#change-messages), [ids](#ids), [cell values](#cell-values), [filters and reads](#filters-and-reads), [type changes](#type-changes), [undo and history](#undo-and-history), [overlap](#overlapping-writes), [access rules](#access-rules), [on-demand tables](#on-demand-tables), [forks](#forks).
 
 ## The socket
 
@@ -17,6 +17,20 @@ Contents: [socket](#the-socket), [calls and trigger formulas](#calls-and-trigger
 - An error from the engine arrives as text that starts with `[Sandbox]`. Locked: `transport.test.ts`, "A2 lock".
 - `fetchPythonCode` leaves out the values of a choice column. They are only in the column's `widgetOptions`. Locked: `get-schema.test.ts`, "the choice values exist ONLY in the stubs".
 - If the connection closes after a write is sent and before its answer, the write may be on the document. Locked: `apply-spec-validate-display-undo.test.ts`, "a write lost with the connection is reported as one that may be on the document".
+
+## Document workers
+
+A Grist with several servers opens each document on one of them, its worker. Grist Cloud is one. The probes of 2026-12-28 used a private document on a personal site there.
+
+- Grist Cloud's home address accepts the socket and the API key, and answers `openDoc` with "Unknown method openDoc", for a fork too. Upstream for the text: `app/server/lib/Client.ts`, `_onMessageImpl`. Probed: Grist Cloud, 2026-12-28.
+- A worker asked for a document that another worker holds answers "Doc belongs to a different DocWorker". Upstream: `app/server/lib/HostedStorageManager.ts`, `_claimDocument`. Probed: Grist Cloud, 2026-12-28.
+- `GET /api/worker/<docId>` at the home address names the worker in `docWorkerUrl`. A server that opens the document itself, and has no `APP_DOC_URL`, answers `docWorkerUrl: null` and a `selfPrefix`. Upstream: `app/server/lib/AppEndpoint.ts`. Locked for the server: `grist-stub.test.ts`, "it opens at the address the lookup names, with the same headers" and "names no address, so the first refusal is reported".
+- The lookup also names a worker for a document that does not exist. The worker then answers "document not found". Probed: Grist Cloud, 2026-12-28.
+- `APP_DOC_URL` is the address Grist names for a worker, with its scheme and port kept. Upstream: `app/server/lib/DocWorkerIdentity.ts`, `deriveDocWorkerIdentity`, and `app/server/lib/requestUtils.ts`, `adaptServerUrl`.
+- A single server with `APP_DOC_URL` set names an address too, and nothing need listen there: with `GRIST_SERVE_SAME_ORIGIN=true`, the default of the Docker image, or on a custom domain, Grist puts the host name of the request into it. So ask only after `GRIST_URL` has refused `openDoc`. Upstream: `app/server/lib/AppEndpoint.ts`, `stayHere`, `app/server/lib/requestUtils.ts`, `adaptServerUrl`, and `Dockerfile`. Locked for the server: `grist-stub.test.ts`, "one that GRIST_URL opens is never looked up".
+- A worker takes the API key on the socket as the home address does. Its address names no org, so without the `Organization` header it opens no document. Probed: Grist Cloud, 2026-12-28.
+- A fork has a worker of its own. It was not its document's in either of two forks, so the socket that made the fork could not open it. `DELETE /api/docs/<forkId>` at the home address deletes it. Probed: Grist Cloud, 2026-12-28. Locked for the server: `grist-stub.test.ts`, "a fork opens at its own worker".
+- The server sends the API key to a worker only over https, or at the scheme, host and port of `GRIST_URL`. Locked: `grist-stub.test.ts`, "the address a worker lookup may send the API key to" and "an http address on another port gets no request".
 
 ## Calls and trigger formulas
 
@@ -144,7 +158,7 @@ Grist sends a `docUserAction` message to every client with the document open. Th
 
 ## Forks
 
-- A fork is a full copy that the same socket can open. Writes to it do not reach the document. Locked: `transport.test.ts`, "V4 lock".
+- A fork is a full copy. On a single server the socket that made it can open it, and with [document workers](#document-workers) it often cannot. Writes to it do not reach the document. Locked: `transport.test.ts`, "V4 lock".
 - Close the fork before you delete it. Deleting one that the socket still has open hangs the calls after it. Probed: 1.7.14, `.claude/research/v6-probe-results.md`, V4.
 - To check a deletion, call `openDoc` and expect "fork not found". `GET /docs/:forkId` still answers 200. Probed: 1.7.14, `.claude/research/v6-probe-results.md`, V4.
 - A fork that shuts down closes the whole socket, not only its own document. Locked: `transport.test.ts`, "a fork shut down under its session closes the whole socket".

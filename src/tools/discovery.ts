@@ -10,9 +10,11 @@
  * absorbed here.
  *
  * GET /orgs/current first: when GRIST_URL names one org (GRIST_SINGLE_ORG, a team
- * subdomain, a /o/<org> path), Grist opens only that org's documents
- * (HomeDBManager `_applyLimit`), so only that org is listed. With no org in the
- * URL (400) or the merged personal org (id 0), every org is listed.
+ * subdomain, a /o/<org> path), only that org is listed, because a server that opens
+ * documents itself refuses those of other orgs (HomeDBManager `_applyLimit`). A
+ * separate document worker is not told the team (ws.ts), so it can open any document the
+ * key's user can. With no org in the URL (400) or the merged personal org (id 0),
+ * every org is listed.
  *
  * The workspace payload has no `org`/`orgName` of its own (probed on 1.7.14 —
  * it carries only `orgDomain`), so the org name is threaded down from the

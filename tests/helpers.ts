@@ -12,11 +12,11 @@ let counter = 0
 
 export function uniqueName(prefix: string): string {
   const runId = process.env.GRIST_TEST_RUN_ID ?? 'norun'
-  return `${prefix}_${runId}_${Date.now()}_${++counter}`
+  return `grist-mcp-scratch-${prefix}_${runId}_${Date.now()}_${++counter}`
 }
 
 export async function createTestWorkspace(env: GristEnv, prefix = 'WsV6'): Promise<number> {
-  return rest<number>(env, 'POST', '/orgs/3/workspaces', { name: uniqueName(prefix) })
+  return rest<number>(env, 'POST', '/orgs/current/workspaces', { name: uniqueName(prefix) })
 }
 
 export async function createTestDoc(

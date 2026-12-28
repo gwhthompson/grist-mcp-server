@@ -10,7 +10,7 @@ MCP server for Grist — 5 tools for documents, schema, and records.
 
 Five tools that let a model discover documents, read a typed schema, query tables or SQL, and change schema, records and pages through one declarative, validated, reversible write. Every write to a document rides Grist's own engine channel as a single undo bundle: dry-run it on a throwaway fork first, revert it in one call afterwards.
 
-**Requires Grist Core 1.7.16 or newer** (the test gate runs on 1.7.20 and the full suite also passes on 1.7.23; Grist Cloud is always current). The npm package runs on **Bun ≥ 1.3**; the `.mcpb` bundle and the release binaries need no runtime at all.
+**Works with Grist Cloud, and with Grist Core 1.7.16 or newer** (the test gate runs on 1.7.20 and the full suite also passes on 1.7.23; Grist Cloud is checked by hand, and [COMPATIBILITY.md](COMPATIBILITY.md) has the date). Grist Cloud's free personal plan allows 3,000 API calls a month for the whole site (read there on 2026-12-28), and an apply that reaches the limit part-way may be left part-applied, because Grist then refuses its rollback and its undo too until the limit lifts. The npm package runs on **Bun ≥ 1.3**; the `.mcpb` bundle and the release binaries need no runtime at all.
 
 ## Quick start
 
@@ -64,7 +64,7 @@ GRIST_API_KEY=… GRIST_URL=… bun src/bin.ts     # or: bun run dev (watch)
 | `GRIST_API_KEY` | yes | Your Grist API key (Profile Settings → API). |
 | `GRIST_URL` | no | Server origin. Default `https://docs.getgrist.com`; self-hosted: your URL, including the org subdomain on multi-org hosts. `GRIST_BASE_URL` is accepted as an alias. |
 
-The key stays with the server process. It is never returned in a tool result.
+The key is never returned in a tool result. It is sent to `GRIST_URL`, and to one other place: some servers, Grist Cloud among them, open documents on separate workers, so when `GRIST_URL` answers that it does not open a document, the key is also sent to the worker address it names for that document. That address must be `https://`, or have the same scheme, host and port as `GRIST_URL`. Any other is refused.
 
 ## Tools
 
@@ -82,7 +82,7 @@ Each tool ships its own description, strict input schema and output schema over 
 
 ## How the tools fit together
 
-1. **`grist_get_workspaces`** finds the `docId` (or a `workspaceId` for `grist_create_document`). When `GRIST_URL` names one org (a team subdomain, a `/o/<org>` path, or a server run with `GRIST_SINGLE_ORG`), it lists only that org, because Grist opens only that org's documents there.
+1. **`grist_get_workspaces`** finds the `docId` (or a `workspaceId` for `grist_create_document`). When `GRIST_URL` names one org (a team subdomain, a `/o/<org>` path, or a server run with `GRIST_SINGLE_ORG`), it lists only that org. The other tools take any document id. A server that opens documents itself refuses those of other orgs, but when `GRIST_URL` is a team site on a Grist that opens documents on separate workers, as Grist Cloud does, `grist_get_schema` and `grist_apply_spec` can open any document the key's user can.
 2. **`grist_get_schema`** returns the Python the data engine compiles for the document plus `.pyi` stubs with `Literal[...]` choices and `Ref` targets. Add `includePages` for page and widget ids (with each widget's columns, sort, filters, chart and link), and `includeColumns` for every column's formatting, conditional rules and other editable settings. When access rules withhold the document's code from the API key's user, that Python is left out and the report says so.
 3. **`grist_query`** reads: pass `tableId` for a typed, filtered read of one table (dates as ISO strings, references as row ids, formula errors named), or `sql` for joins and aggregates across the document.
 4. **`grist_apply_spec`** writes: an ordered list of operations — tables, columns (types, formatting, conditional cell rules, descriptions, trigger formulas, two-way reverse refs), records, keyed upserts, conditional `update_where` / `delete_where`, table row rules, and pages with grid / card / card_list / form / chart / custom widgets, summary widgets via groupBy, cursor links, per-widget columns, sort, filters, layout and position — applied in one undo bundle.
@@ -159,7 +159,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) and [COMPATIBILITY.md](COMPATIBILITY.md) 
 
 **Empty workspace list:** `GRIST_URL` must be the origin of the instance that owns the key; on multi-org hosts include the org subdomain.
 
-**Connection errors (self-hosted):** the URL needs `https://` (or `http://`) and the server must accept WebSocket connections — the write and schema tools use Grist's engine channel.
+**Connection errors:** the URL needs `https://` (or `http://`) and the server must accept WebSocket connections — the write and schema tools use Grist's engine channel. When a document opens on a separate worker, as on Grist Cloud, the error names the worker's address, and your machine must be able to reach that too. On a self-hosted Grist with several workers, a worker that is not at the scheme, host and port of `GRIST_URL` needs an `https://` address in its `APP_DOC_URL` setting, which is the address Grist names for it.
 
 ## Links
 

@@ -142,7 +142,9 @@ function describeError(err: unknown): string {
     case 404:
       return `${err.message}. Nothing at that id — find docIds with grist_get_workspaces and table/column ids with grist_get_schema (ids are case-sensitive).`
     case 429:
-      return `${err.message}. Grist is rate-limiting this API key; wait a moment and retry.`
+      return err.body.includes('Exceeded monthly API limit for this site')
+        ? `${err.message}. The site has used its API calls for this calendar month (UTC), so do not retry until the limit lifts.`
+        : `${err.message}. Grist is rate-limiting this API key; wait a moment and retry.`
     default:
       return err.status >= 500
         ? `${err.message}. The Grist server failed; retry, and if it persists check the instance.`

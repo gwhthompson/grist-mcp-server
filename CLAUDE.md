@@ -97,9 +97,9 @@ refuses the write: after a refused undo or rollback that action reads as an undo
 after a denied operation whose rollback was refused it links to the token's last action.
 
 Cores are MCP-free (take `GristEnv`, return a plain JSON report) — tests call them
-directly; only index.ts speaks MCP. WS is THE doc lane (one socket per tool call via
-`withDoc`); REST is the irreducible residue (home API, /sql, typed reads,
-fork DELETE). Every engine write in apply-spec goes through the session recorder —
+directly; only index.ts speaks MCP. WS is THE doc lane (`withDoc` opens one socket per
+document, so a validate opens two: the document's and its fork's); REST is the irreducible residue
+(home API, the worker lookup, /sql, typed reads, fork DELETE). Every engine write in apply-spec goes through the session recorder —
 `lint:apply` enforces this.
 
 A record action on an ordinary table ends its engine call in a document with a recalculating trigger column, because Grist
@@ -180,7 +180,7 @@ Validate with no operations reads every table but the on-demand ones into the sa
 |---------|---------|-----|
 | Discriminated unions | `Operation` in `src/compile.ts` | One `op` tag per operation; the compiler checks every `switch` is exhaustive |
 | Schema-derived types | `QueryOutput = z.infer<typeof QueryOutputSchema>` in `src/tools/query.ts` | The report type and the advertised `outputSchema` cannot drift apart |
-| Scoped resources | `withDoc` in `src/ws.ts` | One socket per tool call, closed in `finally`, so no caller can leak one |
+| Scoped resources | `withDoc` in `src/ws.ts` | One socket per document, closed in `finally`, so no caller can leak one |
 | One chokepoint, enforced | the session recorder in `src/tools/apply-spec.ts`, checked by `scripts/check-apply-chokepoint.sh` | Every engine write joins the undo bundle because there is only one place to write from |
 | Pure before the wire | `compileOps` in `src/compile.ts` | Refusals happen in milliseconds, in tests that need no Docker |
 

@@ -13,7 +13,7 @@
  * - An error cell holds only its class. getFormulaError gives the message and traceback, the
  *   same for every row of one formula, so it is asked once per (table, column, class).
  * - A fork is a copy of the document whose creator owns it; formulas recompute normally and the
- *   real document sees nothing. closeDoc comes BEFORE the REST delete: deleting a document this
+ *   real document sees nothing. closeDoc comes BEFORE the REST delete: deleting a document a
  *   socket holds open hangs the socket.
  *
  * Helper columns (`gristHelper_…`: display and conditional rule formulas) count like any other.
@@ -289,12 +289,10 @@ export function onFork<T>(
   docId: string,
   fn: (fork: DocHandle, forkDocId: string) => Promise<T>
 ): Promise<{ result: T; note?: string }> {
-  return withDoc(env, docId, async (trunk, conn) => {
+  return withDoc(env, docId, async (trunk) => {
     const { docId: forkDocId } = await trunk.fork()
     const [outcome] = await Promise.allSettled([
-      conn
-        .openDoc(forkDocId)
-        .then((fork) => fn(fork, forkDocId).finally(() => fork.closeDoc().catch(() => undefined)))
+      withDoc(env, forkDocId, (fork) => fn(fork, forkDocId))
     ])
     const note = await rest(env, 'DELETE', `/docs/${forkDocId}`).then(
       () => undefined,

@@ -1,7 +1,7 @@
 /**
  * grist_apply_spec — declarative, validated, reversible document mutation.
  *
- * One tool, three modes, one WebSocket per call:
+ * One tool, three modes, over WebSocket:
  *
  *  - apply (default): openDoc → startBundle → walk the operations → stopBundle.
  *    Contiguous non-pages ops compile to UserAction batches (compile.ts) and each

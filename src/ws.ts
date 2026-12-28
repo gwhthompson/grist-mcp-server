@@ -1,5 +1,5 @@
 /**
- * WS engine lane — Grist's Comm protocol over one socket per tool call.
+ * WS engine lane — Grist's Comm protocol, over a socket of its own for each document opened.
  *
  * openDoc hands back every `_grist_` meta table for free, then all doc-scoped
  * work (writes, undo, fork, table reads, schema, tracebacks) flows over the
@@ -8,6 +8,8 @@
  *
  * - Auth is `Authorization: Bearer` on the upgrade request — the only API-key
  *   channel the Comm WS accepts (Authorizer.getApiKeyUser).
+ * - Grist Cloud's home address opens no document: a worker does, a fork often on another worker than
+ *   its document, and `GET /api/worker/<docId>` names it. So withDoc uses two sockets there.
  * - The server sends a duplicate clientConnect ~250ms after the first; dedupe.
  * - WS applyUserActions defaults parseStrings to FALSE (REST defaults true):
  *   without it `"$5"` into a Numeric column stores as silent AltText. The
@@ -27,6 +29,7 @@
  */
 
 import { type GristEnv, isCancelled } from './env.js'
+import { rest } from './rest.js'
 
 export type CellValue = number | string | boolean | null | [string, ...unknown[]]
 export type UserAction = [string, ...unknown[]]
@@ -142,10 +145,12 @@ export class WsConnection {
 
   static async connect(
     env: GristEnv,
+    workerUrl?: string,
     connectTimeoutMs = CONNECT_TIMEOUT_MS
   ): Promise<WsConnection> {
     if (isCancelled(env)) throw new Error(CANCELLED)
-    const ws: CommSocket = new WebSocket(`${env.baseUrl.replace(HTTP_PREFIX, 'ws')}/`, {
+    const address = workerUrl ?? `${env.baseUrl}/`
+    const ws: CommSocket = new WebSocket(address.replace(HTTP_PREFIX, 'ws'), {
       // Read only when nothing else names an org; Grist opens no document without one.
       headers: { Authorization: `Bearer ${env.apiKey}`, Organization: 'docs' }
     })
@@ -155,7 +160,10 @@ export class WsConnection {
     try {
       await new Promise<void>((resolve, reject) => {
         const timer = setTimeout(
-          () => reject(new Error(`WS clientConnect timeout after ${connectTimeoutMs}ms`)),
+          () =>
+            reject(
+              new Error(`WS clientConnect timeout after ${connectTimeoutMs}ms from ${address}`)
+            ),
           connectTimeoutMs
         )
         ws.addEventListener('message', (event) => {
@@ -173,9 +181,12 @@ export class WsConnection {
           clearTimeout(timer)
           reject(
             new Error(
-              `WS connection error${event.message ? `: ${event.message}` : ''}. Check that GRIST_URL is ` +
-                'the address Grist itself answers at and that any proxy in front of it passes WebSockets. ' +
-                'A WebSocket does not follow a redirect, such as from http:// to https://.'
+              `WS connection error${event.message ? `: ${event.message}` : ''}. Check that ` +
+                (workerUrl
+                  ? `${workerUrl}, which Grist names as the address that opens this document, can be ` +
+                    'reached from here and that any proxy in front of it passes WebSockets.'
+                  : 'GRIST_URL is the address Grist itself answers at and that any proxy in front of it ' +
+                    'passes WebSockets. A WebSocket does not follow a redirect, such as from http:// to https://.')
             )
           )
         })
@@ -193,9 +204,7 @@ export class WsConnection {
           reject(
             conn.cancelled
               ? closed
-              : new Error(
-                  `Grist closed the WebSocket to ${env.baseUrl} before its handshake${cause}`
-                )
+              : new Error(`Grist closed the WebSocket to ${address} before its handshake${cause}`)
           )
         })
       })
@@ -365,18 +374,61 @@ export class DocHandle {
   }
 }
 
+/** What an address answers to openDoc for a document that opens at another one. */
+const OPENS_ELSEWHERE_RE = /^(?:Unknown method openDoc$|Doc belongs to a different DocWorker)/
+
 /**
- * Open a socket, open the doc, run `fn`, close both — the per-tool-call shape. Grist keeps a
- * document loaded for a client whose socket merely dropped, so the doc is closed first.
+ * Where the answer to `GET /api/worker/<docId>` sends the API key next: only to an https address, or to
+ * GRIST_URL's own scheme, host and port.
+ */
+export function workerAddress(gristUrl: string, refusal: string, answer: unknown): string {
+  const { docWorkerUrl } = (answer ?? {}) as { docWorkerUrl?: unknown }
+  const worker = typeof docWorkerUrl === 'string' ? URL.parse(docWorkerUrl) : null
+  if (!worker) {
+    throw new Error(
+      `${refusal}. ${gristUrl} does not open this document itself, and its answer to ` +
+        'GET /api/worker names no address that does. Check that GRIST_URL is the address your browser ' +
+        'shows with the document open.'
+    )
+  }
+  const { protocol, host, origin, pathname } = worker
+  const address = `${protocol}//${host}${pathname}`
+  const isGristUrl = protocol === 'http:' && origin === URL.parse(gristUrl)?.origin
+  if (protocol !== 'https:' && !isGristUrl) {
+    throw new Error(
+      `${gristUrl} does not open this document itself and names ${address} for it. The API key is not ` +
+        'sent there, because that is neither https nor the scheme, host and port of GRIST_URL. Give that ' +
+        'worker an https address in its APP_DOC_URL setting.'
+    )
+  }
+  return address
+}
+
+/**
+ * Open the doc, at the worker Grist names when GRIST_URL does not open it, run `fn`, close both. Grist
+ * keeps a document loaded for a client whose socket merely dropped, so the doc is closed first.
  */
 export async function withDoc<T>(
   env: GristEnv,
   docId: string,
   fn: (doc: DocHandle, conn: WsConnection) => Promise<T>
 ): Promise<T> {
-  const conn = await WsConnection.connect(env)
+  let conn = await WsConnection.connect(env)
   try {
-    const doc = await conn.openDoc(docId)
+    const doc = await conn.openDoc(docId).catch(async (refusal: Error) => {
+      if (!OPENS_ELSEWHERE_RE.test(refusal.message)) throw refusal
+      conn.close()
+      const answer = await rest(env, 'GET', `/worker/${docId}`)
+      const worker = workerAddress(env.baseUrl, refusal.message, answer)
+      conn = await WsConnection.connect(env, worker)
+      return await conn.openDoc(docId).catch((err: Error) => {
+        if (!OPENS_ELSEWHERE_RE.test(err.message)) throw err
+        throw new Error(
+          `${worker}, which Grist names as the address that opens this document, answered ` +
+            `"${err.message}". Grist may have just moved the document to another worker: try again.`
+        )
+      })
+    })
     try {
       return await fn(doc, conn)
     } finally {

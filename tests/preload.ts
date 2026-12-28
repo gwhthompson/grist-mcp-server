@@ -36,7 +36,7 @@ async function authed(url: string, apiKey: string, path: string, init?: RequestI
 
 async function recordInitialWorkspaces(url: string, apiKey: string): Promise<void> {
   try {
-    const res = await authed(url, apiKey, '/orgs/3/workspaces')
+    const res = await authed(url, apiKey, '/orgs/current/workspaces')
     if (res.ok) {
       const workspaces = (await res.json()) as Array<{ id: number }>
       initialWorkspaceIds = new Set(workspaces.map((ws) => ws.id))
@@ -85,7 +85,7 @@ export function ensureGrist(): Promise<GristEnv> {
 
 async function checkForLeakedWorkspaces(env: GristEnv): Promise<void> {
   try {
-    const res = await authed(env.url, env.apiKey, '/orgs/3/workspaces')
+    const res = await authed(env.url, env.apiKey, '/orgs/current/workspaces')
     if (!res.ok) return
     const workspaces = (await res.json()) as Array<{ id: number; name: string; docs?: unknown[] }>
     const survivors = workspaces.filter((ws) => !initialWorkspaceIds.has(ws.id))

@@ -16,7 +16,7 @@ import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { Client } from '@modelcontextprotocol/client'
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio'
 import { type GristEnv, getEnv } from '../src/env.js'
-import { createTestWorkspace, deleteWorkspace } from './helpers.js'
+import { createTestWorkspace, deleteWorkspace, uniqueName } from './helpers.js'
 import { ensureGrist } from './preload.js'
 
 const T = 60_000
@@ -110,7 +110,7 @@ describe('CRM end to end over stdio', () => {
     'create the document',
     async () => {
       const r = await call<{ success: boolean; docId: string }>('grist_create_document', {
-        name: 'E2E CRM',
+        name: uniqueName('CRM'),
         workspaceId: wsId
       })
       expect(r.success).toBe(true)

@@ -24,5 +24,6 @@ model's sandbox**:
   inputs, so injected document content cannot turn the server into a "confused
   deputy" acting on attacker-chosen documents.
 
-The server runs as a local stdio process, so both the key and (when self-hosting)
-the Grist instance stay on your machine.
+The server runs as a local stdio process. It sends the key to `GRIST_URL` and, when
+that address does not open a document itself, to the document worker it names. That
+worker must be on `https://`, or at the same scheme, host and port as `GRIST_URL`.

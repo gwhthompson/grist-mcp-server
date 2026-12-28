@@ -18,6 +18,7 @@ misbehaviour.
 
 | Grist Version | Test Date | Status |
 |---------------|-----------|--------|
+| Grist Cloud | 2026-12-28 | ✅ Passed by hand on a personal site: see [Grist Cloud](#grist-cloud). A team site has not been run |
 | 1.7.23 | 2026-12-10 | ✅ Passed (full suite on `gristlabs/grist:latest`) |
 | 1.7.20 | 2026-10-06 | ✅ Passed (the gate baseline: full gate + wire probes; also `gristlabs/grist:latest` on this date) |
 | 1.7.18 | 2026-09-07 | ✅ Passed (full gate; the previous pin) |
@@ -51,6 +52,22 @@ GRIST_API_KEY=$API_KEY GRIST_URL=http://localhost:8989 bun test tests --timeout 
 # Cleanup
 docker rm -f grist-test
 ```
+
+### Grist Cloud
+
+Neither the gate nor the weekly run covers Grist Cloud, because the repository holds no API key for it.
+Run the end-to-end test there by hand:
+
+```bash
+GRIST_API_KEY=your_api_key GRIST_URL=https://docs.getgrist.com \
+  bun test tests/e2e-crm.test.ts --timeout 60000
+```
+
+It makes one workspace on the personal site of the key's user, with a name that starts with
+`grist-mcp-scratch-`, and deletes it at the end.
+
+On 2026-12-28 all 11 tests passed: create, apply, read, SQL, schema, validate, a rollback and an undo.
+On the same day a script cancelled an apply after three of its operations, and the server rolled it back.
 
 ## Reporting Issues
 

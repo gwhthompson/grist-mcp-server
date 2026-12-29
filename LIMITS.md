@@ -27,7 +27,7 @@ Grist unloads a document about 30 seconds after the last client closes it, and l
 - **[Grist]** A whole number that can be a day becomes that day of the current month when its column becomes a `Date`. For example, 5 becomes the 5th.
 - **[Grist]** When a `DateTime` column that a summary table groups by becomes a `Date`, the summary keeps the time in its group column. A filter or join by the date then finds no row.
 - An edit that another user makes while the change runs can be overwritten with the old value, and nothing reports it. This happens to a cell that holds a number as text, when its column changes to `Bool`, `Date` or `Ref`, or from one of them to any type but `Any`. The same happens when a `DateTime` column whose type names no time zone becomes any type but `Any` or another `DateTime`. It happens to a cell that holds a number too large for `Int`, such as 3000000000, when a `Text`, `Choice`, `Bool`, `Any` or list column becomes `Int`. It also happens to a cell that holds text, when a column changes between `Date` and `DateTime`.
-- **[Grist]** When a `ChoiceList` column that a summary table groups by becomes `Any`, the change can fail with `CellError KeyError in referenced cell`. Grist then refuses every write to the document with the same error, in other tables too, until it loads the document again. Validate reports a change that fails in this way.
+- **[Grist]** Grist can fail when a summary table has to group by a list in an `Any` column. See [A summary table that groups by a list in an `Any` column](#a-summary-table-that-groups-by-a-list-in-an-any-column).
 - **[Grist]** Setting `isFormula: true` with no formula empties the column.
 - **[Grist]** A formula column that returns Python lists can be made into data with an empty formula, and then into a `ChoiceList`. It then stores pieces of Python text such as `['VIP'`.
 - **[Grist]** In some time zones, a `Date` on which the clocks change becomes a `DateTime` at 23:00 the day before, or at 01:00. Sydney, Auckland, Jerusalem and Santiago do this.
@@ -38,6 +38,39 @@ Grist unloads a document about 30 seconds after the last client closes it, and l
 - One operation can make a formula column of type `Any` into data and also give it the type `Int`, `Ref`, `Bool` or `Date`. Text such as `3000000000` can then turn into a number, or in a `Ref` into a link, when its row is next written, and the report does not say so. SQL shows the number at once, but a read with `tableId` shows the text until Grist loads the document again.
 - When a `Bool` or list column becomes `Any`, true and false read as 1 and 0, and a list reads as its text, once Grist loads the document again.
 - A trigger formula that adds to its own value, such as `(value or 0) + 1`, can run twice in a row whose text the change has to store again.
+
+### A summary table that groups by a list in an `Any` column
+
+**[Grist]** Grist can fail when it has to group by such a list. The usual error is `CellError KeyError in referenced cell`.
+Until Grist loads the document again, it can do any of these, in every table:
+
+- refuse every write
+- accept a write without storing it
+- show refused writes in a read with `tableId`, while SQL shows what is stored
+
+The server refuses to make a `ChoiceList` column `Any` when it can see that a summary table groups by it.
+It cannot see these causes in advance:
+
+- A `ChoiceList` column becomes `Any`, and a summary table is then grouped by it before Grist loads the document again.
+- A `ChoiceList` column becomes `Any`, and access rules hide from you the summary table that groups by it.
+- A summary table is grouped by an `Any` formula column that returns the value of a `ChoiceList` column, such as `$Tags`. When the table has no rows, Grist fails when a row is added.
+- A summary table groups by an `Any` formula column that returns the value of a `Choice` column, and that `Choice` column becomes a `ChoiceList`.
+- A summary table groups by a `Text` formula column that returns the value of a `ChoiceList` column, and that formula column becomes `Any`.
+- An undo or rollback makes a grouped column `Any` again, or makes the column that a grouped `Any` formula returns a `ChoiceList` again.
+
+Validate passes when the table has no rows, and when an earlier spec made the column `Any`.
+Once Grist has failed, validate can still pass for other operations, because it tests a copy of what is stored.
+
+To put the document right:
+
+1. Before any other write or undo, have a user with edit access load the document again. They choose "Reload data engine" in Document Settings, or send `POST /api/docs/{docId}/force-reload`.
+2. Make sure that the column that the summary table groups by is a `ChoiceList`, not `Any`. Then make your change, unless it was to make that column `Any`.
+3. If an undo or a rollback failed, pass the undo token again in place of step 2. If it fails in the same way, reload again, remove the widgets that show the summary table, and pass the token once more. If Grist then refuses it because the summary table is gone, revert the changes with explicit operations.
+
+Grist fails in the same way, with `unhashable type: 'RecordSet'`, when another client groups a summary table by an `Attachments` column:
+
+- When the table has rows, Grist refuses the grouping and the writes that follow it. Step 1 is enough.
+- When the table has no rows, Grist stores the summary table and then refuses a new row, also after step 1. After step 1, remove the widgets that show the summary table.
 
 ## Updating and deleting by filter
 

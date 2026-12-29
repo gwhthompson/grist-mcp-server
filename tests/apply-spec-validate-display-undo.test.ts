@@ -26,6 +26,7 @@ import {
   createTestWorkspace,
   deleteWorkspace,
   intColumns,
+  records,
   textColumns
 } from './helpers.js'
 import { ensureGrist } from './preload.js'
@@ -2614,3 +2615,172 @@ test('a rollback that access rules stop in part does not claim the document is b
   })
   expect(result.undoToken).toBeUndefined()
 }, 90_000)
+
+describe('Grist fails to group a summary table by a list in an Any column, until it ships gristlabs/grist-core pull request 2884', () => {
+  const FAILS = '[Sandbox] CellError KeyError in referenced cell T_summary_A['
+  const RELOAD =
+    'Grist failed to group a summary table, as it does by a list in a column of type Any or by an ' +
+    'Attachments column, and what it holds in memory may no longer match what is stored. Until it loads ' +
+    'the document again it can refuse every write, accept a write without storing it, and show refused ' +
+    'writes in a read with tableId. ' +
+    'Fix: before any other write or undo, have a user with edit access choose "Reload data engine" in ' +
+    'Document Settings, or send POST /api/docs/{docId}/force-reload.'
+  const GROUP_BY_CHOICE_LIST =
+    'Before you repeat the change, make sure that it does not leave a summary table grouped by a list in a ' +
+    'column of type Any. Make that column a ChoiceList instead.'
+  const LISTS = [
+    ['L', 'red'],
+    ['L', 'blue', 'red']
+  ]
+
+  const page = {
+    op: 'create_page' as const,
+    name: 'S',
+    widgets: [{ tableId: 'T', groupBy: ['A'] }]
+  }
+  const retype = (type: string) => ({
+    op: 'modify_column' as const,
+    tableId: 'T',
+    colId: 'A',
+    changes: { type }
+  })
+  const writeP = (B: string, id = 1) => ({
+    op: 'update_records' as const,
+    tableId: 'P',
+    updates: [{ id, fields: { B } }]
+  })
+  const reload = (docId: string) => rest(env, 'POST', `/docs/${docId}/force-reload`)
+  const run = (docId: string, ...operations: SpecOperations) =>
+    runApplySpec(env, { docId, operations })
+  const shown = async (docId: string, tableId: string, colId: string) =>
+    (await records(env, docId, tableId)).map(({ fields }) => fields[colId])
+  const undoRefusal = (docId: string, token: Token | undefined) =>
+    undo(docId, token).then(
+      () => 'undone',
+      (err: Error) => err.message
+    )
+
+  async function documentOf(name: string, columns: Parameters<typeof createTable>[3]) {
+    const docId = await createTestDoc(env, wsId, name)
+    await createTable(env, docId, 'P', textColumns('B'))
+    await addRecords(env, docId, 'P', [{ B: 'x' }])
+    await createTable(env, docId, 'T', columns)
+    return docId
+  }
+  async function listsIn(type: string, name: string) {
+    const docId = await documentOf(name, [{ id: 'A', fields: { type } }])
+    await addRecords(
+      env,
+      docId,
+      'T',
+      LISTS.map((A) => ({ A }))
+    )
+    return docId
+  }
+
+  test('it then refuses every write, and the reload and the ChoiceList that the message names put it right', async () => {
+    const docId = await listsIn('ChoiceList', 'DocStuck')
+    await run(docId, retype('Any'))
+    const grouped = await run(docId, page)
+    expect(grouped.message).toContain(FAILS)
+    expect(grouped.message).toEndWith(`. ${RELOAD} ${GROUP_BY_CHOICE_LIST} nothing to undo.`)
+
+    const refused = await run(docId, writeP('refused'))
+    expect(refused.success).toBe(false)
+    expect(refused.message).toContain(RELOAD)
+    expect(await shown(docId, 'P', 'B')).toEqual(['refused'])
+    expect(await sql(docId, 'SELECT B FROM P')).toEqual([{ B: 'x' }])
+
+    const regrouped = await run(docId, page)
+    expect(regrouped.message).toContain('OrderError Cell value not available yet')
+    expect(regrouped.message).toContain(RELOAD)
+
+    await asEditor(() => reload(docId))
+    expect(await shown(docId, 'P', 'B')).toEqual(['x'])
+    expect((await run(docId, retype('ChoiceList'), page, writeP('stored'))).success).toBe(true)
+    expect(await shown(docId, 'T_summary_A', 'A')).toEqual(['red', 'blue'])
+    expect(await sql(docId, 'SELECT B FROM P')).toEqual([{ B: 'stored' }])
+  }, 90_000)
+
+  test('after a rollback that it applied, it accepts a write and does not store it, and the message says so', async () => {
+    const docId = await documentOf('DocUnstored', [
+      { id: 'B', fields: { type: 'ChoiceList' } },
+      { id: 'A', fields: { type: 'Any', isFormula: true, formula: '$B' } }
+    ])
+    const add = { op: 'add_records' as const, tableId: 'T', records: [{ B: ['red'] }] }
+    const failed = await run(docId, page, writeP('unstored'), add)
+    expect(failed.message).toContain(FAILS)
+    expect(failed.reverted?.reverted).toBe(true)
+    expect(failed.message).toContain(`${RELOAD} ${GROUP_BY_CHOICE_LIST} Grist applied the rollback`)
+
+    expect((await run(docId, writeP('unstored'))).success).toBe(true)
+    expect(await shown(docId, 'P', 'B')).toEqual(['unstored'])
+    expect(await sql(docId, 'SELECT B FROM P')).toEqual([{ B: 'x' }])
+
+    await reload(docId)
+    expect((await run(docId, writeP('unstored'))).success).toBe(true)
+    expect(await sql(docId, 'SELECT B FROM P')).toEqual([{ B: 'unstored' }])
+  }, 90_000)
+
+  test('an undo that brings the Any column back is refused until the widgets are removed, as its message says', async () => {
+    const docId = await listsIn('Any', 'DocStuckUndo')
+    const { undoToken } = await run(docId, retype('ChoiceList'))
+    await run(docId, page)
+    const message = await undoRefusal(docId, undoToken)
+    expect(message).toContain(FAILS)
+    expect(message).toEndWith(
+      `. ${RELOAD} Then pass the same token again. If it fails in the same way, reload again, remove the ` +
+        'widgets that show the summary table, and pass the token once more. If Grist then refuses it ' +
+        'because the summary table is gone, revert the changes with explicit operations.'
+    )
+    await reload(docId)
+    expect(await undoRefusal(docId, undoToken)).toBe(message)
+    await reload(docId)
+    const [view] = await sql<{ id: number }>(docId, "SELECT id FROM _grist_Views WHERE name = 'S'")
+    const removed = await run(docId, { op: 'remove_page', viewRef: view?.id as number })
+    expect(removed.success).toBe(true)
+    expect((await undo(docId, undoToken)).success).toBe(true)
+    expect(await shown(docId, 'T', 'A')).toEqual(LISTS)
+  }, 90_000)
+
+  test('a rollback that brings the Any column back is refused, and the message says how to load the document again', async () => {
+    const docId = await listsIn('Any', 'DocStuckRollback')
+    await run(docId, page)
+    const failed = await run(docId, retype('ChoiceList'), writeP('y', 999))
+    expect(failed.reverted?.note).toContain(FAILS)
+    expect(failed.message).toContain(
+      `non-existent record #999. ${RELOAD} compensating undo failed: ${FAILS}`
+    )
+    expect(failed.undoToken).toBeDefined()
+  }, 90_000)
+
+  test('a summary table that another client grouped by an Attachments column fails the same way, and the message names its widgets', async () => {
+    const docId = await documentOf('DocStuckFiles', [{ id: 'A', fields: { type: 'Attachments' } }])
+    const [column] = await sql<{ id: number; parentId: number }>(
+      docId,
+      "SELECT c.id, c.parentId FROM _grist_Tables_column c JOIN _grist_Tables t ON c.parentId = t.id WHERE t.tableId = 'T' AND c.colId = 'A'"
+    )
+    await rest(env, 'POST', `/docs/${docId}/apply`, [
+      ['CreateViewSection', column?.parentId, 0, 'record', [column?.id], null]
+    ])
+    const failed = await run(docId, { op: 'add_records', tableId: 'T', records: [{}] })
+    expect(failed.message).toContain("unhashable type: 'RecordSet'")
+    expect(failed.message).toEndWith(
+      `. ${RELOAD} Before you repeat the change, remove any widgets that show the summary table, because ` +
+        'Grist cannot group by an Attachments column. nothing to undo.'
+    )
+  }, 90_000)
+
+  test('validate says what to change, and leaves out the reload that the document does not need', async () => {
+    const docId = await listsIn('ChoiceList', 'DocStuckValidate')
+    const { validation } = await runApplySpec(env, {
+      docId,
+      mode: 'validate',
+      operations: [retype('Any'), page]
+    })
+    expect(validation?.structuralError).toContain(FAILS)
+    expect(validation?.structuralError).toEndWith(`].A. ${GROUP_BY_CHOICE_LIST}`)
+    expect((await run(docId, writeP('stored'))).success).toBe(true)
+    expect(await sql(docId, 'SELECT B FROM P')).toEqual([{ B: 'stored' }])
+  }, 90_000)
+})

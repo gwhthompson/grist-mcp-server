@@ -2770,17 +2770,41 @@ function failedOperation({ opIndex, lastOpIndex, opName }: OpFailure): string {
         'applied together in one engine call,'
 }
 
+const GROUPING_FAILED =
+  /in referenced cell \w+_summary|unhashable type|OrderError Cell value not available yet/
+
+const RELOAD_FIRST =
+  ' Grist failed to group a summary table, as it does by a list in a column of type Any or by an ' +
+  'Attachments column, and what it holds in memory may no longer match what is stored. Until it loads ' +
+  'the document again it can refuse every write, accept a write without storing it, and show refused ' +
+  'writes in a read with tableId. ' +
+  'Fix: before any other write or undo, have a user with edit access choose "Reload data engine" in ' +
+  'Document Settings, or send POST /api/docs/{docId}/force-reload.'
+
+const GROUP_BY_CHOICE_LIST =
+  ' Before you repeat the change, make sure that it does not leave a summary table grouped by a list in a ' +
+  'column of type Any. Make that column a ChoiceList instead.'
+const UNGROUP_ATTACHMENTS =
+  ' Before you repeat the change, remove any widgets that show the summary table, because Grist cannot ' +
+  'group by an Attachments column.'
+
 /** The words both modes report a failed spec in. */
-function failureText(failure: OpFailure, walked: boolean): string {
+function failureText(failure: OpFailure, walked: boolean, reload = ''): string {
   const failed =
     failure.opIndex >= 0
       ? `Operation${failedOperation(failure)}`
       : `The spec${walked ? ' (every operation had committed)' : ''}`
+  const ungroupable = failure.message.includes('RecordSet')
+    ? UNGROUP_ATTACHMENTS
+    : GROUP_BY_CHOICE_LIST
+  const advice = GROUPING_FAILED.test(failure.message) ? ungroupable : ''
   return (
     `${failed} failed: ${failure.message}${failure.message.endsWith('.') ? '' : '.'}` +
     (failure.lastOpIndex === failure.opIndex
       ? ''
-      : ' Grist reports one error for the whole call, not which of them caused it.')
+      : ' Grist reports one error for the whole call, not which of them caused it.') +
+    reload +
+    advice
   )
 }
 
@@ -2923,11 +2947,13 @@ function applyFailure(
   {
     walked,
     clientGone,
+    reload,
     unconfirmedWrite,
     aftermath,
     onDemandUndo
   }: Pick<ApplySession, 'walked' | 'aftermath' | 'onDemandUndo'> & {
     clientGone: boolean
+    reload: string
     unconfirmedWrite: string | undefined
   }
 ): ApplySpecOutput {
@@ -2937,8 +2963,8 @@ function applyFailure(
     ? `before operation${failedOperation(failure)} finished`
     : 'after its last operation'
   const cause = clientGone
-    ? `The call stopped ${stopped}: ${CLIENT_GONE}.`
-    : failureText(failure, walked)
+    ? `The call stopped ${stopped}: ${CLIENT_GONE}.${reload}`
+    : failureText(failure, walked, reload)
   const stranded = token !== undefined && !reverted.reverted
   const retryable = stranded && reverted.actionNum === undefined
   const remedy = retryable
@@ -3019,9 +3045,12 @@ async function runApply(
         : reverted.note.endsWith(UNANSWERED)
           ? LOST_ROLLBACK
           : undefined
-      return applyFailure(docId, applied, token, asOpFailure(err), reverted, {
+      const failure = asOpFailure(err)
+      const reload = GROUPING_FAILED.test(`${failure.message} ${reverted.note}`) ? RELOAD_FIRST : ''
+      return applyFailure(docId, applied, token, failure, reverted, {
         walked,
         clientGone,
+        reload,
         unconfirmedWrite,
         aftermath,
         onDemandUndo
@@ -3168,10 +3197,8 @@ async function runUndo(
   const undo = await withDoc(env, docId, async (doc) => {
     const refusal = undoRefusal(await doc.recentHistory(), actionNums, newest)
     if (refusal) throw new Error(`${REFUSED} ${refusal}`)
-    try {
-      return await doc.applyUserActionsById(actionNums, actionHashes, true)
-    } catch (err) {
-      const message = (err as Error).message
+    return await doc.applyUserActionsById(actionNums, actionHashes, true).catch((err: Error) => {
+      const { message } = err
       if (message === OVERLAPPED) {
         throw new Error(
           `${REFUSED} ${message}. Retry the undo with the same token; on a document with a ` +
@@ -3184,6 +3211,14 @@ async function runUndo(
             'Pass the same token again: it is refused if the undo was made.'
         )
       }
+      if (GROUPING_FAILED.test(message)) {
+        throw new Error(
+          `${REFUSED} ${message}.${RELOAD_FIRST} Then pass the same token again. If it fails in the same ` +
+            'way, reload again, remove the widgets that show the summary table, and pass the token once ' +
+            'more. If Grist then refuses it because the summary table is gone, revert the changes with ' +
+            'explicit operations.'
+        )
+      }
       if (!ALREADY_REVERTED_RE.test(message)) throw err
       throw new Error(
         `${REFUSED} ${message}. Either an earlier undo of this token is not recorded against it ` +
@@ -3192,7 +3227,7 @@ async function runUndo(
           'check with grist_query / grist_get_schema and revert them with explicit operations' +
           `${refusedUndoAftermath(doc, message)}.`
       )
-    }
+    })
   })
   return {
     success: undo.isModification,

@@ -118,6 +118,7 @@ These have no replacement: a summary table with no widget, a conditional style f
 - **A `DateTime` column with no time zone gets the document's.** 2.x stored it with none.
 - **The report of a write has new fields.** `applied` lists the operations, where 2.x used `results`. After a failure, `failedOpIndex` and `reverted` say what failed and whether the rest was taken back, in place of `partialFailure`.
 - **An operation can be refused because of its id or type**, where Grist would store something else. Examples are an id that starts with an underscore, a column called `id`, and a `Ref` to a table that does not exist yet.
+- **A `ChoiceList` column that a summary table groups by cannot become `Any`**, because Grist can then refuse every write to the document. Leave it a `ChoiceList`, or make it `Text` if it is not a formula column.
 
 #### Reading
 

@@ -26,6 +26,8 @@ const FEB_1 = Date.parse('2026-02-01') / 1000
 const JAN_31 = FEB_1 - 86400
 const GBP = { numMode: 'currency', currency: 'GBP', decimals: 2 }
 
+type SpecOperations = Exclude<ApplySpecParams['operations'], string | undefined>
+
 const apply = (operations: ApplySpecParams['operations']) =>
   runApplySpec(env, { docId, operations })
 const modify = (tableId: string, colId: string, changes: Record<string, unknown>) => ({
@@ -662,3 +664,85 @@ test('a column that a summary table groups by is not made Attachments, which Gri
   const records = [{ A: 'c' }]
   expect((await apply([{ op: 'add_records', tableId: 'Grouped', records }])).success).toBe(true)
 }, 60_000)
+
+describe('a ChoiceList column that a summary table groups by is not made Any', () => {
+  const refused = (tableId: string) => {
+    const refusal = expect.stringContaining(
+      `Column "${tableId}.A" cannot become Any: the summary table "${tableId}_summary_A" groups by it. Grist ` +
+        'cannot group by a list in an Any column, and the attempt can make it refuse every write to the ' +
+        'document. Fix: leave it a ChoiceList, or, if it is not a formula column, make it Text, which turns ' +
+        'each list into one text such as "blue, red".'
+    )
+    return [refusal, refusal, true]
+  }
+  const LISTS = [
+    ['L', 'red'],
+    ['L', 'blue', 'red']
+  ]
+  const attempt = async (...operations: SpecOperations) => {
+    const { validation } = await runApplySpec(env, { docId, operations, mode: 'validate' })
+    const { message } = await apply(operations)
+    const other = await apply([{ op: 'add_records', tableId: 'Cities', records: [{}] }])
+    return [validation?.structuralError, message, other.success]
+  }
+
+  test('a data column, which becomes Text instead', async () => {
+    await tableOf('Tags', { type: 'ChoiceList' }, LISTS)
+    await apply([groupByA('Tags')])
+    expect(await attempt(modify('Tags', 'A', { type: 'Any' }))).toEqual(refused('Tags'))
+    expect(await cells('Tags')).toEqual(LISTS)
+    expect((await apply([modify('Tags', 'A', { type: 'Text' })])).success).toBe(true)
+    expect(await cells('Tags_summary_A')).toEqual(['red', 'blue, red'])
+  }, 60_000)
+
+  test('a formula column, with no rows yet', async () => {
+    await createTable(env, docId, 'Copied', [
+      { id: 'B', fields: { type: 'ChoiceList' } },
+      { id: 'A', fields: { type: 'ChoiceList', isFormula: true, formula: '$B' } }
+    ])
+    await apply([groupByA('Copied')])
+    expect(await attempt(modify('Copied', 'A', { type: 'Any' }))).toEqual(refused('Copied'))
+    const added = await apply([{ op: 'add_records', tableId: 'Copied', records: [{ B: ['red'] }] }])
+    expect(added.success).toBe(true)
+    expect(await cells('Copied_summary_A')).toEqual(['red'])
+  }, 60_000)
+
+  test('a column that the same spec makes a ChoiceList, or renames', async () => {
+    for (const type of ['Choice', 'Text']) {
+      const tableId = `From${type}`
+      await tableOf(tableId, { type }, ['red', 'blue'])
+      await apply([groupByA(tableId)])
+      expect(
+        await attempt(
+          modify(tableId, 'A', { type: 'ChoiceList' }),
+          modify(tableId, 'A', { type: 'Any' })
+        )
+      ).toEqual(refused(tableId))
+      expect(await cells(tableId)).toEqual(['red', 'blue'])
+    }
+    await createTable(env, docId, 'Renamed', [{ id: 'Old', fields: { type: 'ChoiceList' } }])
+    await raw([['BulkAddRecord', 'Renamed', [1, 2], { Old: LISTS }]])
+    await apply([
+      { op: 'create_page', name: 'By Old', widgets: [{ tableId: 'Renamed', groupBy: ['Old'] }] }
+    ])
+    expect(
+      await attempt(
+        { op: 'rename_column', tableId: 'Renamed', colId: 'Old', newColId: 'A' },
+        modify('Renamed', 'A', { type: 'Any' })
+      )
+    ).toEqual(refused('Renamed'))
+  }, 90_000)
+
+  test('but one that no summary table groups by is', async () => {
+    await createTable(env, docId, 'Loose', [
+      { id: 'A', fields: { type: 'ChoiceList' } },
+      { id: 'C', fields: { type: 'Text' } }
+    ])
+    await raw([['BulkAddRecord', 'Loose', [1, 2], { A: LISTS, C: ['x', 'y'] }]])
+    await apply([
+      { op: 'create_page', name: 'By C', widgets: [{ tableId: 'Loose', groupBy: ['C'] }] }
+    ])
+    expect((await apply([modify('Loose', 'A', { type: 'Any' })])).success).toBe(true)
+    expect((await column('Loose'))?.type).toBe('Any')
+  }, 60_000)
+})

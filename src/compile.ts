@@ -1028,15 +1028,29 @@ export function convertsDays(from: string, to: string): boolean {
   return DATE_TYPES.has(baseType(from)) && DATE_TYPES.has(baseType(to))
 }
 
+const ATTACHMENTS_UNGROUPABLE =
+  'Grist cannot group by an Attachments column, and the attempt would make it fail later writes to the ' +
+  'table. Fix: add a new Attachments column, or first remove the widgets that show the summary.'
+const LISTS_UNGROUPABLE =
+  'Grist cannot group by a list in an Any column, and the attempt can make it refuse every write to the ' +
+  'document. Fix: leave it a ChoiceList, or, if it is not a formula column, make it Text, which turns ' +
+  'each list into one text such as "blue, red".'
+
 /** The metadata of a summary table marks the columns it groups by as data, and only those. */
-function assertNotGrouped(schema: DocSchema, tableId: string, colId: string): void {
+function assertNotGrouped(
+  schema: DocSchema,
+  tableId: string,
+  colId: string,
+  from: string,
+  to: unknown
+): void {
+  const keepsLists = from === 'ChoiceList' && to === 'Any'
+  if (to !== 'Attachments' && !keepsLists) return
   for (const [summaryId, { summaryOf, columns }] of schema) {
     if (summaryOf !== tableId || columns.get(colId)?.isFormula !== false) continue
     throw new Error(
-      `Column "${tableId}.${colId}" cannot become Attachments: the summary table "${summaryId}" groups by ` +
-        'it, Grist cannot group by an Attachments column, and the attempt would make it fail later ' +
-        'writes to the table. Fix: add a new Attachments column, or first remove the widgets that show ' +
-        'the summary.'
+      `Column "${tableId}.${colId}" cannot become ${to}: the summary table "${summaryId}" groups by it. ` +
+        (keepsLists ? LISTS_UNGROUPABLE : ATTACHMENTS_UNGROUPABLE)
     )
   }
 }
@@ -1152,7 +1166,7 @@ function emitSchema(
         )
       }
       const info = colInfo(op.changes, op.colId, schema, timezone, current)
-      if (info.type === 'Attachments') assertNotGrouped(schema, op.tableId, op.colId)
+      assertNotGrouped(schema, op.tableId, op.colId, current.type, info.type)
       // A label change alone would also rename the column id to match it; this keeps the id.
       if (op.changes.label !== undefined) info.untieColIdFromLabel = true
       return convertsValues(current, info)

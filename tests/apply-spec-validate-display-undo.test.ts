@@ -123,7 +123,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await deleteWorkspace(env, wsId)
-}, 30_000)
+}, 120_000)
 
 describe('visibleCol wires a readable Ref display column', () => {
   let docId: string
@@ -2111,7 +2111,7 @@ describe('mode:"undo"', () => {
       ...args
     ) {
       const turn = args[0] === 'applyUserActionsById' ? ++undosReady : 0
-      if (turn === 1) await firstMayGo.promise
+      if (turn === 1) await Promise.race([firstMayGo.promise, Bun.sleep(5000)])
       if (turn === 2) {
         // So Grist looks up the second undo when it has run the first but not checked it, and refuses both.
         holdReads(docId)

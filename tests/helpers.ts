@@ -35,8 +35,8 @@ export async function deleteWorkspace(env: GristEnv, workspaceId: number): Promi
     'GET',
     `/workspaces/${workspaceId}`
   )
-  // Grist deletes a workspace's documents one after another, which can outlast one request's time limit.
-  await Promise.all(docs.map(({ id }) => rest(env, 'DELETE', `/docs/${id}`)))
+  // Grist deletes one document at a time, so requests sent together would wait inside each other's time limit.
+  for (const { id } of docs) await rest(env, 'DELETE', `/docs/${id}`)
   await rest(env, 'DELETE', `/workspaces/${workspaceId}`)
 }
 

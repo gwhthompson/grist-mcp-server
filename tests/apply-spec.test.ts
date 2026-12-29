@@ -61,7 +61,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await deleteWorkspace(env, wsId)
-}, 30_000)
+}, 60_000)
 
 describe('heterogeneous-shape blanking', () => {
   test('upsert_records: a heterogeneous batch does not blank the unspecified column', async () => {

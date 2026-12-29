@@ -129,6 +129,7 @@ export function storedCells([name, table, target, detail]: UserAction): StoredCe
 function writtenBack(sent: UserAction[]) {
   return sent
     .flatMap(([name, updates]) => (name === 'ApplyDocActions' ? (updates as UserAction[]) : []))
+    .filter(([name]) => STORES_CELLS.test(name))
     .flatMap(([, tableId, rowIds, cells]) =>
       Object.keys(cells as object).flatMap((colId) =>
         (rowIds as number[]).map((rowId) => ({ key: `${tableId}.${colId}`, rowId }))

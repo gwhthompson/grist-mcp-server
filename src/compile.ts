@@ -1041,6 +1041,47 @@ function assertNotGrouped(schema: DocSchema, tableId: string, colId: string): vo
   }
 }
 
+/** A change between two of these stores each number as SQLite's own, so there is nothing to encode again. */
+const STORES_NUMBERS = /^(?:Int|Numeric|Date|DateTime(?::.*)?|Ref:.+)$/
+
+/** The type to pass through: SQLite declares it otherwise and its empty value is the same. Any does for the rest. */
+const WAY_ROUND: Record<string, string> = {
+  Bool: 'Int',
+  Numeric: 'Int',
+  Date: 'DateTime',
+  DateTime: 'Date'
+}
+
+/**
+ * Grist encodes converted cells by the old type, and encodes them again when a column's SQL type changes.
+ * A summary table stores the members of a list it groups by, not the list.
+ */
+function encodeAgain(
+  tableId: string,
+  colId: string,
+  sent: Partial<ColumnInfo>,
+  current: ColumnInfo,
+  schema: DocSchema
+): UserAction[] {
+  const { type, isFormula } = { ...current, ...sent }
+  if (type === current.type || type === 'Any' || schema.get(tableId)?.onDemand) return []
+  if (STORES_NUMBERS.test(current.type) && STORES_NUMBERS.test(type)) return []
+  const grouped = type === 'ChoiceList' ? 'Choice' : type.replace('RefList:', 'Ref:')
+  const summaries = [...schema].flatMap(([id, { summaryOf, columns }]) =>
+    summaryOf === tableId && columns.get(colId)?.isFormula === false ? [[id, grouped] as const] : []
+  )
+  const stored = [...(isFormula ? [] : [[tableId, type] as const]), ...summaries]
+  const steps = stored.flatMap(([id, final]) =>
+    [WAY_ROUND[baseType(type)] ?? 'Any', final].map((through) => [
+      'ModifyColumn',
+      id,
+      colId,
+      { type: through }
+    ])
+  )
+  return steps.length === 0 ? [] : [['ApplyDocActions', steps]]
+}
+
 /** Grist's own conversion of the values, with the arguments its interface gives it. */
 function emitConversion(
   { tableId, colId, changes: { visibleCol } }: Extract<Operation, { op: 'modify_column' }>,
@@ -1061,6 +1102,7 @@ function emitConversion(
     ['ModifyColumn', tableId, colId, { ...settings, ...zoned }],
     // A reference finds its row by the column it shows, or by row id (0).
     ['ConvertFromColumn', tableId, colId, colId, type, options, shown ?? 0],
+    ...encodeAgain(tableId, colId, { ...settings, type }, current, schema),
     // Last, because Grist reads each value in the format the column has.
     ...(widgetOptions === undefined
       ? []
@@ -1115,7 +1157,10 @@ function emitSchema(
       if (op.changes.label !== undefined) info.untieColIdFromLabel = true
       return convertsValues(current, info)
         ? emitConversion(op, info, current, schema)
-        : [['ModifyColumn', op.tableId, op.colId, info]]
+        : [
+            ['ModifyColumn', op.tableId, op.colId, info],
+            ...encodeAgain(op.tableId, op.colId, info, current, schema)
+          ]
     }
     case 'rename_column':
       return [['RenameColumn', op.tableId, op.colId, op.newColId]]
@@ -1621,9 +1666,10 @@ export function compileOps(ops: Operation[], schema: DocSchema, timezone: string
     current.opIndexes.push(...actions.map(() => index))
     current.endsCall.push(
       ...actions.map(
-        (action) =>
-          // A later action of the call would run the column's own trigger over the converted values.
-          action[0] === 'ConvertFromColumn' ||
+        (action, i) =>
+          // Any action after these would run the column's own trigger over the converted values.
+          action[0] === 'ApplyDocActions' ||
+          (action[0] === 'ConvertFromColumn' && actions[i + 1]?.[0] !== 'ApplyDocActions') ||
           (kind === 'data' && (separateCalls || fillsNewRows(working, action)))
       )
     )

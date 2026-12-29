@@ -956,11 +956,15 @@ describe('batching', () => {
       'BulkRemoveRecord'
     ]
     const conversion = [...together(['ModifyColumn']), ...alone(['ConvertFromColumn'], true)]
+    const encodedAgain = [
+      ...together(['ModifyColumn', 'ConvertFromColumn']),
+      ...alone(['ApplyDocActions'], true)
+    ]
     for (const ends of [true, false])
       expect(calls(ends)).toEqual([
         alone(data, ends),
         together(['ModifyColumn', 'AddVisibleColumn', 'ModifyColumn']),
-        [...conversion, ...together(['ModifyColumn'])],
+        [...encodedAgain, ...together(['ModifyColumn'])],
         together(['ModifyColumn']),
         conversion
       ])
@@ -1927,7 +1931,7 @@ describe('a DateTime column with no zone in the spec', () => {
   test.each(
     BARE
   )('%s is created, or retyped, in the zone of the document; a named zone stays as given', (type) => {
-    const [table, column, , bare, , named] = inParis(
+    const [table, column, , bare, , , named] = inParis(
       {
         op: 'add_table',
         tableId: 'New',
@@ -2006,10 +2010,102 @@ describe('a data column whose type changes has its values converted by Grist', (
     ['Tags', 'Text', undefined, 'Text', ''],
     ['Other', 'Ref:Cities', undefined, 'Ref:Cities', '']
   ])('%s to %s', (colId, type, from, to, options) => {
-    expect(modify(colId, { type })).toEqual([
+    const expected: UserAction[] = [
       ['ModifyColumn', 'T', colId, from ? { type: from } : {}],
       ['ConvertFromColumn', 'T', colId, colId, to, options, 0]
+    ]
+    const pair = ['Any', to].map((step) => ['ModifyColumn', 'T', colId, { type: step }])
+    if (!to.startsWith('Date')) expected.push(['ApplyDocActions', pair])
+    expect(modify(colId, { type })).toEqual(expected)
+  })
+
+  test('a conversion is encoded again in its own call', () => {
+    const columns: Record<string, string | ColumnInfo> = {
+      Word: 'Text',
+      Who: 'Ref:People',
+      Whole: 'Int',
+      Spelt: { type: 'Text', isFormula: true, formula: 'str($Whole)' },
+      Counted: { type: 'Int', isFormula: true, formula: '$Whole' }
+    }
+    const grouped = Object.fromEntries(
+      Object.entries(columns).map(([colId, column]) => [
+        colId,
+        { type: typeof column === 'string' ? column : column.type, isFormula: false }
+      ])
+    )
+    const schema: DocSchema = new Map([
+      ...docSchema(
+        {
+          Alone: columns,
+          T: columns,
+          ByAll: grouped,
+          ByWord: {
+            Word: { type: 'Text', isFormula: false },
+            Whole: { type: 'Int', isFormula: true, formula: 'SUM($group.Whole)' }
+          },
+          People: {}
+        },
+        { ByAll: 'T', ByWord: 'T' }
+      ),
+      ['Big', { columns: new Map([['Word', { type: 'Text' }]]), onDemand: true }]
     ])
+    const batches = (tableId: string, colId: string, type: string) =>
+      compileOps([{ op: 'modify_column', tableId, colId, changes: { type } }], schema, 'UTC')
+    const again = (tableId: string, colId: string, type: string) =>
+      batches(tableId, colId, type).flatMap(({ actions }) =>
+        actions.flatMap(([name, steps]) => (name === 'ApplyDocActions' ? [steps] : []))
+      )
+    const pair = (tableId: string, colId: string, type: string, through = 'Any') =>
+      [through, type].map((step) => ['ModifyColumn', tableId, colId, { type: step }])
+
+    expect(batches('Alone', 'Word', 'Int')).toMatchObject([
+      {
+        actions: [
+          ['ModifyColumn', 'Alone', 'Word', {}],
+          ['ConvertFromColumn', 'Alone', 'Word', 'Word', 'Int', '', 0],
+          ['ApplyDocActions', pair('Alone', 'Word', 'Int')]
+        ],
+        endsCall: [false, false, true]
+      }
+    ])
+    for (const [type, through] of [
+      ['Bool', 'Int'],
+      ['Numeric', 'Int'],
+      ['Date', 'DateTime'],
+      ['DateTime:UTC', 'Date']
+    ] as const)
+      expect(again('Alone', 'Word', type)).toEqual([pair('Alone', 'Word', type, through)])
+    expect(again('T', 'Word', 'ChoiceList')).toEqual([
+      [
+        ...pair('T', 'Word', 'ChoiceList'),
+        ...pair('ByAll', 'Word', 'Choice'),
+        ...pair('ByWord', 'Word', 'Choice')
+      ]
+    ])
+    expect(again('T', 'Whole', 'Text')).toEqual([
+      [...pair('T', 'Whole', 'Text'), ...pair('ByAll', 'Whole', 'Text')]
+    ])
+    expect(again('T', 'Who', 'RefList:People')).toEqual([
+      [...pair('T', 'Who', 'RefList:People'), ...pair('ByAll', 'Who', 'Ref:People')]
+    ])
+    expect(batches('T', 'Spelt', 'Int')).toMatchObject([
+      {
+        actions: [
+          ['ModifyColumn', 'T', 'Spelt', { type: 'Int' }],
+          ['ApplyDocActions', pair('ByAll', 'Spelt', 'Int')]
+        ],
+        endsCall: [false, true]
+      }
+    ])
+    for (const [tableId, colId, type] of [
+      ['Alone', 'Spelt', 'Int'],
+      ['T', 'Whole', 'Numeric'],
+      ['T', 'Whole', 'Ref:People'],
+      ['T', 'Counted', 'Numeric'],
+      ['T', 'Word', 'Any'],
+      ['Big', 'Word', 'Int']
+    ] as const)
+      expect([tableId, colId, again(tableId, colId, type)]).toEqual([tableId, colId, []])
   })
 
   test('matched on the column a reference is to show, or shows already, and otherwise on row ids', () => {

@@ -56,6 +56,25 @@ const column = (tableId: string, colId = 'A') =>
       (c) => c.parentId === table?.id && c.colId === colId
     )
   })
+const sql = async (statement: string) =>
+  (
+    await rest<{ records: Array<{ fields: Record<string, unknown> }> }>(
+      env,
+      'POST',
+      `/docs/${docId}/sql`,
+      { sql: statement }
+    )
+  ).records.map(({ fields }) => fields)
+/** Each cell of column A as SQLite holds it. */
+const stored = async (tableId: string) =>
+  (await sql(`SELECT typeof(A) || ' ' || quote(A) AS cell FROM ${tableId} ORDER BY id`)).map(
+    ({ cell }) => String(cell)
+  )
+const groupByA = (tableId: string) => ({
+  op: 'create_page' as const,
+  name: `By ${tableId}`,
+  widgets: [{ tableId, widgetType: 'grid' as const, groupBy: ['A'] }]
+})
 const optionsOf = async (tableId: string) =>
   JSON.parse(String((await column(tableId))?.widgetOptions))
 
@@ -408,6 +427,202 @@ describe('a type change converts the values as Grist’s interface does', () => 
     await apply([modify('Widget', 'A', { type: 'Bool' })])
     expect(await optionsOf('Widget')).toEqual({ alignment: 'right' })
     expect(await cells('Widget')).toEqual([true])
+  }, 60_000)
+})
+
+describe('the cells that a type change stores', () => {
+  const undo = (undoToken: ApplySpecParams['undoToken']) =>
+    runApplySpec(env, { docId, mode: 'undo', undoToken })
+
+  test('SQL reads the converted cells, in every pair of types', async () => {
+    const VALUES: Array<[string, unknown[]]> = [
+      ['Text', ['2', '99', '0', 'x', '2026-02-01', 'true', '', null, '3000000000', '3.5']],
+      ['Choice', ['2', '99', 'x', '2026-02-01', 'false']],
+      ['Int', [2, 99, 0, 1, null, 'x']],
+      ['Numeric', [2, 5.5, 0, -0.5, null, 'x']],
+      ['Bool', [true, false, 'x']],
+      ['Date', [FEB_1, null, 'x']],
+      ['DateTime:UTC', [FEB_1, FEB_1 + 0.5, null, 'x']],
+      ['Ref:People', [2, 0, 'x']],
+      ['ChoiceList', [['L', '2'], ['L', 'a', 'b'], null]],
+      ['RefList:People', [['L', 2], ['L', 1, 2], null, 'x']],
+      ['Any', [2, 'x', '2', null]]
+    ]
+    for (const [i, [from, values]] of VALUES.entries()) {
+      const changes = VALUES.flatMap(([to], k) =>
+        to === from ? [] : [{ to, tableId: `Pair${i}To${k}` }]
+      )
+      const all = async () => {
+        const read: Array<{ change: string; asStored: string[]; typed: unknown[] }> = []
+        for (const { to, tableId } of changes) {
+          const change = `${from} to ${to}`
+          read.push({ change, asStored: await stored(tableId), typed: await cells(tableId) })
+        }
+        return read
+      }
+      for (const { tableId } of changes) await tableOf(tableId, { type: from }, values)
+      const before = await all()
+      const { success, undoToken } = await apply(
+        changes.map(({ to, tableId }) => modify(tableId, 'A', { type: to }))
+      )
+      expect(success).toBe(true)
+      const unreadable = (await all()).flatMap(({ change, asStored, typed }) =>
+        asStored.flatMap((cell, row) =>
+          cell.startsWith('blob') && typeof typed[row] !== 'string' ? [`${change}: ${cell}`] : []
+        )
+      )
+      expect(unreadable).toEqual([])
+      await undo(undoToken)
+      expect(await all()).toEqual(before)
+    }
+  }, 180_000)
+
+  test('and a summary table that groups by the column', async () => {
+    await tableOf('Sums', { type: 'Text' }, ['3', '5', '3'])
+    await apply([groupByA('Sums')])
+    const { undoToken } = await apply([modify('Sums', 'A', { type: 'Int' })])
+    expect(await stored('Sums_summary_A')).toEqual(['integer 3', 'integer 5'])
+    await undo(undoToken)
+    expect(await stored('Sums_summary_A')).toEqual(["text '3'", "text '5'"])
+  }, 60_000)
+
+  test('and a grouped column made a list', async () => {
+    for (const [tableId, from, values, to, source, group] of [
+      [
+        'Labels',
+        'Text',
+        ['a', 'b', 'a'],
+        'ChoiceList',
+        [`text '["a"]'`, `text '["b"]'`, `text '["a"]'`],
+        ["text 'a'", "text 'b'"]
+      ],
+      [
+        'Staff',
+        'Ref:People',
+        [1, 2, 1],
+        'RefList:People',
+        ["text '[1]'", "text '[2]'", "text '[1]'"],
+        ['integer 1', 'integer 2']
+      ]
+    ] as const) {
+      await tableOf(tableId, { type: from }, [...values])
+      await apply([groupByA(tableId)])
+      const summary = `${tableId}_summary_A`
+      const look = async () => ({
+        source: await stored(tableId),
+        group: await stored(summary),
+        counts: await sql(`SELECT "count" AS n FROM ${summary} ORDER BY id`)
+      })
+      const before = await look()
+      const operations = [modify(tableId, 'A', { type: to })]
+      const { validation } = await runApplySpec(env, { docId, operations, mode: 'validate' })
+      expect(validation).toMatchObject({ ok: true, structuralError: null })
+      const { success, undoToken } = await apply(operations)
+      expect(success).toBe(true)
+      expect(await look()).toEqual({
+        source: [...source],
+        group: [...group],
+        counts: [{ n: 2 }, { n: 1 }]
+      })
+      await undo(undoToken)
+      expect(await look()).toEqual(before)
+    }
+  }, 60_000)
+
+  test('and a grouped formula column whose type changes', async () => {
+    await createTable(env, docId, 'Worked', [
+      { id: 'N', fields: { type: 'Int' } },
+      { id: 'A', fields: { type: 'Text', isFormula: true, formula: 'str($N)' } }
+    ])
+    await raw([['BulkAddRecord', 'Worked', [1, 2, 3], { N: [3, 5, 3] }]])
+    await apply([groupByA('Worked')])
+    const { undoToken } = await apply([modify('Worked', 'A', { type: 'Int' })])
+    expect(
+      await sql(
+        'SELECT SUM(A) AS s, SUM(A = 3) AS three, SUM(A > 100) AS big FROM Worked_summary_A'
+      )
+    ).toEqual([{ s: 8, three: 1, big: 0 }])
+    await undo(undoToken)
+    expect(await stored('Worked_summary_A')).toEqual(["text '3'", "text '5'"])
+  }, 60_000)
+
+  test('and a formula with no type made a reference list', async () => {
+    const formula = 'People.lookupRecords(Name="Bob")'
+    await createTable(env, docId, 'Found', [
+      { id: 'A', fields: { type: 'Any', isFormula: true, formula } }
+    ])
+    await raw([['AddRecord', 'Found', null, {}]])
+    await apply([modify('Found', 'A', { type: 'RefList:People', isFormula: false })])
+    expect(await stored('Found')).toEqual(["text '[2]'"])
+  }, 60_000)
+
+  test('and text equal to the new type’s empty value stays text', async () => {
+    for (const [i, type] of ['DateTime:UTC', 'RefList:People'].entries()) {
+      await tableOf(`Zero${i}`, { type: 'Text' }, ['0'])
+      await apply([modify(`Zero${i}`, 'A', { type })])
+      await reopen()
+      expect(await cells(`Zero${i}`)).toEqual(['0'])
+    }
+  }, 60_000)
+
+  test('and text that is a number the new type cannot hold stays text once its row is written and the document reopened', async () => {
+    for (const [tableId, from, value, to, text] of [
+      ['Large', 'Text', '3000000000', 'Int', '3000000000.0'],
+      ['NoSuchRow', 'ChoiceList', ['L', '99'], 'Ref:People', '99']
+    ] as const) {
+      await tableOf(tableId, { type: from }, [value])
+      await raw([['AddColumn', tableId, 'N', { type: 'Int', isFormula: false }]])
+      await apply([modify(tableId, 'A', { type: to })])
+      await raw([['UpdateRecord', tableId, 1, { N: 1 }]])
+      await reopen()
+      expect(await cells(tableId)).toEqual([text])
+    }
+  }, 60_000)
+
+  test('and a rule that bars storing that text again leaves the change in place, and the report says so, also where the tool stores other text again', async () => {
+    for (const [tableId, from, values, condition, to, texts, after] of [
+      [
+        'LargeBarred',
+        'Text',
+        ['3', '3000000000'],
+        'rec.A == "3000000000.0"',
+        'Int',
+        1,
+        [3, '3000000000.0']
+      ],
+      ['Mixed', 'Any', ['99', 3.5], 'rec.N == 2', 'Ref:People', 2, ['99', '3.5']]
+    ] as const) {
+      await tableOf(tableId, { type: from }, [...values])
+      const aclFormula = `user.Access != OWNER and ${condition}`
+      await raw([
+        ['AddColumn', tableId, 'N', { type: 'Int', isFormula: false }],
+        ['BulkUpdateRecord', tableId, [1, 2], { N: [1, 2] }],
+        ['AddRecord', '_grist_ACLResources', -1, { tableId, colIds: '*' }],
+        ['AddRecord', '_grist_ACLRules', null, { resource: -1, aclFormula, permissionsText: '-U' }]
+      ])
+      const operations: ApplySpecParams['operations'] = [
+        modify(tableId, 'A', { type: to }),
+        { op: 'add_column', tableId, column: { colId: 'Later', type: 'Text' } }
+      ]
+      const { success, applied, undoToken } = await asEditor(() => apply(operations))
+      expect([tableId, success, applied?.[1]?.op]).toEqual([tableId, true, 'add_column'])
+      expect(applied?.[0]?.summary).toBe(
+        `Modified column ${tableId}.A (${texts} cell(s) hold text and no ${to} value; access rules stopped ` +
+          'the tool from storing 1 of them again, so Grist can turn that text into a number, or in a ' +
+          'reference into a link, when its row next changes. Fix: have a user who can change those rows ' +
+          'undo this spec with its undoToken, if it was applied, and run it, which keeps the text, or ' +
+          `write a value of type ${to} or null there)`
+      )
+      expect(await cells(tableId)).toEqual([...after])
+      await raw([['UpdateRecord', tableId, 1, { N: 3 }]])
+      await reopen()
+      expect((await cells(tableId))[0]).toBe(after[0])
+      await undo(undoToken)
+      await apply(operations)
+      await raw([['UpdateRecord', tableId, 2, { N: 3 }]])
+      await reopen()
+      expect(await cells(tableId)).toEqual([...after])
+    }
   }, 60_000)
 })
 

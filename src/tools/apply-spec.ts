@@ -2296,7 +2296,23 @@ async function keepUnreadText(
   const numbers = texts.filter(({ rowId }) => numberRows.has(rowId))
   if (numbers.length > 0)
     await applyOrFail(session, step.opIndex, step.op, [writeAsIs(tableId, colId, numbers)])
-  const unread = `${texts.length} cell(s) hold text and no ${type} value`
+  const goesThroughAny =
+    (type === 'Int' || type.startsWith('Ref:')) && sent.some(([name]) => name === 'ApplyDocActions')
+  const unwrapped = texts.filter(
+    ({ rowId, cell }) =>
+      goesThroughAny && !numberRows.has(rowId) && cell.trim() !== '' && !Number.isNaN(Number(cell))
+  )
+  let barred = ''
+  if (unwrapped.length > 0)
+    await session.apply([writeAsIs(tableId, colId, unwrapped)]).catch(({ message }: Error) => {
+      if (!MAY_NOT_CHANGE.test(message)) throw new OpFailure(step.opIndex, step.op, message)
+      barred =
+        `; access rules stopped the tool from storing ${unwrapped.length} of them again, so Grist can turn ` +
+        'that text into a number, or in a reference into a link, when its row next changes. Fix: have a ' +
+        'user who can change those rows undo this spec with its undoToken, if it was applied, and run it, ' +
+        `which keeps the text, or write a value of type ${type} or null there`
+    })
+  const unread = `${texts.length} cell(s) hold text and no ${type} value${barred}`
   step.summary += ` (${unread})`
   session.unread.push(`Operation ${step.opIndex} (${step.op}): ${unread}.`)
 }

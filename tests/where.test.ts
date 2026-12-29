@@ -489,12 +489,6 @@ describe('the SQL a refusal gives', () => {
   test(
     'fails on a list a retype or an undone removal left as a blob, and says to read the column, which finds every row',
     async () => {
-      const retype = (colId: string, type: string) => ({
-        op: 'modify_column' as const,
-        tableId: 'Owned',
-        colId,
-        changes: { type }
-      })
       const built = await apply([
         {
           op: 'add_table',
@@ -515,19 +509,16 @@ describe('the SQL a refusal gives', () => {
             { Owners: 1, Tags: '["VIP"]', Tier: '["VIP"]', Labels: ['VIP', 'new'] },
             { Owners: 2, Tags: '["new"]', Tier: '["new"]', Labels: ['new'] }
           ]
-        },
-        retype('Owners', 'RefList:People'),
-        retype('Tags', 'ChoiceList'),
-        retype('Tier', 'ChoiceList'),
-        {
-          op: 'update_records',
-          tableId: 'Owned',
-          updates: [
-            { id: 2, fields: { Owners: [1, 2], Tags: ['VIP', 'new'], Tier: ['VIP', 'new'] } }
-          ]
         }
       ])
       expect(built.success).toBe(true)
+      const both = ['L', 'VIP', 'new']
+      await raw([
+        ['ConvertFromColumn', 'Owned', 'Owners', 'Owners', 'RefList:People', '', 0],
+        ['ConvertFromColumn', 'Owned', 'Tags', 'Tags', 'ChoiceList', '', 0],
+        ['ConvertFromColumn', 'Owned', 'Tier', 'Tier', 'ChoiceList', '', 0],
+        ['UpdateRecord', 'Owned', 2, { Owners: ['L', 1, 2], Tags: both, Tier: both }]
+      ])
       const { undoToken } = await apply([
         { op: 'remove_column', tableId: 'Owned', colId: 'Labels' }
       ])

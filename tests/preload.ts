@@ -2,7 +2,7 @@
  * bun:test preload — the v6 equivalent of vitest's globalSetup + setup.
  *
  * bun test runs every file in one process, so there is no provide/inject:
- * integration tests call `await ensureGrist()` in their beforeAll, which starts
+ * integration tests call `await ensureGrist()` in their beforeAll, or as they load, which starts
  * (or reuses) the Docker container exactly once and exports the connection via
  * process.env. Pure tests (compile golden tests) never touch Docker.
  *
@@ -76,7 +76,7 @@ async function start(): Promise<GristEnv> {
   return env
 }
 
-/** Lazy, memoized Docker Grist. Call from beforeAll in any test file that needs the wire. */
+/** Lazy, memoized Docker Grist. Call from beforeAll, or as the file loads, in any test file that needs the wire. */
 export function ensureGrist(): Promise<GristEnv> {
   process.env.GRIST_TEST_RUN_ID = RUN_ID
   if (!gristPromise) gristPromise = start()

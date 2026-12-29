@@ -14,7 +14,7 @@
 
 import { afterAll, beforeAll, describe, expect, spyOn, test } from 'bun:test'
 import type { ColumnInfo, DocSchema } from '../src/compile.js'
-import { type GristEnv, getEnv } from '../src/env.js'
+import { getEnv } from '../src/env.js'
 import { rest } from '../src/rest.js'
 import { type ApplySpecParams, OnDemandUndo, runApplySpec } from '../src/tools/apply-spec.js'
 import { type ApplyResult, DocHandle, type UserAction, WsConnection, withDoc } from '../src/ws.js'
@@ -31,8 +31,9 @@ import {
 } from './helpers.js'
 import { ensureGrist } from './preload.js'
 
-let env: GristEnv
-let wsId: number
+await ensureGrist()
+const env = getEnv()
+const wsId = await createTestWorkspace(env, 'WsApplySpecModes')
 
 /** Read the doc's own metadata over /sql — the ground truth for "did this reach the real doc". */
 async function sql<T>(docId: string, query: string, args: unknown[] = []): Promise<T[]> {
@@ -115,12 +116,6 @@ async function doubling(name: string): Promise<string> {
   })
   return own
 }
-
-beforeAll(async () => {
-  await ensureGrist()
-  env = getEnv()
-  wsId = await createTestWorkspace(env, 'WsApplySpecModes')
-}, 120_000)
 
 afterAll(async () => {
   await deleteWorkspace(env, wsId)
@@ -2616,7 +2611,27 @@ test('a rollback that access rules stop in part does not claim the document is b
   expect(result.undoToken).toBeUndefined()
 }, 90_000)
 
-describe('Grist fails to group a summary table by a list in an Any column, until it ships gristlabs/grist-core pull request 2884', () => {
+const { validation: grouping } = await runApplySpec(env, {
+  docId: await createTestDoc(env, wsId, 'DocGroupedByLists'),
+  mode: 'validate',
+  operations: [
+    { op: 'add_table', tableId: 'T', columns: [{ colId: 'A', type: 'ChoiceList' }] },
+    { op: 'add_records', tableId: 'T', records: [{ A: ['red'] }, { A: ['blue', 'red'] }] },
+    { op: 'modify_column', tableId: 'T', colId: 'A', changes: { type: 'Any' } },
+    { op: 'create_page', name: 'S', widgets: [{ tableId: 'T', groupBy: ['A'] }] }
+  ]
+})
+const groups = grouping?.structuralError === null
+
+test('Grist has not shipped gristlabs/grist-core pull request 2884, after which the refusal to make a grouped ChoiceList Any can go', () => {
+  expect(
+    [grouping?.structuralError, ...(grouping?.formulaErrors ?? [])],
+    'This Grist groups a summary table by a list in an Any column, so pull request 2884 has shipped. ' +
+      'The refusal in assertNotGrouped can go once every supported Grist has it. Until then, remove this test.'
+  ).not.toEqual([null])
+})
+
+describe.skipIf(groups)('Grist fails to group a summary table by a list in an Any column', () => {
   const FAILS = '[Sandbox] CellError KeyError in referenced cell T_summary_A['
   const RELOAD =
     'Grist failed to group a summary table, as it does by a list in a column of type Any or by an ' +

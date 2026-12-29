@@ -48,6 +48,8 @@ Until Grist loads the document again, it can do any of these, in every table:
 - accept a write without storing it
 - show refused writes in a read with `tableId`, while SQL shows what is stored
 
+Grist 1.7.16 and 1.7.17 do not fail in this way: they store the change and leave an error in the summary table's cells, which the apply report lists in `formulaErrors`.
+
 The server refuses to make a `ChoiceList` column `Any` when it can see that a summary table groups by it.
 It cannot see these causes in advance:
 
@@ -71,6 +73,8 @@ Grist fails in the same way, with `unhashable type: 'RecordSet'`, when another c
 
 - When the table has rows, Grist refuses the grouping and the writes that follow it. Step 1 is enough.
 - When the table has no rows, Grist stores the summary table and then refuses a new row, also after step 1. After step 1, remove the widgets that show the summary table.
+
+Grist 1.7.16 and 1.7.17 store the summary table and the new rows, and accept later writes.
 
 ## Updating and deleting by filter
 

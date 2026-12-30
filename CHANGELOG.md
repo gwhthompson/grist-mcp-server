@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 This is the first 3.x release, and it replaces the server that 2.0.34 ships. It has five tools, and writes that can be tested first, applied as one unit and taken back. Version 3.0.0 was never published, so this entry covers the breaking changes since 2.0.34.
 
-Stay on 2.0.34 if you need webhooks, Node.js or Grist Core older than 1.7.16.
+Stay on 2.0.34 if you need webhooks, Node.js or Grist Core older than 1.7.16. A client that starts the server with `npx -y grist-mcp-server` gets 3.1.0 the next time `npx` fetches the package. To stay on 2.x, name the version in that command: `npx -y grist-mcp-server@2`.
 
 ### Requirements
 
@@ -24,7 +24,7 @@ The release binaries and the `.mcpb` bundles need no runtime.
 
 #### Starting the server
 
-- **The npm package runs on Bun, not Node.js.** Replace `npx -y grist-mcp-server` with `bunx grist-mcp-server`. Under Node.js the server exits and says how to start it.
+- **The npm package runs on Bun, not Node.js.** Install Bun, and replace `npx -y grist-mcp-server` with `bunx grist-mcp-server`. Where Bun is installed, `npx` still starts the server. Where it is not, `npx` fails before the server starts, with an error such as `env: bun: No such file or directory`. Started with `node`, the server exits and says how to start it.
 - **There is one `.mcpb` per platform.** Download the one for your system: macOS on Apple silicon or Intel, Linux x64 or Windows x64.
 - **The bundle has no default address.** In 2.x the setting `grist_base_url` defaulted to `https://docs.getgrist.com`. It keeps its name, but you must now enter the address, and the bundle does not start until you do. For Grist Cloud, enter `https://docs.getgrist.com`. The bundle passes the address to the server as `GRIST_URL`.
 - **`GRIST_URL` is the name of the address setting.** `GRIST_BASE_URL` still works. When both are set, `GRIST_URL` wins.

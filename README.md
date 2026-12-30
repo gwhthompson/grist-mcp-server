@@ -157,7 +157,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) and [COMPATIBILITY.md](COMPATIBILITY.md) 
 
 ## Troubleshooting
 
-**Server won't start:** `GRIST_API_KEY` is missing, `GRIST_URL` is blank or is an address the server cannot use (see [Configuration](#configuration)), or the process is not running under Bun. Under Bun, a `.env` file in the folder the server is started from can set the address too: set `BUN_OPTIONS=--env-file=/dev/null` in the server's environment in your MCP client to leave that file unread. Under Node the server exits at startup with a message naming the fix: launch with `bunx grist-mcp-server`, or use the release binary.
+**Server won't start:** `GRIST_API_KEY` is missing, `GRIST_URL` is blank or is an address the server cannot use (see [Configuration](#configuration)), or the process is not running under Bun. Under Bun, a `.env` file in the folder the server is started from can set the address too: set `BUN_OPTIONS=--env-file=/dev/null` in the server's environment in your MCP client to leave that file unread. Started with `node`, the server exits with a message naming the fix: launch with `bunx grist-mcp-server`, or use the release binary. Started with `npx` where Bun is not installed, it fails before that message, with an error such as `env: bun: No such file or directory`.
 
 **Authentication fails:** check the key in Grist under Profile Settings → API.
 

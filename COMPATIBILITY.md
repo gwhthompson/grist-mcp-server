@@ -18,12 +18,12 @@ misbehaviour.
 
 | Grist Version | Test Date | Status |
 |---------------|-----------|--------|
-| Grist Cloud | 2026-12-28 | ✅ Passed by hand on a personal site: see [Grist Cloud](#grist-cloud). A team site has not been run |
-| 1.7.23 | 2026-12-10 | ✅ Passed (full suite on `gristlabs/grist:latest`) |
-| 1.7.20 | 2026-10-06 | ✅ Passed (the gate baseline: full gate + wire probes; also `gristlabs/grist:latest` on this date) |
+| Grist Cloud | 2026-12-29 | ✅ Passed by hand on a personal site: see [Grist Cloud](#grist-cloud). A team site has not been run |
+| 1.7.23 | 2026-12-29 | ✅ Passed (full suite on `gristlabs/grist:latest`) |
+| 1.7.20 | 2026-12-29 | ✅ Passed (the gate baseline: full gate; wire probes on 2026-10-06) |
 | 1.7.18 | 2026-09-07 | ✅ Passed (full gate; the previous pin) |
 | 1.7.17 | 2026-09-07 | ✅ Passed (full gate + wire probes) |
-| 1.7.16 | 2026-09-07 | ✅ Passed (minimum supported — first release whose `AddEmptyRule` returns the rule column) |
+| 1.7.16 | 2026-12-29 | ✅ Passed (minimum supported: the first release whose `AddEmptyRule` returns the rule column. Six tests of [Grist's failure to group a summary table by a list in an `Any` column](LIMITS.md#a-summary-table-that-groups-by-a-list-in-an-any-column) are skipped, because 1.7.16 stores such a grouping and leaves an error in the summary table's cells) |
 | 1.7.14 | 2026-06-04 | ✅ Passed on 3.0.0-era code (before conditional formatting) |
 | 1.7.13 | 2026-09-07 | ⚠️ 391/406 on the code of that date: conditional formatting failed (`AddEmptyRule` returns nothing before 1.7.16). Table reads, `update_where` and `delete_where` now need 1.7.14, the first release with `POST /docs/{docId}/tables/{tableId}/records/list` |
 
@@ -66,8 +66,8 @@ GRIST_API_KEY=your_api_key GRIST_URL=https://docs.getgrist.com \
 It makes one workspace on the personal site of the key's user, with a name that starts with
 `grist-mcp-scratch-`, and deletes it at the end.
 
-On 2026-12-28 all 11 tests passed: create, apply, read, SQL, schema, validate, a rollback and an undo.
-On the same day a script cancelled an apply after three of its operations, and the server rolled it back.
+On 2026-12-29 all 11 tests passed on the code of 3.1.0: create, apply, read, SQL, schema, validate, a rollback and an undo.
+On 2026-12-28 a script cancelled an apply after three of its operations, and the server rolled it back.
 
 ## Reporting Issues
 

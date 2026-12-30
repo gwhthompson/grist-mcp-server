@@ -6,7 +6,7 @@
 [![License](https://img.shields.io/badge/license-Apache--2.0-green.svg)](LICENSE)
 [![MCP](https://img.shields.io/badge/MCP-2026--07--28-purple.svg)](https://modelcontextprotocol.io)
 
-MCP server for Grist — 5 tools for documents, schema, and records.
+MCP server for Grist: 5 tools for documents, schema and records.
 
 Five tools that let a model discover documents, read a typed schema, query tables or SQL, and change schema, records and pages through one declarative, validated, reversible write. Every write to a document rides Grist's own engine channel as a single undo bundle: dry-run it on a throwaway fork first, revert it in one call afterwards.
 
@@ -17,8 +17,8 @@ Five tools that let a model discover documents, read a typed schema, query table
 ### Claude Desktop
 
 1. Download the `.mcpb` for your platform from [Releases](https://github.com/gwhthompson/grist-mcp-server/releases) (macOS arm64/x64, Linux x64, Windows x64).
-2. Claude Desktop → Settings → Extensions → install the file.
-3. Enter your Grist API key (Profile Settings → API in Grist). Then enter your Grist URL: `https://docs.getgrist.com` for Grist Cloud, or your own server's address if you host Grist yourself.
+2. In Claude Desktop, open Settings, then Extensions, and install the file.
+3. Enter your Grist API key. To find it in Grist, open Profile Settings, then API. Then enter your Grist URL: `https://docs.getgrist.com` for Grist Cloud, or your own server's address if you host Grist yourself.
 
 ### Claude Code
 
@@ -61,7 +61,7 @@ GRIST_API_KEY=… GRIST_URL=… bun src/bin.ts     # or: bun run dev (watch)
 
 | Variable | Required | Meaning |
 |----------|----------|---------|
-| `GRIST_API_KEY` | yes | Your Grist API key (Profile Settings → API). |
+| `GRIST_API_KEY` | yes | Your Grist API key. To find it in Grist, open Profile Settings, then API. |
 | `GRIST_URL` | no | Server origin. Default `https://docs.getgrist.com`, except in the Claude Desktop bundle, which has no default and asks for the address; self-hosted: your URL, including the org subdomain on multi-org hosts. Give it one `https://` or `http://` at the start, no other `//`, and no user name, password, `@`, `?` or `#`: the server does not start on a blank address or one it cannot use. `GRIST_BASE_URL` is accepted as an alias when `GRIST_URL` is not set. |
 
 The key is never returned in a tool result. It is sent to `GRIST_URL`, and to one other place: some servers, Grist Cloud among them, open documents on separate workers, so when `GRIST_URL` answers that it does not open a document, the key is also sent to the worker address it names for that document. That address must be `https://`, or have the same scheme, host and port as `GRIST_URL`. Any other is refused.
@@ -85,7 +85,7 @@ Each tool ships its own description, strict input schema and output schema over 
 1. **`grist_get_workspaces`** finds the `docId` (or a `workspaceId` for `grist_create_document`). When `GRIST_URL` names one org (a team subdomain, a `/o/<org>` path, or a server run with `GRIST_SINGLE_ORG`), it lists only that org. The other tools take any document id. A server that opens documents itself refuses those of other orgs, but when `GRIST_URL` is a team site on a Grist that opens documents on separate workers, as Grist Cloud does, `grist_get_schema` and `grist_apply_spec` can open any document the key's user can.
 2. **`grist_get_schema`** returns the Python the data engine compiles for the document plus `.pyi` stubs with `Literal[...]` choices and `Ref` targets. Add `includePages` for page and widget ids (with each widget's columns, sort, filters, chart and link), and `includeColumns` for every column's formatting, conditional rules and other editable settings. When access rules withhold the document's code from the API key's user, that Python is left out and the report says so.
 3. **`grist_query`** reads: pass `tableId` for a typed, filtered read of one table (dates as ISO strings, references as row ids, formula errors named), or `sql` for joins and aggregates across the document.
-4. **`grist_apply_spec`** writes: an ordered list of operations — tables, columns (types, formatting, conditional cell rules, descriptions, trigger formulas, two-way reverse refs), records, keyed upserts, conditional `update_where` / `delete_where`, table row rules, and pages with grid / card / card_list / form / chart / custom widgets, summary widgets via groupBy, cursor links, per-widget columns, sort, filters, layout and position — applied in one undo bundle.
+4. **`grist_apply_spec`** writes: an ordered list of operations, applied in one undo bundle. The operations cover tables, columns (types, formatting, conditional cell rules, descriptions, trigger formulas, two-way reverse refs), records, keyed upserts, conditional `update_where` / `delete_where`, table row rules, and pages with grid / card / card_list / form / chart / custom widgets, summary widgets via groupBy, cursor links, per-widget columns, sort, filters, layout and position.
    - `mode:"validate"` runs the same operations on a throwaway fork and returns the operation an apply would refuse and the formula cells the spec would put in error, in tables it does not name too, with Python tracebacks. Nothing touches the document. The caller owns the fork, so it does not check whether they may make the change. In a document with access rules, Grist refuses the fork to anyone whom the rules do not let copy the whole document. With no operations it lists the formula errors the document holds now, on-demand tables left out. An apply reports the formula cells it put in error too.
    - Every apply that commits returns an `undoToken`; `mode:"undo"` reverts the whole spec in one call. A mid-spec failure is rolled back automatically and reported.
    - An `undoToken` is single-use, and only works while its last action is among the document's last 100 and access rules leave the history readable. On a document with a formula that changes by itself, such as `NOW()`, a genuine token can be refused after Grist refused an undo or a rollback.
@@ -129,7 +129,7 @@ The server can report success when what is stored, read or restored is wrong. [K
 }
 ```
 
-The last page is a company list, a contact list filtered by the selected company and sorted by value, a card that follows the selected contact, and a summary of contacts by status — with a currency format, a coloured choice and a conditional highlight, all in one reversible call.
+The last page is a company list, a contact list filtered by the selected company and sorted by value, a card that follows the selected contact, and a summary of contacts by status. The spec also sets a currency format, a coloured choice and a conditional highlight, all in one reversible call.
 
 ## Protocol surface
 
@@ -146,9 +146,9 @@ The last page is a company list, a contact list filtered by the selected company
 bun install
 bun run gate        # lint + typecheck + schema lints + full test suite (Docker Grist, auto-managed)
 bun test tests      # just the tests
-bun run build       # tsc → dist/, regenerates manifest/README tool tables
-bun run compile     # one local binary → build/grist-mcp-server
-bun run package     # binaries + .mcpb for all four platforms → release/
+bun run build       # compiles to dist/ with tsc, regenerates manifest/README tool tables
+bun run compile     # one local binary, build/grist-mcp-server
+bun run package     # binaries + .mcpb for all four platforms, in release/
 ```
 
 Bun 1.3 is enough for all of this except building the macOS arm64 binary, which needs Bun 1.4.1 or newer: older versions write an invalid signature into it.
@@ -159,7 +159,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) and [COMPATIBILITY.md](COMPATIBILITY.md) 
 
 **Server won't start:** `GRIST_API_KEY` is missing, `GRIST_URL` is blank or is an address the server cannot use (see [Configuration](#configuration)), or the process is not running under Bun. Under Bun, a `.env` file in the folder the server is started from can set the address too: set `BUN_OPTIONS=--env-file=/dev/null` in the server's environment in your MCP client to leave that file unread. Started with `node`, the server exits with a message naming the fix: launch with `bunx grist-mcp-server`, or use the release binary. Started with `npx` where Bun is not installed, it fails before that message, with an error such as `env: bun: No such file or directory`.
 
-**Authentication fails:** check the key in Grist under Profile Settings → API.
+**Authentication fails:** check the key in Grist: open Profile Settings, then API.
 
 **Empty workspace list:** `GRIST_URL` must be the origin of the instance that owns the key; on multi-org hosts include the org subdomain.
 

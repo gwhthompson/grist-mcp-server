@@ -46,7 +46,7 @@ docker run -d --name grist-test -p 127.0.0.1:8989:8484 \
 sleep 10
 API_KEY=$(curl -sf -X POST http://localhost:8989/api/profile/apiKey -H "x-boot-key: test_boot_key" | tr -d '"')
 
-# Run tests (a preset GRIST_URL is treated as an external instance — no Docker management)
+# Run tests (a preset GRIST_URL is treated as an external instance, with no Docker management)
 GRIST_API_KEY=$API_KEY GRIST_URL=http://localhost:8989 bun test tests --timeout 30000
 
 # Cleanup

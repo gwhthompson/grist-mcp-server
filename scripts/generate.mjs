@@ -85,7 +85,7 @@ function updateReadme(tools) {
 
   // Update intro line with tool count (matches the real "MCP server for Grist." line)
   const introPattern = /^MCP server for Grist\b.*$/m
-  const newIntro = `MCP server for Grist — ${tools.length} tools for documents, schema, and records.`
+  const newIntro = `MCP server for Grist: ${tools.length} tools for documents, schema and records.`
   readme = readme.replace(introPattern, newIntro)
 
   // Update tools table

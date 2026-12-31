@@ -103,11 +103,15 @@ async function checkForLeakedWorkspaces(env: GristEnv): Promise<void> {
 
 afterAll(async () => {
   if (!gristPromise) return
-  const env = await gristPromise
-  await checkForLeakedWorkspaces(env)
-  if (process.env.SKIP_CLEANUP === 'true') {
-    console.log('[preload] SKIP_CLEANUP=true, leaving container running')
-    return
+  const env = await gristPromise.catch(() => undefined)
+  try {
+    if (env) await checkForLeakedWorkspaces(env)
+  } finally {
+    if (process.env.SKIP_CLEANUP === 'true') {
+      console.log('[preload] SKIP_CLEANUP=true, leaving container running')
+    } else if (!presetUrl) {
+      if (env) await testContainer.stop()
+      else testContainer.cleanupSync()
+    }
   }
-  if (!presetUrl) await testContainer.stop()
 })

@@ -1,6 +1,7 @@
 # v6 step-0 probe results — live on gristlabs/grist:1.7.14 (Bun 1.3.13)
 
 Run: 2026-06-10, `bun scripts/probe-v6-ws.ts` against the Docker test container.
+The script is no longer in the tree. Read it with `git show 8e397ec:scripts/probe-v6-ws.ts`.
 All five gates from the approved v6 plan are now LOCKED. Source citations are
 grist-core @ v1.7.14 (latest release, published 2026-05-28).
 

@@ -19,7 +19,7 @@ describe.skipIf(Boolean(presetUrl))('a bare origin on a server without GRIST_SIN
     env = { baseUrl: url, apiKey }
   }, 120_000)
 
-  afterAll(() => container.stop())
+  afterAll(() => (env ? container.stop() : container.cleanupSync()))
 
   test('a document get_workspaces lists opens for get_schema and takes an apply', async () => {
     const [home] = (await getWorkspaces(env)).items

@@ -191,6 +191,18 @@ export class GristContainer {
     const status = await this.getStatus()
 
     if (status.running && status.url && status.port) {
+      const { stdout } = await execFileAsync('docker', [
+        'inspect',
+        '--format={{.Config.Image}}',
+        this.name
+      ])
+      const image = stdout.trim()
+      if (image !== GRIST_IMAGE) {
+        throw new Error(
+          `Container ${this.name} is already running ${image}, not ${GRIST_IMAGE}. ` +
+            `Remove it with "docker rm -f ${this.name}", which deletes its documents, then run this again.`
+        )
+      }
       console.log(`Grist already running at ${status.url}`)
       // Health check even for existing containers (fixes original bug)
       await this.waitForHealth(status.url, 10000)

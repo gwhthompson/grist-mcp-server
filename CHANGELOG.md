@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [3.1.0] - 2026-09-04
+## [3.1.0] - 2026-12-31
 
 This is the first 3.x release, and it replaces the server that 2.0.34 ships. It has five tools, and writes that can be tested first, applied as one unit and taken back. Version 3.0.0 was never published, so this entry covers the breaking changes since 2.0.34.
 

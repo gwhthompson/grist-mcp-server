@@ -6,17 +6,17 @@
 bun run build              # tsc → dist/ + regen manifest/README/server.json tool tables
 bun test tests             # Full suite (Docker auto-managed by tests/preload.ts)
 bun run check              # Format + lint with Biome (writes fixes)
-bun run gate               # Definition of done: lint + tsc(src+tests) + strict-mode + apply + tests
+bun run gate               # Definition of done: lint + tsc(src+tests) + strict-mode + apply + tests + tests on Node
 bun run compile            # One self-contained binary → build/grist-mcp-server
 bun run package [target]   # Binaries + .mcpb per platform → release/ (scripts/package.ts)
 bun run grist              # Docker management (see below)
 ```
 
-**Bun-only.** Bun ≥1.3 is the runtime for dev, tests, scripts AND the product: `dist/bin.js` (from `src/bin.ts`) carries a `bun` shebang and refuses to run under Node with an explanation. Building the macOS arm64 binary needs Bun 1.4.1 or newer, because older versions write an invalid signature into it. Distribution is `bunx grist-mcp-server` (npm) or a `bun build --compile` binary wrapped in a per-platform `.mcpb` (Claude Desktop). `bun.lock` is the only lockfile.
+**Bun for development, Node or Bun for users.** Bun ≥1.3 runs dev, tests, scripts and the compiled binaries. The npm package runs on Node ≥22.12 (`npx -y grist-mcp-server@latest`; with no tag, npm gives an older Node 2.0.34 and says nothing) and on Bun (`bunx --bun grist-mcp-server`): `dist/bin.js` (from `src/bin.ts`) carries a `node` shebang. `bun run test:node` runs the process tests against the built server under Node. Do not take runtime-dependent answers from `Intl` or from error text: Node renames time zones and hides the reason for a failed `fetch` in `cause`. Building the macOS arm64 binary needs Bun 1.4.1 or newer, because older versions write an invalid signature into it. The binaries are wrapped in a per-platform `.mcpb` (Claude Desktop). `bun.lock` is the only lockfile.
 
 **MCP SDK v2** (`@modelcontextprotocol/server`, `@modelcontextprotocol/client` for tests). `serveStdio(createServer)` is the entry and serves both protocol eras (2025 `initialize`, 2026-07-28 `server/discover`) from the one factory. Tool handlers get `(params, ctx)`; `ctx.mcpReq.signal` is the cancellation signal.
 
-**Definition of done:** `bun run gate` passes (read-only lint, both typechecks, strict-mode + apply-chokepoint lints, full test suite). No `any` types.
+**Definition of done:** `bun run gate` passes (read-only lint, both typechecks, strict-mode + apply-chokepoint lints, full test suite, process tests on Node). No `any` types.
 
 ---
 
@@ -57,7 +57,7 @@ management, no teardown). Tests require `dangerouslyDisableSandbox: true` in Bas
 - `src/{env,rest,ws,compile,validate}.ts` - the spine: env, REST residue, WS doc lane, pure spec compiler, formula check + validate's fork
 - `src/tools/*.ts` - the 5 tools: MCP-free core + exported input/output schemas + `*_TOOL` metadata per file
 - `src/index.ts` - the server: `createServer()` + `SERVER_INSTRUCTIONS`; registers each tool concretely (in-process testable)
-- `src/bin.ts` - the process shell: Bun refusal, env fail-fast, `serveStdio`, shutdown (covered by spawning; excluded from coverage)
+- `src/bin.ts` - the process shell: old-Node refusal, `.env` guard under Bun, env fail-fast, `serveStdio`, shutdown (covered by spawning; excluded from coverage)
 - `tests/mcp-surface.test.ts` - the advertised MCP surface over the in-memory transport (no Docker)
 - `scripts/package.ts` - release packaging (compile per target + mcpb pack)
 - `.claude/research/v6-probe-results.md` - live wire-fact locks

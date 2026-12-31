@@ -16,7 +16,7 @@ import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { Client } from '@modelcontextprotocol/client'
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio'
 import { type GristEnv, getEnv } from '../src/env.js'
-import { createTestWorkspace, deleteWorkspace, uniqueName } from './helpers.js'
+import { createTestWorkspace, deleteWorkspace, SERVER, uniqueName } from './helpers.js'
 import { ensureGrist } from './preload.js'
 
 const T = 60_000
@@ -90,8 +90,8 @@ beforeAll(async () => {
   client = new Client({ name: 'e2e-crm', version: '0.0.0' })
   await client.connect(
     new StdioClientTransport({
-      command: 'bun',
-      args: ['src/bin.ts'],
+      command: SERVER[0],
+      args: [SERVER[1]],
       env: { ...process.env, GRIST_URL: env.baseUrl, GRIST_API_KEY: env.apiKey } as Record<
         string,
         string

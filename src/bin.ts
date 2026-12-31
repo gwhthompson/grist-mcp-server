@@ -1,4 +1,4 @@
-#!/usr/bin/env bun
+#!/usr/bin/env node
 
 /**
  * The process shell: what happens between launch and the first protocol byte.
@@ -9,18 +9,17 @@
  */
 
 import { readFileSync, statSync } from 'node:fs'
-import { parseEnv } from 'node:util'
+import util from 'node:util'
 import { serveStdio } from '@modelcontextprotocol/server/stdio'
 import packageJson from '../package.json' with { type: 'json' }
 import { getEnv } from './env.js'
 import { createServer } from './index.js'
 
-if (!('Bun' in globalThis)) {
-  // The runtime story is Bun (native WebSocket headers, the compiled binary).
-  // Refuse at the door with the fix rather than fail later in a tool call.
+if (!('WebSocket' in globalThis)) {
   console.error(
-    `${packageJson.name} runs on Bun ≥1.3, not Node. Install it (https://bun.sh) and launch with ` +
-      '`bunx grist-mcp-server`, or use the .mcpb bundle, which needs no runtime at all.'
+    `${packageJson.name} needs Node.js 22.12 or newer, and this is ${process.version}. Install a newer ` +
+      `one (https://nodejs.org), start this server with \`bunx --bun ${packageJson.name}\` if you have Bun, or use ` +
+      'the .mcpb bundle or a release binary, which need no runtime.'
   )
   process.exit(1)
 }
@@ -42,12 +41,13 @@ const CERTIFICATE_CHECKS_OFF = /^(?:0|false)$/
  * .env file's, but nothing in process.env marks which of the two a value came from.
  */
 function refuseMixedSources(baseUrl: string) {
+  if (!('Bun' in globalThis)) return // Node reads no .env unless told to
   if ('isStandaloneExecutable' in Bun && Bun.isStandaloneExecutable) return // compiled to read no .env
   if (process.execArgv.some((flag) => flag.startsWith('--env-file'))) return
 
   const files = DOTENV_FILES.map((file): NodeJS.Dict<string> => {
     try {
-      return statSync(file).isFile() ? parseEnv(readFileSync(file, 'utf8')) : {}
+      return statSync(file).isFile() ? util.parseEnv(readFileSync(file, 'utf8')) : {}
     } catch {
       return {} // missing, or as unreadable to Bun as it is here
     }
@@ -78,6 +78,9 @@ function refuseMixedSources(baseUrl: string) {
       'your MCP client to leave the file unread, and set GRIST_API_KEY, GRIST_URL and any proxy you need there too.'
   )
 }
+
+// A client that dies takes stderr with it, and an unhandled error there would end a rollback part-way.
+process.stderr.on('error', () => undefined)
 
 let env: ReturnType<typeof getEnv>
 try {

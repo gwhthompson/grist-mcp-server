@@ -8,7 +8,7 @@
  * This script reads the tool metadata and updates:
  * - package.json: description
  * - manifest.json: tools array, description
- * - server.json: description + runtime note, listing icon
+ * - server.json: description, listing icon
  * - README.md: intro line, tools table between markers
  *
  * Usage: bun scripts/generate.mjs
@@ -116,22 +116,18 @@ function updateReadme(tools) {
 }
 
 /**
- * Update server.json (MCP Registry surface): the description
- * and the runtime requirement — a registry client that ignores runtimeHint
- * and defaults to npx still needs Bun on PATH, so the listing says so — plus
- * the listing icon. sync-version.mjs owns server.json's version; this owns
- * the rest so nothing can drift from the tools / package.json.
+ * Update server.json (MCP Registry surface): the description and the listing icon.
+ * sync-version.mjs owns its version.
  */
 function updateServerJson() {
   const serverJsonPath = join(ROOT, 'server.json')
   if (!existsSync(serverJsonPath)) return
   const serverJson = JSON.parse(readFileSync(serverJsonPath, 'utf-8'))
-  const description = `${SUMMARY} Needs Bun >= 1.3.`
   // The 2025-12-11 registry schema caps description at 100 characters.
-  if (description.length > 100) {
-    throw new Error(`server.json description is ${description.length} chars; the registry allows 100`)
+  if (SUMMARY.length > 100) {
+    throw new Error(`server.json description is ${SUMMARY.length} chars; the registry allows 100`)
   }
-  serverJson.description = description
+  serverJson.description = SUMMARY
   // Registry icons must be absolute https URLs. Pin to this version's tag: the
   // registry publish job runs only after the tag is pushed, the tagged commit
   // carries icon.png (512x512 RGBA), and a tag URL never goes stale.

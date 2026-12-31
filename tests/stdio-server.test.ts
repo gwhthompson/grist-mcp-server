@@ -11,8 +11,9 @@ import { Client, InMemoryTransport } from '@modelcontextprotocol/client'
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio'
 import { type GristEnv, getEnv } from '../src/env.js'
 import { createServer } from '../src/index.js'
+import { rest } from '../src/rest.js'
 import { DocHandle } from '../src/ws.js'
-import { createTestDoc, createTestWorkspace, deleteWorkspace, records } from './helpers.js'
+import { createTestDoc, createTestWorkspace, deleteWorkspace, SERVER } from './helpers.js'
 import { ensureGrist } from './preload.js'
 
 let client: Client
@@ -26,8 +27,8 @@ beforeAll(async () => {
   client = new Client({ name: 'v6-stdio-test', version: '0.0.0' })
   await client.connect(
     new StdioClientTransport({
-      command: 'bun',
-      args: ['src/bin.ts'],
+      command: SERVER[0],
+      args: [SERVER[1]],
       env: {
         ...process.env,
         GRIST_URL: grist.url,
@@ -52,6 +53,28 @@ async function inProcessClient(): Promise<Client> {
 }
 
 describe('stdio server', () => {
+  test('a key that Grist refuses is named by both lanes', async () => {
+    const refused = new Client({ name: 'v6-stdio-test', version: '0.0.0' })
+    await refused.connect(
+      new StdioClientTransport({
+        command: SERVER[0],
+        args: [SERVER[1]],
+        env: { ...process.env, GRIST_API_KEY: 'not-a-real-key' } as Record<string, string>
+      })
+    )
+    const answer = async (name: string, args: Record<string, unknown>) =>
+      ((await refused.callTool({ name, arguments: args })).content as Array<{ text: string }>)[0]
+        ?.text
+    try {
+      expect(await answer('grist_get_workspaces', {})).toContain('check GRIST_API_KEY')
+      expect(await answer('grist_get_schema', { docId: 'aaaaaaaaaaaaaaaaaaaaaa' })).toContain(
+        'invalid or revoked GRIST_API_KEY'
+      )
+    } finally {
+      await refused.close()
+    }
+  }, 30_000)
+
   test('initialize carries the server identity and the instructions', () => {
     expect(client.getServerVersion()?.name).toBe('grist-mcp-server')
     expect(client.getServerVersion()?.title).toBe('Grist')
@@ -102,8 +125,8 @@ describe('stdio server', () => {
     try {
       const result = await local.callTool({ name: 'grist_get_workspaces', arguments: {} })
       expect(result.isError).toBe(true)
-      expect((result.content as Array<{ text: string }>)[0]?.text).toBe(
-        'grist_get_workspaces failed: socket hung up'
+      expect((result.content as Array<{ text: string }>)[0]?.text).toContain(
+        '/api/orgs/current failed: socket hung up. Check that GRIST_URL'
       )
     } finally {
       fetchSpy.mockRestore()
@@ -112,14 +135,25 @@ describe('stdio server', () => {
   }, 30_000)
 })
 
+/** Grist answers this from memory, so it does not wait for a write in progress. */
 const tableIds = async (docId: string) =>
-  (await records(env, docId, '_grist_Tables')).map((r) => r.fields.tableId)
+  (await rest<{ tables: Array<{ id: string }> }>(env, 'GET', `/docs/${docId}/tables`)).tables.map(
+    ({ id }) => id
+  )
+
+const applyStarted = async (docId: string) => {
+  while (!(await tableIds(docId)).includes('Marker')) await Bun.sleep(25)
+}
 
 /** A new table, then one apply per update_where step: long enough to be stopped part-way. */
-const longWrite = (docId: string, steps: number) => ({
+const longWrite = (
+  docId: string,
+  steps: number,
+  ...formulas: Array<{ colId: string; type: string; formula: string }>
+) => ({
   docId,
   operations: [
-    { op: 'add_table', tableId: 'Marker', columns: [{ colId: 'N', type: 'Int' }] },
+    { op: 'add_table', tableId: 'Marker', columns: [{ colId: 'N', type: 'Int' }, ...formulas] },
     { op: 'add_records', tableId: 'Marker', records: [{ N: 0 }] },
     ...Array.from({ length: steps }, (_, n) => ({
       op: 'update_where',
@@ -216,7 +250,7 @@ describe('a write the client stops waiting for is rolled back', () => {
         { name: 'grist_create_document', arguments: { workspaceId: wsId, name: 'NeverMade' } },
         controller
       )
-      expect(outcome).toBe('grist_create_document failed: socket hung up\n')
+      expect(outcome).toMatch(/^grist_create_document failed: POST .*: socket hung up\. .*\n$/)
     } finally {
       fetchSpy.mockRestore()
     }
@@ -250,6 +284,36 @@ describe('a write the client stops waiting for is rolled back', () => {
     }
   }, 60_000)
 
+  /** The server as a process of its own, sent these specs together. */
+  function applying(...specs: Array<ReturnType<typeof longWrite>>) {
+    const proc = Bun.spawn(SERVER, {
+      env: { ...process.env, GRIST_URL: env.baseUrl, GRIST_API_KEY: env.apiKey },
+      stdin: 'pipe',
+      stdout: 'pipe',
+      stderr: 'pipe'
+    })
+    const send = (message: Record<string, unknown>) =>
+      proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`)
+    send({
+      id: 1,
+      method: 'initialize',
+      params: {
+        protocolVersion: '2025-11-25',
+        capabilities: {},
+        clientInfo: { name: 'v6-stdio-test', version: '0' }
+      }
+    })
+    send({ method: 'notifications/initialized' })
+    for (const [n, spec] of specs.entries())
+      send({
+        id: n + 2,
+        method: 'tools/call',
+        params: { name: 'grist_apply_spec', arguments: spec }
+      })
+    proc.stdin.flush()
+    return proc
+  }
+
   const stops: Array<[string, (proc: Bun.Subprocess<'pipe', 'pipe', 'pipe'>) => void]> = [
     ['the client hangs up', (proc) => proc.stdin.end()],
     ['SIGTERM', (proc) => proc.kill('SIGTERM')]
@@ -258,32 +322,8 @@ describe('a write the client stops waiting for is rolled back', () => {
     '%s mid-write: rolled back, report on stderr, exit 0',
     async (_, stop) => {
       const docId = await createTestDoc(env, wsId, 'DocHangUp')
-      const proc = Bun.spawn(['bun', 'src/bin.ts'], {
-        env: { ...process.env, GRIST_URL: env.baseUrl, GRIST_API_KEY: env.apiKey },
-        stdin: 'pipe',
-        stdout: 'pipe',
-        stderr: 'pipe'
-      })
-      const send = (message: unknown) => proc.stdin.write(`${JSON.stringify(message)}\n`)
-      send({
-        jsonrpc: '2.0',
-        id: 1,
-        method: 'initialize',
-        params: {
-          protocolVersion: '2025-11-25',
-          capabilities: {},
-          clientInfo: { name: 'v6-stdio-test', version: '0' }
-        }
-      })
-      send({ jsonrpc: '2.0', method: 'notifications/initialized' })
-      send({
-        jsonrpc: '2.0',
-        id: 2,
-        method: 'tools/call',
-        params: { name: 'grist_apply_spec', arguments: longWrite(docId, 300) }
-      })
-      proc.stdin.flush()
-      while (!(await tableIds(docId)).includes('Marker')) await Bun.sleep(25)
+      const proc = applying(longWrite(docId, 300))
+      await applyStarted(docId)
       stop(proc)
       expect(await proc.exited).toBe(0)
       const stderr = await new Response(proc.stderr).text()
@@ -293,4 +333,24 @@ describe('a write the client stops waiting for is rolled back', () => {
     },
     60_000
   )
+
+  test('the client dies during two applies: the report of the first ends neither rollback', async () => {
+    const quick = await createTestDoc(env, wsId, 'DocQuick')
+    const slow = await createTestDoc(env, wsId, 'DocSlow')
+    const formula = 'import time\nreturn $N and time.sleep(5)'
+    const proc = applying(
+      longWrite(slow, 1, { colId: 'Slow', type: 'Any', formula }),
+      longWrite(quick, 300)
+    )
+    await applyStarted(slow)
+    await applyStarted(quick)
+    await proc.stderr.cancel()
+    proc.stdin.end()
+    const exitCode = await proc.exited
+    expect({ quick: await tableIds(quick), slow: await tableIds(slow) }).toEqual({
+      quick: ['Table1'],
+      slow: ['Table1']
+    })
+    expect(exitCode).toBe(0)
+  }, 60_000)
 })

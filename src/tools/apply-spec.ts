@@ -72,6 +72,7 @@ import {
   type UserAction,
   withDoc
 } from '../ws.js'
+import { GRIST_ZONES } from '../zones.js'
 import { executePagesOp, type PagesOperation, type PagesOpResult } from './pages.js'
 import { WhereFilter } from './query.js'
 
@@ -111,28 +112,6 @@ const GRIST_TYPES = new Set([
   'Attachments'
 ])
 
-/** Zones that some versions of Bun know and Grist, whose list is of 2021, does not. */
-const UNKNOWN_TO_GRIST = new Set(
-  (
-    'America/Ciudad_Juarez America/Coyhaique Canada/East-Saskatchewan Factory US/Pacific-New ACT AET AGT ' +
-    'ART AST BET BST CAT CNT CST CTT EAT ECT IET IST JST MIT NET NST PLT PNT PRT PST SST VST'
-  ).split(' ')
-)
-/** Offsets such as +05:00, and a family of zones Bun has since dropped. */
-const UNKNOWN_TO_GRIST_RE = /^[+-]|^SystemV\//
-
-/** The exact spelling Grist knows a zone by; the runtime reads a name in any letter case. */
-function zoneSpelling(zone: string): string | undefined {
-  if (zone.toLowerCase() === 'europe/kyiv') return 'Europe/Kiev'
-  try {
-    const { timeZone } = new Intl.DateTimeFormat('en', { timeZone: zone }).resolvedOptions()
-    const unknown = UNKNOWN_TO_GRIST.has(timeZone) || UNKNOWN_TO_GRIST_RE.test(timeZone)
-    return unknown ? undefined : timeZone
-  } catch {
-    return undefined
-  }
-}
-
 /** Why Grist cannot use a column type; undefined when it can. */
 function typeRefusal(type: string): string | undefined {
   const base = baseType(type)
@@ -148,7 +127,8 @@ function typeRefusal(type: string): string | undefined {
     return undefined
   if (base !== 'DateTime')
     return `Type "${type}" takes nothing after its name. Fix: write it as "${base}".`
-  const known = zoneSpelling(suffix)
+  const zone = suffix.toLowerCase()
+  const known = GRIST_ZONES.get(zone === 'europe/kyiv' ? 'europe/kiev' : zone)
   if (known === suffix) return undefined
   return (
     `Type "${type}" names a time zone that Grist, or this server, does not know in that spelling. Fix: ` +

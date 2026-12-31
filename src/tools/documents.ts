@@ -16,7 +16,7 @@
 
 import { z } from 'zod'
 import type { GristEnv } from '../env.js'
-import { RestError, rest } from '../rest.js'
+import { END_PUNCTUATION, RestError, rest } from '../rest.js'
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Core — MCP-free; the surface the tests drive
@@ -66,10 +66,12 @@ export async function createDocument(
           : `Workspace ${workspaceId} not found. Call grist_get_workspaces to list the workspaces you can create documents in.`
       )
     }
-    if (error instanceof Error && (error.cause as Error | undefined)?.name === 'TimeoutError') {
+    // A status over 500 can be a proxy's, which may have passed the request on; a cause means no usable answer.
+    const { message, cause } = error as Error
+    if (error instanceof RestError ? error.status > 500 : cause) {
       throw new Error(
-        `${error.message}. The document may still have been created: look for "${name}" with ` +
-          'grist_get_workspaces before you retry.'
+        `${message.replace(END_PUNCTUATION, '')}. The document may still have been created: look ` +
+          `for "${name}" with grist_get_workspaces before you retry.`
       )
     }
     throw error

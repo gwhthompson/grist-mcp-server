@@ -69,6 +69,19 @@ It makes one workspace on the personal site of the key's user, with a name that 
 On 2026-12-29 all 11 tests passed on the code of 3.1.0: create, apply, read, SQL, schema, validate, a rollback and an undo.
 On 2026-12-28 a script cancelled an apply after three of its operations, and the server rolled it back.
 
+## Runtimes
+
+| Runtime | What is tested |
+|---|---|
+| Bun 1.4.3 | The full suite, on every change |
+| Bun 1.3 | The full suite, every Sunday |
+| Node.js 22.12.0, 24 and 26 | The tests that start the server as a process, on Linux, on every change |
+| Node.js 26 | A start with `npx` from the packed npm package, on Linux, macOS and Windows, on every change |
+
+Node.js 22.0 to 22.11 is not refused and is not tested. Node.js 22.11 starts the server, with a warning from Node.js about importing JSON modules.
+
+The bundles and binaries contain Bun, and each is started on its own system.
+
 ## MCP clients
 
 The server speaks MCP over stdio only, so the client must be able to start a program on your computer.

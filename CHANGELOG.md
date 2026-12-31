@@ -9,12 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 This is the first 3.x release, and it replaces the server that 2.0.34 ships. It has five tools, and writes that can be tested first, applied as one unit and taken back. Version 3.0.0 was never published, so this entry covers the breaking changes since 2.0.34.
 
-Stay on 2.0.34 if you need webhooks, Node.js or a Grist Core 1.7 release older than 1.7.16. A client that starts the server with `npx -y grist-mcp-server` gets 3.1.0 the next time `npx` fetches the package. To stay on 2.x, name the version in that command: `npx -y grist-mcp-server@2`.
+Stay on 2.0.34 if you need webhooks, a Node.js older than 22.12 or a Grist Core 1.7 release older than 1.7.16. A client that starts the server with `npx -y grist-mcp-server` gets 3.1.0 at its next start when its Node.js is 22.12 or newer. On an older Node.js, that command goes on starting 2.0.34 and shows no message. To stay on 2.x whichever Node.js you have, name the version in the command: `npx -y grist-mcp-server@2`.
 
 ### Requirements
 
 - Grist Cloud, or Grist Core 1.7.16 or newer
-- Bun 1.3 or newer for the npm package
+- Node.js 22.12 or newer, or Bun 1.3 or newer, for the npm package
 - A WebSocket connection to Grist, because `grist_get_schema` and `grist_apply_spec` use one
 - A connection to the worker that Grist names for a document, on Grist Cloud and other servers that open documents on separate workers
 
@@ -24,7 +24,9 @@ The release binaries and the `.mcpb` bundles need no runtime.
 
 #### Starting the server
 
-- **The npm package runs on Bun, not Node.js.** Install Bun, and replace `npx -y grist-mcp-server` with `bunx grist-mcp-server`. Where Bun is installed, `npx` still starts the server. Where it is not, `npx` fails before the server starts, with an error such as `env: bun: No such file or directory`. Started with `node`, the server exits and says how to start it.
+- **The npm package needs Node.js 22.12 or newer.** 2.x took Node.js 18. The command to use is `npx -y grist-mcp-server@latest`. Without a tag or a version, `npx` installs 3.1.0 on Node.js 22.12 or newer. On Node.js 18 to 22.11 it installs 2.0.34, and no message says so. With `@latest`, `npx` installs 3.1.0 whichever Node.js you have. On Node.js 20 or older, the server then stops with a message that names the version to install. Some of those versions, such as 18.19 and 20.9, stop with a syntax error instead. The package also runs on Bun, with `bunx --bun grist-mcp-server`.
+- **A proxy needs one more setting.** 2.x used `HTTP_PROXY` and `HTTPS_PROXY` by itself. On Node.js, also set `NODE_USE_ENV_PROXY=1`, which needs Node.js 22.21 or newer in version 22, or version 24 or newer. The proxy's address must start with `http://` or `https://`. On Bun, and in the bundles and binaries, `grist_get_schema` and `grist_apply_spec` do not go through a proxy.
+- **On Node.js, a few ports cannot be used**, such as 6000, 6666 and 10080, which 2.x could reach. The server can reach them when you start it with `bunx --bun grist-mcp-server`, or from a bundle or a binary.
 - **There is one `.mcpb` per platform.** Download the one for your system: macOS on Apple silicon or Intel, Linux x64 or Windows x64.
 - **The bundle has no default address.** In 2.x the setting `grist_base_url` defaulted to `https://docs.getgrist.com`. It keeps its name, but you must now enter the address, and the bundle does not start until you do. For Grist Cloud, enter `https://docs.getgrist.com`. The bundle passes the address to the server as `GRIST_URL`.
 - **`GRIST_URL` is the name of the address setting.** `GRIST_BASE_URL` still works. When both are set, `GRIST_URL` wins.
@@ -32,7 +34,7 @@ The release binaries and the `.mcpb` bundles need no runtime.
 - **All other settings are gone and do nothing.** These are `DEBUG_MCP_PARAMS`, `NODE_ENV` and every variable that starts with `GRIST_MCP_`. The bundle's "Debug Mode" and "Performance Metrics" options are gone too.
 - **An address that redirects is refused.** 2.x could answer with an empty list of workspaces. The message now names the address to use.
 - **An address that names one organisation lists only that organisation's workspaces.** 2.x listed every workspace you have.
-- **A `.env` file in the folder the server starts in can stop it.** See "Security" below.
+- **On Bun, a `.env` file in the folder the server starts in can stop it.** See "Security" below.
 - **The server runs over stdio only.** The Cloudflare Worker is removed. It served MCP over HTTP from the source on `master`, and was never in a release.
 - **The package no longer exports `createGristMcpServer`** or its types and id helpers. It exports `createServer`.
 
@@ -133,7 +135,7 @@ These have no replacement: a summary table with no widget, a conditional style f
 
 - The npm package is packed from an allowlist: `dist`, `README.md`, `CHANGELOG.md`, `LICENSE` and `NOTICE`. Version 2.0.33 shipped a `.env` file and is no longer on npm. See [2.0.34](https://github.com/gwhthompson/grist-mcp-server/blob/v3.1.0/CHANGELOG.md#2034---2026-11-12).
 - The API key is sent to `GRIST_URL`, and to the worker that `GRIST_URL` names for a document. A worker address must use `https://`, or have the scheme, host and port of `GRIST_URL`.
-- Bun loads a `.env` file from the folder the server starts in. The npm package refuses to start when such a file could send your key to a server or proxy that your client did not set. To leave the file unread, set `BUN_OPTIONS` to `--env-file=/dev/null` in the server's environment in your client. The binaries and bundles never read the file.
+- On Bun, the server can load a `.env` file from the folder it starts in. The npm package refuses to start when such a file could send your key to a server or proxy that your client did not set. To leave the file unread, set `BUN_OPTIONS` to `--env-file=/dev/null` in the server's environment in your client. Node.js, the binaries and the bundles never read the file.
 
 ### Added
 
@@ -145,7 +147,7 @@ These have no replacement: a summary table with no widget, a conditional style f
 - **More column settings:** a description, trigger formulas (`recalcWhen` and `recalcDeps`) and two-way references (`reverseCol`).
 - **More page settings:** custom widgets by URL, and filters by value, by range or by relative date.
 - **A typed schema.** `grist_get_schema` returns the document's Python and stubs that list each column's choices and references. With `includeColumns` and `includePages` it returns settings in the form that `modify_column` and `set_page` take.
-- **A binary for each platform**, for clients that start a command and have no Bun. The macOS binaries are signed by UNFETTER LTD and notarised by Apple.
+- **A binary for each platform**, for a computer that has neither Node.js nor Bun. The macOS binaries are signed by UNFETTER LTD and notarised by Apple.
 
 ### Known limits
 

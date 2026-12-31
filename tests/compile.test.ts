@@ -10,7 +10,7 @@
  *     and silently blanks real data.
  */
 
-import { describe, expect, spyOn, test } from 'bun:test'
+import { describe, expect, test } from 'bun:test'
 import {
   assertRectangular,
   type ColumnInfo,
@@ -25,6 +25,7 @@ import {
 } from '../src/compile.js'
 import { ApplySpecValidator } from '../src/tools/apply-spec.js'
 import type { UserAction } from '../src/ws.js'
+import { GRIST_ZONES } from '../src/zones.js'
 
 /**
  * Fixture schema: `{T: {Col: 'Type'}}`, or `{T: {Col: {type, widgetOptions, isFormula, formula}}}` for a
@@ -2503,11 +2504,13 @@ describe('ids and types the engine would rewrite or store broken: input schema',
       'GMT',
       'Etc/UTC',
       'US/Eastern',
+      'CST6CDT',
       'Asia/Calcutta',
       'Asia/Kolkata',
       'Europe/Kiev'
     ])
       expect(refusal(`DateTime:${zone}`)).toBeUndefined()
+    expect(GRIST_ZONES.size).toBe(594)
     expect(refusal('DateTime:europe/london')).toMatch(
       /does not know in that spelling\. Fix: write it as "DateTime:Europe\/London"\.$/
     )
@@ -2516,15 +2519,9 @@ describe('ids and types the engine would rewrite or store broken: input schema',
       /names a time zone that Grist, or this server, does not know in that spelling\. Fix: use an IANA zone name in its exact spelling/
     for (const zone of ['Europe/Lodnon', '+05:00', 'America/Ciudad_Juarez', 'US/Pacific-New'])
       expect(refusal(`DateTime:${zone}`)).toMatch(unknown)
-    // Older versions of Bun know these.
-    const { DateTimeFormat } = Intl
-    const older = spyOn(Intl, 'DateTimeFormat').mockImplementation(((_locale, options) => ({
-      resolvedOptions: () => ({ ...new DateTimeFormat().resolvedOptions(), ...options })
-    })) as typeof DateTimeFormat)
     for (const zone of ['PST', 'BST', 'IST', 'SystemV/PST8'])
       expect(refusal(`DateTime:${zone}`)).toMatch(unknown)
     expect(refusal('DateTime:EST')).toBeUndefined()
-    older.mockRestore()
     for (const type of ['Text:x', 'Int:5', 'Attachments:foo', 'Date:UTC'])
       expect(refusal(type)).toMatch(/takes nothing after its name\. Fix: write it as "\w+"\.$/)
   })

@@ -34,9 +34,10 @@
     "pack:validate": "bunx mcpb validate manifest.json",
     "grist": "bun scripts/docker-grist.ts",
     "test": "bun test tests --timeout 30000",
+    "test:node": "tsc && SERVER_RUNTIME=node bun test tests/stdio-boot.test.ts tests/stdio-server.test.ts tests/e2e-crm.test.ts tests/e2e-architect.test.ts --timeout 30000",
     "test:watch": "bun test tests --timeout 30000 --watch",
     "test:coverage": "bun test tests --timeout 30000 --coverage",
-    "gate": "bun run lint && bunx tsc --noEmit && bunx tsc -p tests --noEmit && bun run lint:strict-mode && bun run lint:apply && bun test tests --timeout 30000",
+    "gate": "bun run lint && bunx tsc --noEmit && bunx tsc -p tests --noEmit && bun run lint:strict-mode && bun run lint:apply && bun test tests --timeout 30000 && bun run test:node",
     "check": "biome check --write .",
     "ci": "biome ci .",
     "lint": "biome check .",
@@ -54,6 +55,7 @@
     "llm"
   ],
   "engines": {
+    "node": ">=22.12",
     "bun": ">=1.3"
   },
   "dependencies": {

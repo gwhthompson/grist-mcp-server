@@ -12,10 +12,11 @@ bun test tests         # full suite (Docker Grist auto-managed)
 bun run gate           # definition of done (below)
 ```
 
-Bun ≥ 1.3 is the only runtime: for development, for the tests, and for the
-product (`bunx grist-mcp-server`, or the `bun build --compile` binary inside the
-per-platform `.mcpb`). There is no Node lane. Building the macOS arm64 binary
-needs Bun 1.4.1 or newer: older versions write an invalid signature into it.
+Development, the tests and the binaries use Bun 1.3 or newer. The npm package runs on Node.js 22.12
+or newer and on Bun, so code in `src/` must not call a `Bun` API unless it first checks that Bun is
+running. `bun run test:node` builds the server and runs the tests that start it as a process against
+Node.js. The gate includes it, so you need Node.js too. Building the macOS arm64 binary needs Bun
+1.4.1 or newer: older versions write an invalid signature into it.
 
 To run the server from source:
 
@@ -40,7 +41,8 @@ Test coverage is on [Codecov](https://codecov.io/gh/gwhthompson/grist-mcp-server
 ## Definition of done
 
 `bun run gate` passes: Biome lint, `tsc` for `src/` and for `tests/` + `scripts/`,
-the strict-mode schema lint, the apply-chokepoint lint, and the full test suite.
+the strict-mode schema lint, the apply-chokepoint lint, the full test suite, and
+the process tests again with the server on Node.js.
 No `any` types.
 
 ## Non-negotiable: integration-test wire changes against live Grist

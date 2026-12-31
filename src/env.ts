@@ -17,6 +17,7 @@ export interface GristEnv {
 export const HOSTED_GRIST_URL = 'https://docs.getgrist.com'
 
 const TRAILING_SLASHES = /\/+$/
+const NOT_PRINTABLE_ASCII = /[^ -~]/
 /** Never sent, because the key takes the Authorization header. Dropped so that no message shows it. */
 const USER_AND_PASSWORD = /^([a-z]+:\/\/)[^\s/\\?#]*@/i
 /** Leaves a URL parser no host to read but the text between "://" and the next slash. */
@@ -41,12 +42,19 @@ export function getEnv(): GristEnv {
         'address, such as https://grist.example.com. In Claude Desktop this is the Grist URL setting.'
     )
   }
-  const apiKey = process.env.GRIST_API_KEY
+  const apiKey = process.env.GRIST_API_KEY?.trim()
   if (!apiKey) {
     throw new Error(
-      'GRIST_API_KEY must be set — it comes from Profile Settings → API in Grist. ' +
+      'GRIST_API_KEY must be set. Get the key in Grist: open Profile Settings, then API. ' +
         `GRIST_URL is the server origin (default ${HOSTED_GRIST_URL}; self-hosted: your URL, ` +
         'including the org subdomain on multi-org hosts).'
+    )
+  }
+  // Node's fetch quotes a header that it cannot send, key and all, in its error.
+  if (NOT_PRINTABLE_ASCII.test(apiKey)) {
+    throw new Error(
+      'GRIST_API_KEY holds a line break or another character that no Grist API key has. Copy the key ' +
+        'again: in Grist, open Profile Settings, then API.'
     )
   }
   return { baseUrl, apiKey }

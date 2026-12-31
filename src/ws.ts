@@ -29,7 +29,7 @@
  */
 
 import { type GristEnv, isCancelled } from './env.js'
-import { rest } from './rest.js'
+import { END_PUNCTUATION, rest } from './rest.js'
 
 export type CellValue = number | string | boolean | null | [string, ...unknown[]]
 export type UserAction = [string, ...unknown[]]
@@ -105,6 +105,7 @@ interface CommSocket {
   readonly readyState: number
   send(data: string): void
   close(): void
+  addEventListener(type: 'open', listener: () => void): void
   addEventListener(type: 'message', listener: (event: { data: string }) => void): void
   addEventListener(type: 'error', listener: (event: { message?: string }) => void): void
   addEventListener(type: 'close', listener: (event: { code: number; reason: string }) => void): void
@@ -177,11 +178,18 @@ export class WsConnection {
             conn.dispatch(frame)
           }
         })
+        let opened = false
+        ws.addEventListener('open', () => {
+          opened = true
+        })
         ws.addEventListener('error', (event) => {
+          // Node 24 and newer report a dropped socket here, with no message, before its close event.
+          if (opened && !event.message) return
           clearTimeout(timer)
+          const text = event.message?.replace(END_PUNCTUATION, '')
           reject(
             new Error(
-              `WS connection error${event.message ? `: ${event.message}` : ''}. Check that ` +
+              `WS connection error${text ? `: ${text}` : ''}. Check that ` +
                 (workerUrl
                   ? `${workerUrl}, which Grist names as the address that opens this document, can be ` +
                     'reached from here and that any proxy in front of it passes WebSockets.'

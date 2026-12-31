@@ -25,6 +25,9 @@ const REST_TIMEOUT_MS = 30_000
 
 const QUERY_OR_FRAGMENT = /[?#]/
 
+/** What a runtime can end its reason with; a message drops it before it goes on with a full stop. */
+export const END_PUNCTUATION = /[\s.,:;!?]+$/
+
 function redirected(request: string, path: string, status: number, target: string): Error {
   const api = `/api${path}`
   const gristUrl =
@@ -34,6 +37,18 @@ function redirected(request: string, path: string, status: number, target: strin
   return new Error(
     `${request} is redirected (${status}) to ${target}. A redirect is not followed, because it can lose ` +
       `the API key or the request body. Set GRIST_URL to ${gristUrl}.`
+  )
+}
+
+/** Node says only "fetch failed": the reason is in the innermost cause, whose own message can be empty. */
+function unreachable(request: string, err: unknown): Error {
+  let reason = err as NodeJS.ErrnoException
+  while (reason.cause) reason = reason.cause as NodeJS.ErrnoException
+  const text = `${reason.message || reason.code || err}`.replace(END_PUNCTUATION, '')
+  return new Error(
+    `${request} failed: ${text}. Check that GRIST_URL is the address of your Grist and that this ` +
+      'computer can reach it.',
+    { cause: err }
   )
 }
 
@@ -68,7 +83,7 @@ export async function rest<T>(
         { cause: err }
       )
     }
-    throw err
+    throw unreachable(`${method} ${url}`, err)
   }
   const location = res.headers.get('location')
   if (res.status >= 300 && res.status < 400 && location) {
@@ -90,13 +105,14 @@ export async function rest<T>(
   if (!text) return undefined as T
   try {
     return JSON.parse(text) as T
-  } catch {
+  } catch (err) {
     throw new Error(
       `${method} ${url} answered ${res.status} ` +
         `(${res.headers.get('content-type') ?? 'no content type'}) with a body that is not JSON: ` +
         `${JSON.stringify(text.slice(0, 80))}. Something other than the Grist API answered, such ` +
         'as a sign-in page or a proxy in front of Grist: check that GRIST_URL is the Grist server ' +
-        'and that requests reach it directly.'
+        'and that requests reach it directly.',
+      { cause: err }
     )
   }
 }

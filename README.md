@@ -16,14 +16,14 @@ Every change to an existing document goes through one tool, which takes a list o
 
 These protections have gaps. [Known limits](https://github.com/gwhthompson/grist-mcp-server/blob/v3.1.0/LIMITS.md) lists the cases where the server reports success but what is stored, read or restored is wrong, and what an undo does not restore. Read it before you rely on this server for data that matters.
 
-**Upgrading from 2.x:** version 3 runs on Bun instead of Node.js, and its tools have changed. If your client now fails with an error such as `env: bun: No such file or directory`, [install Bun](https://bun.com/docs/installation) and replace `npx -y grist-mcp-server` with `bunx grist-mcp-server`. Stay on 2.x, with `npx -y grist-mcp-server@2`, if you need webhooks, Node.js or a Grist Core 1.7 release older than 1.7.16. The changelog lists [every breaking change and what to do about it](https://github.com/gwhthompson/grist-mcp-server/blob/v3.1.0/CHANGELOG.md#breaking-changes).
+**Upgrading from 2.x:** the tools have changed, and the server now needs Node.js 22.12 or newer. If your client runs `npx -y grist-mcp-server`, it gets 3.1.0 at its next start when its Node.js is 22.12 or newer. On an older Node.js, that command goes on starting 2.0.34 and shows no message. To stay on 2.x whichever Node.js you have, use `npx -y grist-mcp-server@2`. Do so if you need webhooks, an older Node.js or a Grist Core 1.7 release older than 1.7.16. The changelog lists [every breaking change and what to do about it](https://github.com/gwhthompson/grist-mcp-server/blob/v3.1.0/CHANGELOG.md#breaking-changes).
 
 ## What you need
 
 - Grist Cloud, or Grist Core 1.7.16 or newer ([versions tested](COMPATIBILITY.md))
 - An MCP client that can start a program on your computer ([protocol versions](COMPATIBILITY.md#mcp-clients))
 - A Grist API key: in Grist, open Profile Settings, then API
-- [Bun](https://bun.com/docs/installation) 1.3 or newer, unless you use the Claude Desktop bundle or a release binary, which need no runtime
+- [Node.js](https://nodejs.org) 22.12 or newer, or [Bun](https://bun.com/docs/installation) 1.3 or newer. The Claude Desktop bundle and the release binaries need neither
 
 Grist Cloud's free personal plan allows 3,000 API calls a month for the whole site. An apply that reaches the limit part-way [can stay part-applied](https://github.com/gwhthompson/grist-mcp-server/blob/v3.1.0/LIMITS.md#grist-cloud).
 
@@ -54,7 +54,7 @@ Claude Desktop does not update the bundle for you. To move to a new version, dow
 claude mcp add grist \
   --env GRIST_API_KEY=your_api_key \
   --env GRIST_URL=https://docs.getgrist.com \
-  -- bunx grist-mcp-server
+  -- npx -y grist-mcp-server@latest
 ```
 
 This adds the server to the current project only. Add `--scope user` after `grist` to have it in all your projects. To check that it connects, run `claude mcp list`.
@@ -67,8 +67,8 @@ Many clients take this form, in a file such as `.mcp.json`:
 {
   "mcpServers": {
     "grist": {
-      "command": "bunx",
-      "args": ["grist-mcp-server"],
+      "command": "npx",
+      "args": ["-y", "grist-mcp-server@latest"],
       "env": {
         "GRIST_API_KEY": "your_api_key",
         "GRIST_URL": "https://docs.getgrist.com"
@@ -82,7 +82,9 @@ Do not commit a file that holds your key. In a shared `.mcp.json`, Claude Code c
 
 VS Code's own file, `.vscode/mcp.json`, names the outer object `servers`, not `mcpServers`.
 
-### Without Bun
+If you have Bun, and no Node.js 22.12 or newer, use `bunx --bun grist-mcp-server` in place of `npx -y grist-mcp-server@latest`. Without `--bun`, `bunx` uses Node.js when there is one.
+
+### Without Node.js or Bun
 
 Each [release](https://github.com/gwhthompson/grist-mcp-server/releases) has a binary for the same four systems, named `grist-mcp-server-<version>-<os>-<arch>`, with `.exe` on Windows.
 
@@ -208,16 +210,20 @@ The page holds a list of companies, a list of the selected company's contacts so
 
 **The server does not start.** Look for one of these causes:
 
-- Bun is not installed, or your client cannot find it. Started with `npx`, the server then fails with an error such as `env: bun: No such file or directory`. If Bun is installed, give the full path of `bunx` as `command`.
-- The server was started with `node`. Start it with `bunx grist-mcp-server`, or use a release binary.
+- Node.js is not installed, or your client cannot find it. The message is then one such as `spawn npx ENOENT` or `env: node: No such file or directory`. If Node.js is installed, give the full path of `npx` as `command`, and set `PATH` in the server's environment too, because `npx` itself looks for `node`. `PATH` must include the folder `npx` is in and the system folders, such as `/usr/bin:/bin`.
+- Node.js is older than 22.12. The message then names the version you have. Some older versions, such as 18.19 and 20.9, stop with `SyntaxError: Unexpected token 'with'` instead. Install Node.js 22.12 or newer.
 - `GRIST_API_KEY` is missing, or `GRIST_URL` is blank or [not an address the server can use](#configuration).
-- The folder that the server starts in holds a `.env` file, which Bun loads. The npm package refuses to start when that file could send your key to a server or proxy that your client did not set. To leave the file unread, set `BUN_OPTIONS` to `--env-file=/dev/null` in the server's environment in your client.
+- The server runs on Bun, and the folder it starts in holds a `.env` file, which Bun can load. The server refuses to start when that file could send your key to a server or proxy that your client did not set. To leave the file unread, set `BUN_OPTIONS` to `--env-file=/dev/null` in the server's environment in your client. Node.js, the bundles and the binaries do not read the file.
+
+**Your client shows 11 tools, not five.** It is running version 2. In Claude Desktop, download and install the new bundle. In another client, use `grist-mcp-server@latest` in the command, and install Node.js 22.12 or newer if yours is older. When the command names no version, `npx` installs the newest version that your Node.js can run.
 
 **Grist refuses the key.** Check it in Grist: open Profile Settings, then API.
 
 **The workspace list is empty.** `GRIST_URL` must be the address of the Grist that issued the key, with your organisation's subdomain if it uses them.
 
-**The connection fails.** `grist_get_schema` and `grist_apply_spec` need a WebSocket connection to Grist. When a separate worker opens the document, as on Grist Cloud, your computer must also reach the worker's address, which the error names. If you host Grist with several workers, each worker needs an `https://` address in its `APP_DOC_URL` setting, unless it is at the scheme, host and port of `GRIST_URL`.
+**The connection fails.** `grist_get_schema` and `grist_apply_spec` need a WebSocket connection to Grist. When a separate worker opens the document, as on Grist Cloud, your computer must also reach the worker's address, which the error names. If you host Grist with several workers, each worker needs an `https://` address in its `APP_DOC_URL` setting, unless it is at the scheme, host and port of `GRIST_URL`. On Node.js, the server cannot reach a Grist on a port that Node's `fetch` blocks, such as 6000, 6666 or 10080, and the error from `grist_get_workspaces` then says `bad port`. Started with `bunx --bun grist-mcp-server`, or from a bundle, it can.
+
+**You reach Grist through a proxy.** Start the server with `npx` on Node.js, and set `NODE_USE_ENV_PROXY=1` beside `HTTP_PROXY` and `HTTPS_PROXY` in the server's environment. The proxy's address must start with `http://` or `https://`. This needs Node.js 22.21 or newer in version 22, or version 24 or newer. With an `http://` Grist address, Node.js 26 sends the WebSocket request to the proxy as an ordinary request. The proxy must then pass WebSocket upgrades. On Bun, and in the bundles and binaries, `grist_get_schema` and `grist_apply_spec` do not go through the proxy.
 
 ## Help and contributing
 

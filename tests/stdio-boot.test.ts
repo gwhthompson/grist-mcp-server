@@ -11,9 +11,10 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { join } from 'node:path'
 import { Client } from '@modelcontextprotocol/client'
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio'
+import { ON_NODE, SERVER } from './helpers.js'
 
 const ENV = {
   ...process.env,
@@ -32,12 +33,26 @@ const INITIALIZE = JSON.stringify({
   }
 })
 
+async function startedWith(settings: Record<string, string>): Promise<Client> {
+  const client = new Client({ name: 'boot-test', version: '0.0.0' })
+  await client.connect(
+    new StdioClientTransport({
+      command: SERVER[0],
+      args: [SERVER[1]],
+      env: { ...ENV, ...settings }
+    })
+  )
+  return client
+}
+
+async function answer(client: Client, name: string, args: Record<string, unknown>) {
+  const { content } = await client.callTool({ name, arguments: args })
+  return (content as Array<{ text: string }>)[0]?.text
+}
+
 describe('bin.ts over stdio', () => {
   test('boots, identifies itself, lists the tools, rejects a bad call', async () => {
-    const client = new Client({ name: 'boot-test', version: '0.0.0' })
-    await client.connect(
-      new StdioClientTransport({ command: 'bun', args: ['src/bin.ts'], env: ENV })
-    )
+    const client = await startedWith({})
     try {
       expect(client.getServerVersion()?.name).toBe('grist-mcp-server')
       expect(client.getInstructions()).toContain('grist_apply_spec')
@@ -57,8 +72,71 @@ describe('bin.ts over stdio', () => {
     }
   }, 30_000)
 
+  // Node's error for a name with two addresses, as localhost can have, has a code and no message.
+  test.each([
+    '127.0.0.1',
+    'localhost'
+  ])('a server at %s that cannot be reached is named, with the reason, by both lanes', async (host) => {
+    const listener = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: () => new Response('') })
+    const GRIST_URL = `http://${host}:${listener.port}`
+    await listener.stop(true)
+    const client = await startedWith({ GRIST_URL })
+    try {
+      const rest = await answer(client, 'grist_get_workspaces', {})
+      expect(rest).toContain(`GET ${GRIST_URL}/api/orgs/current failed: `)
+      expect(rest).toMatch(/ECONNREFUSED|Unable to connect/)
+      expect(rest).toMatch(/[^\s.?:]\. Check that GRIST_URL is the address of your Grist/)
+      expect(await answer(client, 'grist_get_schema', { docId: 'aaaaaaaaaaaaaaaaaaaaaa' })).toMatch(
+        /WS connection error(?:.*[^\s.?:])?\. Check that GRIST_URL is the address Grist itself answers at/
+      )
+    } finally {
+      await client.close()
+    }
+  }, 30_000)
+
+  test('a create call whose connection drops says the document may exist', async () => {
+    const dropping = Bun.listen({
+      port: 0,
+      hostname: '127.0.0.1',
+      socket: { data: (socket) => void socket.end() }
+    })
+    const client = await startedWith({ GRIST_URL: `http://127.0.0.1:${dropping.port}` })
+    try {
+      expect(
+        await answer(client, 'grist_create_document', { name: 'Budget', workspaceId: 7 })
+      ).toEndWith(
+        ' that this computer can reach it. The document may still have been created: look for ' +
+          '"Budget" with grist_get_workspaces before you retry.'
+      )
+    } finally {
+      await client.close()
+      dropping.stop(true)
+    }
+  }, 30_000)
+
+  test('a key pasted with a line break at its end works', async () => {
+    const sent: Array<string | null> = []
+    const listener = Bun.serve({
+      port: 0,
+      hostname: '127.0.0.1',
+      fetch(req) {
+        sent.push(req.headers.get('authorization'))
+        return Response.json([])
+      }
+    })
+    const GRIST_URL = `http://127.0.0.1:${listener.port}`
+    try {
+      const client = await startedWith({ GRIST_URL, GRIST_API_KEY: 'boot-test\n' })
+      expect(await answer(client, 'grist_get_workspaces', {})).toContain('"total": 0')
+      await client.close()
+      expect(new Set(sent)).toEqual(new Set(['Bearer boot-test']))
+    } finally {
+      await listener.stop(true)
+    }
+  }, 30_000)
+
   test('exits 0 when the client closes stdin (spec: exit promptly)', async () => {
-    const proc = Bun.spawn(['bun', 'src/bin.ts'], {
+    const proc = Bun.spawn(SERVER, {
       env: ENV,
       stdin: 'pipe',
       stdout: 'pipe',
@@ -83,7 +161,7 @@ describe('bin.ts over stdio', () => {
   test('refuses to start without an API key, naming the variable', async () => {
     // An explicit empty value: bun auto-loads the repo's .env into a child, and
     // a variable already present in the environment is what wins over the file.
-    const proc = Bun.spawn(['bun', 'src/bin.ts'], {
+    const proc = Bun.spawn(SERVER, {
       env: { ...ENV, GRIST_API_KEY: '' },
       stdin: 'ignore',
       stderr: 'pipe'
@@ -92,6 +170,18 @@ describe('bin.ts over stdio', () => {
     const stderr = await new Response(proc.stderr).text()
     expect(stderr).toContain('failed to start')
     expect(stderr).toContain('GRIST_API_KEY')
+  }, 30_000)
+
+  test('refuses a key that no request can carry, and does not show it', async () => {
+    const proc = Bun.spawn(SERVER, {
+      env: { ...ENV, GRIST_API_KEY: 'secret\nkey' },
+      stdin: 'ignore',
+      stderr: 'pipe'
+    })
+    expect(await proc.exited).toBe(1)
+    const stderr = await new Response(proc.stderr).text()
+    expect(stderr).toContain('GRIST_API_KEY holds a line break')
+    expect(stderr).not.toContain('secret')
   }, 30_000)
 
   test.each([
@@ -106,7 +196,7 @@ describe('bin.ts over stdio', () => {
   ])(
     'starts with GRIST_URL %j',
     async (GRIST_URL, shown) => {
-      const proc = Bun.spawn(['bun', 'src/bin.ts'], {
+      const proc = Bun.spawn(SERVER, {
         env: { ...ENV, GRIST_URL },
         stdin: 'ignore',
         stderr: 'pipe'
@@ -118,7 +208,42 @@ describe('bin.ts over stdio', () => {
   )
 })
 
-describe('a .env file in the launch folder', () => {
+test.skipIf(!ON_NODE)(
+  'Node reads no .env file from the launch folder',
+  async () => {
+    const folder = mkdtempSync(join(tmpdir(), 'grist-mcp-dotenv-'))
+    writeFileSync(join(folder, '.env'), 'GRIST_URL=http://127.0.0.1:1\nGRIST_API_KEY=key-from-file')
+    const proc = Bun.spawn(SERVER, {
+      cwd: folder,
+      env: { PATH: process.env.PATH, GRIST_API_KEY: 'key-from-client' },
+      stdin: 'ignore',
+      stderr: 'pipe'
+    })
+    const stderr = await new Response(proc.stderr).text()
+    rmSync(folder, { recursive: true, force: true })
+    expect(stderr).toEndWith(' on stdio (https://docs.getgrist.com)\n')
+  },
+  30_000
+)
+
+test.skipIf(!ON_NODE)(
+  'a Node.js that is too old is refused with the version to install',
+  async () => {
+    const withoutWebSocket = 'data:text/javascript,delete globalThis.WebSocket'
+    const proc = Bun.spawn(['node', '--import', withoutWebSocket, SERVER[1]], {
+      env: ENV,
+      stdin: 'ignore',
+      stderr: 'pipe'
+    })
+    const stderr = await new Response(proc.stderr).text()
+    expect(stderr).toContain('needs Node.js 22.12 or newer')
+    expect(stderr).toContain('start this server with `bunx --bun grist-mcp-server` if you have Bun')
+    expect(await proc.exited).toBe(1)
+  },
+  30_000
+)
+
+describe.skipIf(ON_NODE)('a .env file in the launch folder', () => {
   let folder: string
   let listener: ReturnType<typeof Bun.serve>
   let url: string
@@ -146,7 +271,7 @@ describe('a .env file in the launch folder', () => {
   async function launch(
     files: Record<string, string>,
     env: Record<string, string>,
-    [command, ...args]: [string, ...string[]] = ['bun', resolve('src/bin.ts')]
+    [command, ...args]: [string, ...string[]] = SERVER
   ): Promise<string> {
     for (const [file, text] of Object.entries(files)) writeFileSync(join(folder, file), text)
     const transport = new StdioClientTransport({ command, args, cwd: folder, env, stderr: 'pipe' })
@@ -345,7 +470,7 @@ describe('a .env file in the launch folder', () => {
     await launch({ '.env': `GRIST_URL=${url}` }, { ...unread, GRIST_URL: url })
     expect(new Set(requests)).toEqual(new Set(['Bearer key-from-client']))
 
-    const proc = Bun.spawn(['bun', resolve('src/bin.ts')], {
+    const proc = Bun.spawn(SERVER, {
       cwd: folder,
       env: { PATH: process.env.PATH, ...unread },
       stdin: 'ignore',

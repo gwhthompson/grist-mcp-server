@@ -4,9 +4,17 @@
  */
 
 import { spyOn } from 'bun:test'
+import { resolve } from 'node:path'
 import type { GristEnv } from '../src/env.js'
 import { rest } from '../src/rest.js'
 import { WsConnection } from '../src/ws.js'
+
+/** `bun run test:node` sets it, to start the built server under Node in place of the source under Bun. */
+export const ON_NODE = process.env.SERVER_RUNTIME === 'node'
+
+export const SERVER: [command: string, entry: string] = ON_NODE
+  ? ['node', resolve('dist/bin.js')]
+  : ['bun', resolve('src/bin.ts')]
 
 let counter = 0
 

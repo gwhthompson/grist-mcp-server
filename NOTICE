@@ -8,3 +8,5 @@ Version 2.0. See LICENSE for the full license text.
 The column-type mapping in src/tools/get-schema.ts is ported from grist-core's
 `formula_prompt.column_type`; the upsert match semantics in
 src/tools/apply-spec.ts are derived from grist-core's `TableOperationsImpl`.
+The time zone names in src/zones.ts are those of grist-core's
+`sandbox/grist/tzdata.data`.

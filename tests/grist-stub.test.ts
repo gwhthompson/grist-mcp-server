@@ -278,6 +278,16 @@ describe('tool-specific error paths', () => {
     )
   })
 
+  test.each([
+    ['a proxy that gives up waiting', 504, '<html>Gateway Time-out</html>\n'],
+    ['a page that something else answers with', 200, '<html>']
+  ])('create_document says the same after %s', async (_what, status, body) => {
+    answers.set('/workspaces/7/docs', { status, body })
+    expect(await text('grist_create_document', { name: 'Budget', workspaceId: 7 })).toMatch(
+      /[^\s.]\. The document may still have been created: look for "Budget" with [^.]*\.$/
+    )
+  })
+
   test('sql lane: rows from a document it could not wait for come with a note that says so', async () => {
     const records = [{ fields: { N: 7 } }]
     const noSockets = Bun.serve({

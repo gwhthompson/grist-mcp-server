@@ -77,7 +77,7 @@ Each operation in a spec is named by `op`, where 2.x used `action`.
 | `configure_widget` | `set_page` | `page` is `viewRef`, `widget` is `sectionRef` and `sortBy` is `sort` |
 | `link_widgets` | `set_page` | `viewId` is `viewRef`. The target widget has `linkTo`, and `linkVia` for the column, in place of `links` |
 | `set_layout` | `set_page` | `page` is `viewRef` and `section` is `sectionRef`. The nested `layout` changes as in `create_page`. Leave a widget out of `widgets` in place of `remove` |
-| `get_layout` | `grist_get_schema` | Set `includePages` |
+| `get_layout` | `grist_get_schema` | Set `includePages` for each page's widgets. It does not give their arrangement, which is `layoutSpec` in `_grist_Views`: read it with `grist_query` and `sql` |
 | `delete_page` | `remove_page` | `page` is `viewRef`. `deleteData` is gone, so remove the tables with `remove_table` |
 
 `viewRef` and `sectionRef` are numbers, not titles. `grist_get_schema` with `includePages` gives them.
@@ -99,7 +99,7 @@ Widget settings change as follows:
 - `table` is `tableId` and `widget` is `widgetType`.
 - `chartType` and `chart_options` are `type` and `options` in `chart`. `errorBars` is `"symmetric"` or `"separate"`, not true or false.
 - A chart takes its axes from `columns`, in place of `x_axis` and `y_axis`.
-- `weight` is `size` for a row, and `sizes` for the widgets side by side in a row.
+- `weight` is `size` for a row that holds one widget, and `sizes` for the widgets side by side in a row. A row of several widgets takes no `size`. To make it taller, give the other rows a `size` below 1.
 
 These have no replacement: a summary table with no widget, a conditional style for one widget only, a layout nested deeper than rows and columns, a `matched_by` link and a `breakdown_of` link.
 
@@ -138,7 +138,7 @@ These have no replacement: a summary table with no widget, a conditional style f
 
 - **A test before the write.** `mode: "validate"` runs the same operations on a throwaway copy of the document. It returns the operation that would fail, and the formulas that would break, with Python tracebacks. A pass does not mean that you may make the change: a viewer of a document with no access rules passes. In a document with access rules, Grist refuses anyone whom the rules do not let copy the whole document, with "Insufficient access to document to copy it entirely".
 - **An undo for every spec.** An apply that changes the document returns an `undoToken`, and `mode: "undo"` takes the whole spec back. A token works once, and only while its last action is among the document's last 100.
-- **Rollback of an interrupted write.** An apply that fails, is cancelled or loses its client is taken back. Split a load that could outlast your client's timeout into several calls.
+- **Rollback of an interrupted write.** An apply that fails, is cancelled or loses its client is taken back. If your client stops waiting without cancelling the call or disconnecting, the apply still runs, so read the document before you send the spec again. Split a load that could outlast your client's timeout into several calls.
 - **Formula errors in the report of an apply**, in every table that the change reaches.
 - **`update_where` and `delete_where`**, with `dryRun` to count the matching rows and `maxRows` to cap them.
 - **More column settings:** a description, trigger formulas (`recalcWhen` and `recalcDeps`) and two-way references (`reverseCol`).

@@ -80,7 +80,7 @@ Rules that save a round-trip:
 - update_where / delete_where accept dryRun:true to count matches before writing; they refuse to touch more rows than maxRows.
 - Formatting lives in a column's widgetOptions (currency, dates, choice colours, widgets); modify_column MERGES over what is stored (null deletes a key). Conditional formatting is a column's "rules" (cell styles) or set_row_rules (whole rows). grist_get_schema with includeColumns shows what is stored before you change it.
 - Pages: widgets link by index (linkTo) and the link shape is inferred from the two tables (same table → detail card; a Ref either way; a groupBy widget selects its group). groupBy makes a summary widget; columns/sort/filters/chart configure a widget; set_page declares a page's complete widget set.
-- An apply that is cancelled or times out is rolled back; an undo and grist_create_document run to completion.`
+- An apply the client cancels or disconnects from is rolled back; a client that only stops waiting leaves it running, so after a timeout read the document before sending the spec again. An undo and grist_create_document run to completion.`
 
 /**
  * A Grist-green "G" as an inline SVG — the only icon a stdio server can carry

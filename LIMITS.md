@@ -19,6 +19,7 @@ Grist unloads a document about 30 seconds after the last client closes it, and l
 - Text that Grist cannot read as the column's type is refused, except in one shape. A single record gives 0, `"0"` or false to an empty formula column with no type, and the text to a trigger column that recalculates. The text is then stored, or the cell is emptied.
 - **[Grist]** An update that gives a trigger column the value it already holds can store the formula's result instead. This happens when the same update changes a column that the formula depends on.
 - **[Grist]** Formulas read a `DateTime` column whose type names no time zone as New York time. Reads and writes through this server take it as UTC. Columns that 3.1.0 creates always name a zone.
+- **[Grist]** A blank document made with `grist_create_document` has the time zone UTC. `TODAY()` and `NOW()` follow the document's time zone, so a date can change at the wrong hour. No tool of this server sets the time zone: set it in Grist, in Document Settings.
 
 ## Changing a column's type
 
@@ -158,6 +159,7 @@ Writing the same value again does not help, and neither does loading the documen
 - When a `Text`, `Choice`, `ChoiceList`, `DateTime` or `Any` column that a summary table groups by becomes `Bool`, `Date` or `Ref`, a cell can keep text such as `99`. The summary table holds the number 99 instead once Grist next writes the row of the summary table, for example when a total changes. `Bool` to `Ref` does the same. After a change to `Date` or `Ref`, the summary shows the text again once Grist loads the document again, in a row with a new id. The totals are right throughout.
 - A formula that returns a dictionary with the keys `error` and `message` reads exactly like a cell in error.
 - `grist_get_schema` leaves out a widget's link to a widget on another page, and does not say so.
+- `grist_get_schema` does not return how a page's widgets are arranged, and does not say so. The arrangement is `layoutSpec` in `_grist_Views`, which SQL can read.
 
 ## Pages
 
@@ -168,6 +170,7 @@ Writing the same value again does not help, and neither does loading the documen
   - between a summary table and a column that refers to it
 - **[Grist]** Removing a page that has two subpages puts the second subpage under the first.
 - A form with a saved layout that is made a grid with fewer columns, and then a form again, still asks for the hidden column. That question no longer has a column behind it.
+- A custom widget that `create_page` or `set_page` makes has no column mapping, and neither operation can give it one. Map its columns in Grist.
 
 ## Undo and rollback
 

@@ -1586,7 +1586,7 @@ describe('what the engine stores matches the spec', () => {
     ])
     expect(result.message).toStartWith('Committed 7 operation(s)')
     expect(result.applied?.map((s) => s.summary)).toContain(
-      'Upserted into Invoiced (1 added, 1 updated)'
+      'Upserted into Invoiced (1 added, 1 updated or unchanged)'
     )
     expect(
       (await records(env, docId, 'Invoiced')).map(({ fields: f }) => [
@@ -1677,7 +1677,9 @@ describe('what the engine stores matches the spec', () => {
         ]
       }
     ])
-    expect(result.applied?.[0]?.summary).toBe('Upserted into Repeated (0 added, 4 updated)')
+    expect(result.applied?.[0]?.summary).toBe(
+      'Upserted into Repeated (0 added, 4 updated or unchanged)'
+    )
   }, 60_000)
 
   test('a missing row given only default values does not read as updated or already current', async () => {

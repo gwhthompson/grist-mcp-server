@@ -605,8 +605,9 @@ const operation = z.union([
   z
     .strictObject({ op: z.literal('add_column'), tableId: TableId, column: ColumnDef })
     .describe(
-      'The new column goes last in every grid that shows the table, and in no card, chart, form or ' +
-        'custom widget. To place, hide or show it in a widget, use set_page with `columns`.'
+      'The new column goes last in every grid that shows the table, and on the table’s Record Card while ' +
+        'nobody has changed that card. It goes in no other card, chart, form or custom widget. To place, ' +
+        'hide or show it in a widget, use set_page with `columns`.'
     ),
   z.strictObject({
     op: z.literal('modify_column'),
@@ -1722,7 +1723,7 @@ const writtenCount = (recordIds: number[][]): number =>
  * recover the SILENTLY SKIPPED records (recordIds[i] === []). `requested` is the total
  * input records across all groups; written = records with a non-empty recordIds entry;
  * skipped = requested − written. Counts are arithmetic from wire data, so the summary
- * can never read "0 added, 0 updated" while quietly dropping records.
+ * can never read "0 added, 0 updated or unchanged" while quietly dropping records.
  */
 function summarizeUpsert(
   retValues: unknown[],
@@ -1734,7 +1735,7 @@ function summarizeUpsert(
   const updated = rets.reduce((n, r) => n + r.updateRecordIds.flat().length, 0)
   const written = rets.reduce((n, r) => n + writtenCount(r.recordIds), 0)
   const skipped = Math.max(0, requested - written)
-  const base = `${added} added, ${updated} updated`
+  const base = `${added} added, ${updated} updated or unchanged`
   return {
     summary:
       skipped > 0
@@ -3324,7 +3325,8 @@ export const APPLY_SPEC_TOOL = {
     'sort, filters, layout and page position. mode:"validate" runs the same operations on a throwaway ' +
     'fork and reports what would fail and the formula cells they would break, with tracebacks, without touching ' +
     'the doc; with no operations it lists the formula errors already in the doc. mode:"undo" reverts a prior apply via its undoToken, ' +
-    'once. An apply the client cancels, times out on or disconnects from before it reports is rolled back, so ' +
+    'once. An apply the client cancels or disconnects from before it reports is rolled back. A client that only ' +
+    'stops waiting leaves it running, so after a timeout read the document before sending the spec again, and ' +
     'split a load that could outlast the client’s timeout. Readable Ref displays via visibleCol are wired automatically.',
   purpose:
     'The write/validate primitive: declarative spec → bundled applies, engine-validated, reversible',

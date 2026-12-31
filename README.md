@@ -229,3 +229,5 @@ The page holds a list of companies, a list of the selected company's contacts so
 ## Licence
 
 [Apache-2.0](LICENSE). Copyright 2025-2026 George Thompson. [NOTICE](NOTICE) credits the code derived from grist-core. Each release and each `.mcpb` carries `THIRD_PARTY_NOTICES`, with the licences of the packages that the binary bundles.
+
+An independent project, not affiliated with or endorsed by Grist Labs.

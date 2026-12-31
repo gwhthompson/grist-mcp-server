@@ -521,7 +521,7 @@ export const QUERY_TOOL = {
     'statement itself, within its SQL time limit (one second by default), and refuses PRAGMA, ' +
     "EXPLAIN and VALUES; read a table's columns with SELECT * FROM pragma_table_info('Table'). " +
     'Use grist_get_schema for ids and types.',
-  purpose: 'The read primitive: typed table reads, or SQL over the whole document',
+  purpose: 'Read rows from one table, or run one SQL SELECT over the whole document',
   annotations: {
     readOnlyHint: true,
     destructiveHint: false,

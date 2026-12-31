@@ -3,8 +3,8 @@
   "name": "grist-mcp-server",
   "version": "3.1.0",
   "display_name": "Grist",
-  "description": "5 tools for managing Grist documents with AI",
-  "long_description": "Work with Grist documents from Claude: discover workspaces and documents, read a typed schema view, query tables or run SQL across a document, and change schema, records and pages through one declarative, validated, reversible write tool. Every write can be dry-run on a throwaway fork first and undone in one call afterwards. Works with Grist Cloud and self-hosted Grist; your API key is sent only to your Grist server and the document workers it names, and never enters the model context.",
+  "description": "Read your Grist documents, and make changes that you can test first and undo.",
+  "long_description": "Read your Grist documents, and make changes that you can test first and undo. Claude can find, create and copy documents, read their tables or query them with SQL, and change their tables, columns, records and pages. A change to an existing document is a list of operations. You can run the list on a throwaway copy of the document first, which leaves the document itself untouched. If an operation fails, the server takes back the ones before it. One call takes the whole list back afterwards. These protections have gaps, which the known limits on the project page list. Works with Grist Cloud, and with Grist Core 1.7.16 or newer. Your API key is sent only to your Grist server and the document workers it names, and is never returned in a tool result.",
   "author": {
     "name": "George Thompson"
   },
@@ -75,19 +75,19 @@
     },
     {
       "name": "grist_create_document",
-      "description": "Create new Grist documents or copy existing ones"
+      "description": "Create a blank document, or copy an existing one"
     },
     {
       "name": "grist_get_schema",
-      "description": "Typed Python schema view (engine Python + synthesized stubs)"
+      "description": "Read a document's tables, columns, types and formulas, and its pages if asked"
     },
     {
       "name": "grist_query",
-      "description": "The read primitive: typed table reads, or SQL over the whole document"
+      "description": "Read rows from one table, or run one SQL SELECT over the whole document"
     },
     {
       "name": "grist_apply_spec",
-      "description": "The write/validate primitive: declarative spec → bundled applies, engine-validated, reversible"
+      "description": "Change tables, columns, records and pages with a list of operations that can be tested first and undone"
     }
   ],
   "tools_generated": true

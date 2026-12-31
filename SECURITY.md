@@ -1,29 +1,42 @@
-# Security Policy
+# Security policy
 
-## Reporting a vulnerability
+## Report a vulnerability
 
-Please report security issues **privately** via
+Report a security problem privately, through
 [GitHub Security Advisories](https://github.com/gwhthompson/grist-mcp-server/security/advisories/new).
-Do not open public issues for security reports. We aim to acknowledge reports
-within a few business days.
+Do not open a public issue for it. We aim to acknowledge a report within a few working days.
 
-## Security posture
+## What the model can do
 
-grist-mcp-server is designed so that **your Grist API key never enters the
-model's sandbox**:
+The model that calls this server acts with the access of your API key.
+Its tools can reach any document that the key's user can open, except where the README says that [Grist refuses](README.md#access-and-your-api-key).
 
-- The key is held only by the MCP server process. It authenticates every call to
-  Grist — the REST home API and the WebSocket engine channel alike. The model
-  receives data, never the credential.
-- The server never runs model-authored SQL itself: `grist_query` sends it to
-  Grist's `/sql` endpoint, which runs only a read-only SELECT. Model-authored
-  Python formulas run only inside Grist's own sandboxed data engine, in the
-  document, exactly as a human author's formulas run. Treat a key with write access as equivalent to editor
-  access in the Grist UI.
-- Every other operation is *declared intent*: structured, schema-validated tool
-  inputs, so injected document content cannot turn the server into a "confused
-  deputy" acting on attacker-chosen documents.
+**Text in a document can mislead the model.** The model reads the cells that a tool returns, and a cell can hold instructions that somebody else wrote.
+If the model follows them, it can:
 
-The server runs as a local stdio process. It sends the key to `GRIST_URL` and, when
-that address does not open a document itself, to the document worker it names. That
-worker must be on `https://`, or at the same scheme, host and port as `GRIST_URL`.
+- read another document
+- copy what it read into a document that other people can open
+- change or delete data
+- add a custom widget that loads a web page from any address and has full access to the document
+
+The server refuses a call that does not have the right form. It cannot tell a change that you asked for from one that a cell asked for.
+
+To limit the harm:
+
+- Use the key of a Grist user who can open only the documents you need. If you only want to read, give that user view access.
+- Set your client to ask you before it runs `grist_apply_spec` or `grist_create_document`, and read what it is about to send.
+- Take most care with a document that people you do not trust can write to, for example through a form.
+
+## Your API key
+
+The server never returns the key in a tool result.
+The README says [where the server sends it](README.md#access-and-your-api-key).
+
+Your MCP client may keep the key in a file. Claude Code, for example, keeps it in `~/.claude.json`.
+A model that can read files on your computer can read the key there.
+
+## SQL and formulas
+
+- `grist_query` sends SQL to Grist, which runs only `SELECT` statements.
+- Formulas that the model writes run on the Grist server, as formulas that a person writes do. This includes a test with `mode: "validate"`.
+- Grist Core runs formulas with no sandbox unless its operator sets one up. Without one, a formula can run any Python code on that server. If you host Grist yourself, set [`GRIST_SANDBOX_FLAVOR`](https://github.com/gristlabs/grist-core#sandbox-related-variables).

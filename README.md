@@ -1,24 +1,52 @@
 # Grist MCP Server
 
-[![CI](https://github.com/gwhthompson/grist-mcp-server/actions/workflows/ci.yml/badge.svg)](https://github.com/gwhthompson/grist-mcp-server/actions/workflows/ci.yml)
-[![codecov](https://codecov.io/gh/gwhthompson/grist-mcp-server/graph/badge.svg)](https://codecov.io/gh/gwhthompson/grist-mcp-server)
 [![npm](https://img.shields.io/npm/v/grist-mcp-server)](https://www.npmjs.com/package/grist-mcp-server)
-[![License](https://img.shields.io/badge/license-Apache--2.0-green.svg)](LICENSE)
-[![MCP](https://img.shields.io/badge/MCP-2026--07--28-purple.svg)](https://modelcontextprotocol.io)
+[![CI](https://github.com/gwhthompson/grist-mcp-server/actions/workflows/ci.yml/badge.svg)](https://github.com/gwhthompson/grist-mcp-server/actions/workflows/ci.yml)
+[![Licence](https://img.shields.io/badge/licence-Apache--2.0-green.svg)](LICENSE)
 
-MCP server for Grist: 5 tools for documents, schema and records.
+MCP server for Grist: read your documents, and make changes that you can test first and undo.
 
-Five tools that let a model discover documents, read a typed schema, query tables or SQL, and change schema, records and pages through one declarative, validated, reversible write. Every write to a document rides Grist's own engine channel as a single undo bundle: dry-run it on a throwaway fork first, revert it in one call afterwards.
+[Grist](https://www.getgrist.com) is a relational spreadsheet. [MCP](https://modelcontextprotocol.io), the Model Context Protocol, is how AI clients such as Claude Desktop and Claude Code use outside tools. With this server, your client can find, create and copy Grist documents, read their tables or query them with SQL, and change their tables, columns, records and pages. The server runs on your own computer, and your client starts it.
 
-**Works with Grist Cloud, and with Grist Core 1.7.16 or newer** (the test gate runs on 1.7.20 and the full suite also passes on 1.7.23; Grist Cloud is checked by hand, and [COMPATIBILITY.md](COMPATIBILITY.md) has the date). Grist Cloud's free personal plan allows 3,000 API calls a month for the whole site (read there on 2026-12-28). [Known limits](https://github.com/gwhthompson/grist-mcp-server/blob/v3.1.0/LIMITS.md) says what an apply that reaches that limit leaves. The npm package runs on **Bun ≥ 1.3**; the `.mcpb` bundle and the release binaries need no runtime at all.
+Every change to an existing document goes through one tool, which takes a list of operations:
 
-## Quick start
+- **Test it first.** The list runs on a throwaway copy of the document. You learn which operation would fail and which formulas would break, and the document itself is not touched.
+- **All of it or none of it.** If an operation fails, the server takes back the ones before it.
+- **Undo it afterwards.** One call takes the whole list back.
+
+These protections have gaps. [Known limits](https://github.com/gwhthompson/grist-mcp-server/blob/v3.1.0/LIMITS.md) lists the cases where the server reports success but what is stored, read or restored is wrong, and what an undo does not restore. Read it before you rely on this server for data that matters.
+
+**Upgrading from 2.x:** version 3 runs on Bun instead of Node.js, and its tools have changed. If your client now fails with an error such as `env: bun: No such file or directory`, [install Bun](https://bun.com/docs/installation) and replace `npx -y grist-mcp-server` with `bunx grist-mcp-server`. Stay on 2.x, with `npx -y grist-mcp-server@2`, if you need webhooks, Node.js or a Grist Core 1.7 release older than 1.7.16. The changelog lists [every breaking change and what to do about it](https://github.com/gwhthompson/grist-mcp-server/blob/v3.1.0/CHANGELOG.md#breaking-changes).
+
+## What you need
+
+- Grist Cloud, or Grist Core 1.7.16 or newer ([versions tested](COMPATIBILITY.md))
+- An MCP client that can start a program on your computer ([protocol versions](COMPATIBILITY.md#mcp-clients))
+- A Grist API key: in Grist, open Profile Settings, then API
+- [Bun](https://bun.com/docs/installation) 1.3 or newer, unless you use the Claude Desktop bundle or a release binary, which need no runtime
+
+Grist Cloud's free personal plan allows 3,000 API calls a month for the whole site. An apply that reaches the limit part-way [can stay part-applied](https://github.com/gwhthompson/grist-mcp-server/blob/v3.1.0/LIMITS.md#grist-cloud).
+
+## Install
 
 ### Claude Desktop
 
-1. Download the `.mcpb` for your platform from [Releases](https://github.com/gwhthompson/grist-mcp-server/releases) (macOS arm64/x64, Linux x64, Windows x64).
-2. In Claude Desktop, open Settings, then Extensions, and install the file.
-3. Enter your Grist API key. To find it in Grist, open Profile Settings, then API. Then enter your Grist URL: `https://docs.getgrist.com` for Grist Cloud, or your own server's address if you host Grist yourself.
+1. Download the `.mcpb` file for your computer from [Releases](https://github.com/gwhthompson/grist-mcp-server/releases):
+
+   | Computer | File name ends in |
+   |---|---|
+   | Mac with Apple silicon | `darwin-arm64.mcpb` |
+   | Mac with an Intel processor | `darwin-x64.mcpb` |
+   | Windows x64 | `windows-x64.mcpb` |
+   | Linux x64 | `linux-x64.mcpb` |
+
+   On a Mac, open **About This Mac** from the Apple menu: Apple silicon shows **Chip**, and Intel shows **Processor**.
+
+2. In Claude Desktop, open **Settings > Desktop app** and select **Manage** next to **Extensions**. In the older layout, open **Settings > Extensions**.
+3. Select **Advanced settings**, then **Install Extension…**, and choose the file.
+4. Enter your Grist API key and your Grist URL. The URL is `https://docs.getgrist.com` for Grist Cloud, or your own server's address if you host Grist yourself.
+
+Claude Desktop does not update the bundle for you. To move to a new version, download and install its file.
 
 ### Claude Code
 
@@ -29,7 +57,11 @@ claude mcp add grist \
   -- bunx grist-mcp-server
 ```
 
-### Any MCP host (`.mcp.json` / `mcp.json`)
+This adds the server to the current project only. Add `--scope user` after `grist` to have it in all your projects. To check that it connects, run `claude mcp list`.
+
+### Other MCP clients
+
+Many clients take this form, in a file such as `.mcp.json`:
 
 ```json
 {
@@ -46,25 +78,35 @@ claude mcp add grist \
 }
 ```
 
-Without Bun, point `command` at the release binary for your platform instead (`grist-mcp-server-<version>-<os>-<arch>`, with `.exe` on Windows), with no `args`. On macOS and Linux, make the downloaded file executable first with `chmod +x`. The macOS binaries are signed by UNFETTER LTD and notarised by Apple. macOS asks once before it first starts one that a browser downloaded. Run it once in a terminal and choose Open before you point `command` at it. That first run then stops with a message that `GRIST_API_KEY` must be set, which is expected. Each release, and each `.mcpb`, carries `THIRD_PARTY_NOTICES` with the licences of the packages the binary bundles.
+Do not commit a file that holds your key. In a shared `.mcp.json`, Claude Code can take the key from your environment: write `"${GRIST_API_KEY}"` as its value.
 
-### From source
+VS Code's own file, `.vscode/mcp.json`, names the outer object `servers`, not `mcpServers`.
 
-```bash
-git clone https://github.com/gwhthompson/grist-mcp-server.git
-cd grist-mcp-server
-bun install
-GRIST_API_KEY=… GRIST_URL=… bun src/bin.ts     # or: bun run dev (watch)
+### Without Bun
+
+Each [release](https://github.com/gwhthompson/grist-mcp-server/releases) has a binary for the same four systems, named `grist-mcp-server-<version>-<os>-<arch>`, with `.exe` on Windows.
+
+1. Download the binary for your computer.
+2. On macOS and Linux, make it executable with `chmod +x`.
+3. On macOS, run it once in a terminal before your client starts it. macOS asks for your approval the first time you start a file that a browser downloaded. Approve it. When the server runs, it stops with a message that `GRIST_API_KEY` must be set, which is expected. The macOS binaries are signed by UNFETTER LTD and notarised by Apple.
+4. In your client's configuration, give the path of the binary as `command` and leave out `args`.
+
+## Try it
+
+Ask your client:
+
+```text
+List my Grist workspaces and the documents in them.
 ```
 
-## Configuration
+A list of your workspaces shows that the key and the address work. Then ask for a change, and for a test of it first:
 
-| Variable | Required | Meaning |
-|----------|----------|---------|
-| `GRIST_API_KEY` | yes | Your Grist API key. To find it in Grist, open Profile Settings, then API. |
-| `GRIST_URL` | no | Server origin. Default `https://docs.getgrist.com`, except in the Claude Desktop bundle, which has no default and asks for the address; self-hosted: your URL, including the org subdomain on multi-org hosts. Give it one `https://` or `http://` at the start, no other `//`, and no user name, password, `@`, `?` or `#`: the server does not start on a blank address or one it cannot use. `GRIST_BASE_URL` is accepted as an alias when `GRIST_URL` is not set. |
+```text
+In my Sales document, add a Status column to Contacts with the choices Lead and Active.
+Test the change first, and apply it only if the test passes.
+```
 
-The key is never returned in a tool result. It is sent to `GRIST_URL`, and to one other place: some servers, Grist Cloud among them, open documents on separate workers, so when `GRIST_URL` answers that it does not open a document, the key is also sent to the worker address it names for that document. That address must be `https://`, or have the same scheme, host and port as `GRIST_URL`. Any other is refused.
+To take the change back, ask your client to undo it in the same conversation, because the undo needs the token that the change returned.
 
 ## Tools
 
@@ -72,43 +114,44 @@ The key is never returned in a tool result. It is sent to `GRIST_URL`, and to on
 | Tool | Purpose |
 |------|---------|
 | `grist_get_workspaces` | List workspaces with their documents |
-| `grist_create_document` | Create new Grist documents or copy existing ones |
-| `grist_get_schema` | Typed Python schema view (engine Python + synthesized stubs) |
-| `grist_query` | The read primitive: typed table reads, or SQL over the whole document |
-| `grist_apply_spec` | The write/validate primitive: declarative spec → bundled applies, engine-validated, reversible |
+| `grist_create_document` | Create a blank document, or copy an existing one |
+| `grist_get_schema` | Read a document's tables, columns, types and formulas, and its pages if asked |
+| `grist_query` | Read rows from one table, or run one SQL SELECT over the whole document |
+| `grist_apply_spec` | Change tables, columns, records and pages with a list of operations that can be tested first and undone |
 <!-- TOOLS_TABLE_END -->
 
-Each tool ships its own description, strict input schema and output schema over `tools/list`; the server also sends `instructions` describing how they compose.
+- **`grist_get_workspaces`** gives the document ids that the other tools take, and the workspace ids that `grist_create_document` takes.
+- **`grist_get_schema`** returns the Python that Grist compiles for the document, with type stubs that list each column's choices and references. `includePages` adds page and widget ids, with each widget's columns, sort, filters, chart and link. `includeColumns` adds every column's formatting, conditional rules and other settings you can edit. When access rules keep the document's code from the key's user, the Python is left out and the report says so.
+- **`grist_query`** with `tableId` reads one table, with filters. Dates come back as ISO strings, references as row ids, and formula errors by name. With `sql` it joins and totals across tables. `sql` needs full read access to the document.
 
-## How the tools fit together
+No tool deletes a document.
 
-1. **`grist_get_workspaces`** finds the `docId` (or a `workspaceId` for `grist_create_document`). When `GRIST_URL` names one org (a team subdomain, a `/o/<org>` path, or a server run with `GRIST_SINGLE_ORG`), it lists only that org. The other tools take any document id. A server that opens documents itself refuses those of other orgs, but when `GRIST_URL` is a team site on a Grist that opens documents on separate workers, as Grist Cloud does, `grist_get_schema` and `grist_apply_spec` can open any document the key's user can.
-2. **`grist_get_schema`** returns the Python the data engine compiles for the document plus `.pyi` stubs with `Literal[...]` choices and `Ref` targets. Add `includePages` for page and widget ids (with each widget's columns, sort, filters, chart and link), and `includeColumns` for every column's formatting, conditional rules and other editable settings. When access rules withhold the document's code from the API key's user, that Python is left out and the report says so.
-3. **`grist_query`** reads: pass `tableId` for a typed, filtered read of one table (dates as ISO strings, references as row ids, formula errors named), or `sql` for joins and aggregates across the document.
-4. **`grist_apply_spec`** writes: an ordered list of operations, applied in one undo bundle. The operations cover tables, columns (types, formatting, conditional cell rules, descriptions, trigger formulas, two-way reverse refs), records, keyed upserts, conditional `update_where` / `delete_where`, table row rules, and pages with grid / card / card_list / form / chart / custom widgets, summary widgets via groupBy, cursor links, per-widget columns, sort, filters, layout and position.
-   - `mode:"validate"` runs the same operations on a throwaway fork and returns the operation an apply would refuse and the formula cells the spec would put in error, in tables it does not name too, with Python tracebacks. Nothing touches the document. The caller owns the fork, so it does not check whether they may make the change. In a document with access rules, Grist refuses the fork to anyone whom the rules do not let copy the whole document. With no operations it lists the formula errors the document holds now, on-demand tables left out. An apply reports the formula cells it put in error too.
-   - Every apply that commits returns an `undoToken`; `mode:"undo"` reverts the whole spec in one call. A mid-spec failure is rolled back automatically and reported.
-   - An `undoToken` is single-use, and only works while its last action is among the document's last 100 and access rules leave the history readable. On a document with a formula that changes by itself, such as `NOW()`, a genuine token can be refused after Grist refused an undo or a rollback.
-   - A spec of more than 1,000 writes is refused and rolled back, because Grist can drop older history that an undo needs. A spec of 100 writes or more uses up the last 100 actions, so older tokens stop working. `applied` names only the first action of each step, so an `undoToken` can list more actions than `applied` shows. A write that changes nothing still takes an action number.
-   - Each `update_where` is a write of its own. Records in one operation that name the same columns go in one write, or in two when they are new and give a value to a trigger column with `recalcDeps`. On a new table or column, each `description` takes one more write, and so does each `visibleCol`. A column's `recalcWhen` and `recalcDeps` take one more between them, its `rules` two more however many there are, and a `reverseCol` one to three more. A new page takes two or three writes. Twelve `add_table` operations with such settings took 102 writes, so a schema spec of a dozen operations can use up the last 100 actions.
-   - An apply that is cancelled or loses its client before it reports is rolled back. A client that only stops waiting leaves the apply running, so read the document before you send the spec again. Split a load that could outlast the client's timeout into several calls.
-   - `where` has one shape in `grist_query`, `update_where` and `delete_where`: each column takes a value, or a list of values meaning any of them, and every column named must match. It compares with the value the cell stores, not the text it shows, and never looks inside a list cell; null is the value for an empty one.
-   - A write never touches a row the read would not show. It refuses a value the column's type does not store, anything but null on a ChoiceList, RefList or Attachments column, and any filter but `id` on a column of type `Any` or in an on-demand table. For those rows, list them with `grist_query`, then write by row id.
-   - `update_where` / `delete_where` take `dryRun:true` to count matches first and refuse to touch more rows than `maxRows`; `delete_where` refuses an empty `where`.
-   - Removing a summary widget, or the page that holds it, also removes its summary table, columns added to it included, when no other widget shows it. The undo token restores it.
-   - Values a Grist column would silently store as unusable text (a display name into a `Ref`, a digit-less string into `Numeric`, an ISO date that does not exist into a `Date`), or as an error (an array into a column that is not a list), are rejected before the write or rolled back, with the fix in the message.
-   - Some ids and types are refused too, because Grist would store them under another id or broken: a leading underscore, a column named `id` or `manualSort`, a new column id that a summary table of the same table already holds, a `reverseCol` id the referenced table already holds, an unknown type, or a `Ref` to a table that does not exist yet. For two tables that reference each other, add both tables first, then each reference column with `add_column`. A label change keeps the column id.
-   - Write a date as `"2026-01-31"` and a time as `"2026-01-31T09:30"` or `"2026-01-31T09:30:00Z"`. A time without `Z` or an offset is in the column's time zone, or UTC when its type names none; a column created as `DateTime` gets the document's zone, and `DateTime:Europe/London` names another. A zone needs its exact name in Grist's list, which dates from 2021: Kyiv is `Europe/Kiev`.
-   - A change between `Date` and `DateTime` is refused for a user from whom access rules can hide any of the table, because the tool has to read the text in the column to keep it.
-   - `add_records` returns the new rows' ids in record order, as `[first, last]` ranges above 1,000 records. A column a record leaves out takes its type default or trigger formula. Records that name different columns are applied shape by shape and load slower, so give every record of a bulk load the same columns. Mixed records that would write a column with no type yet, as in a new document's `Table1`, are refused: give the column a type first.
+## Changing a document
 
-The server can report success when what is stored, read or restored is wrong. [Known limits](https://github.com/gwhthompson/grist-mcp-server/blob/v3.1.0/LIMITS.md) lists the cases, and what an undo does not restore.
+`grist_apply_spec` takes a spec, which is an ordered list of operations. They cover:
 
-### Example: build a small CRM in one call
+- **Tables and columns:** types, formatting, conditional styles for cells and rows, descriptions, trigger formulas and two-way references
+- **Records:** add, update, remove, update or add by key (upsert), and update or delete by filter
+- **Pages:** grid, card, card list, form, chart, custom and summary widgets, with their links, columns, sort, filters, layout and position
+
+### Test, apply and undo
+
+- **Test** with `mode: "validate"`. The report gives the operation that an apply would refuse. It also gives the formula cells that the spec would put in error, with Python tracebacks, including cells in tables that the spec does not name. With no operations, it lists the formula errors that the document holds now, except in on-demand tables, which Grist keeps out of its formula engine.
+- **A pass does not mean that you may make the change**, because the test copy belongs to you. In a document with access rules, Grist refuses the copy to anyone whom the rules do not let copy the whole document.
+- **Apply** is the default mode. Its report lists the formula cells that the spec put in error and, if the document changed, gives an `undoToken`.
+- **Undo** with `mode: "undo"` and that token. A token works once, and only while its last action is among the document's last 100 and access rules let you read the history. An undo also overwrites later edits to the cells it restores.
+- **Count before you update or delete by filter.** `update_where` and `delete_where` with `dryRun: true` count the matching rows and write nothing. Both refuse a filter that matches more rows than `maxRows`, which is 1,000 unless you change it, and so does a dry run.
+- **After a client timeout, read the document before you send the spec again**, because the apply can still be running. An apply that is cancelled, or that loses its client, is rolled back. Split a load that could outlast your client's timeout into several calls.
+
+[Rules for a spec](https://github.com/gwhthompson/grist-mcp-server/blob/v3.1.0/LIMITS.md#rules-for-a-spec) says what the server refuses, how to write dates and filters, and how a large spec uses up the document's history.
+
+### Example: a small CRM in one call
+
+Your client writes the spec. This one makes two linked tables, their records and a page:
 
 ```json
 {
-  "docId": "…",
+  "docId": "YOUR_DOC_ID",
   "operations": [
     { "op": "add_table", "tableId": "Companies", "columns": [{ "colId": "Name", "type": "Text" }] },
     { "op": "add_table", "tableId": "Contacts", "columns": [
@@ -119,7 +162,13 @@ The server can report success when what is stored, read or restored is wrong. [K
       { "colId": "Value", "type": "Numeric", "widgetOptions": { "numMode": "currency", "currency": "GBP" },
         "rules": [{ "formula": "$Value > 10000", "style": { "fontBold": true, "fillColor": "#FFE7B1" } }] }
     ] },
-    { "op": "add_records", "tableId": "Companies", "records": [{ "Name": "Acme" }] },
+    { "op": "add_records", "tableId": "Companies", "records": [{ "Name": "Acme" }, { "Name": "Globex" }] },
+    { "op": "add_records", "tableId": "Contacts", "records": [
+      { "Name": "Purchasing", "Company": 1, "Status": "Active", "Value": 24000 },
+      { "Name": "Facilities", "Company": 1, "Status": "Lead", "Value": 8500 },
+      { "Name": "Marketing", "Company": 1, "Status": "Lead", "Value": 3200 },
+      { "Name": "Head office", "Company": 2, "Status": "Active", "Value": 12500 }
+    ] },
     { "op": "create_page", "name": "CRM", "widgets": [
       { "tableId": "Companies" },
       { "tableId": "Contacts", "linkTo": 0, "sort": ["-Value"], "columns": ["Name", "Status", "Value"] },
@@ -130,47 +179,53 @@ The server can report success when what is stored, read or restored is wrong. [K
 }
 ```
 
-The last page is a company list, a contact list filtered by the selected company and sorted by value, a card that follows the selected contact, and a summary of contacts by status. The spec also sets a currency format, a coloured choice and a conditional highlight, all in one reversible call.
+The spec adds two companies, and four contacts that name their company by row id: Acme is row 1 and Globex is row 2. It also sets a currency format, a coloured choice and a highlight for contacts worth more than 10,000.
 
-## Protocol surface
+The page holds a list of companies, a list of the selected company's contacts sorted by value, a card for the selected contact, and a summary of contacts by status.
 
-- Built on the MCP TypeScript SDK v2; the stdio entry serves both the 2025-era handshake (`initialize`) and the 2026-07-28 revision (`server/discover`, per-request envelopes, cache hints for `tools/list`).
-- Every tool declares `outputSchema` and returns `structuredContent`, validated before it leaves the server, alongside the same JSON as text.
-- Tool annotations are truthful: the three read tools are `readOnlyHint`, `grist_apply_spec` is the one `destructiveHint`.
-- Read-only calls honour cancellation, and so does an apply, by rolling back; a validate, an undo and `grist_create_document` run to completion. Closed stdin, SIGINT and SIGTERM do the same to the calls in flight, and the process exits once they have ended. When the client did not receive the outcome of a write, stderr gets what is needed to recover: which operations committed, the rollback's outcome and the `undoToken`, or the error.
-- An apply or an undo has no timeout of its own: one that hangs on an unresponsive Grist holds the process open until a second SIGTERM or a SIGKILL. Either of those stops a write part-way, with no rollback. A validate, `grist_get_schema` and a `grist_query` with `sql` have no timeout of their own either. `grist_get_workspaces`, a `grist_query` with `tableId` and `grist_create_document` time out after 30 seconds. After `grist_create_document` times out, the document may exist: check with `grist_get_workspaces` before you retry.
-- Input errors come back as `isError` results that name the field and the rule, so the model can self-correct.
+![A Grist page with a list of companies, the selected company's contacts sorted by value, a card for the selected contact, and a summary of contacts by status.](https://raw.githubusercontent.com/gwhthompson/grist-mcp-server/v3.1.0/docs/crm-page.png)
 
-## Development
+## Configuration
 
-```bash
-bun install
-bun run gate        # lint + typecheck + schema lints + full test suite (Docker Grist, auto-managed)
-bun test tests      # just the tests
-bun run build       # compiles to dist/ with tsc, regenerates manifest/README tool tables
-bun run compile     # one local binary, build/grist-mcp-server
-bun run package     # binaries + .mcpb for all four platforms, in release/
-```
+| Variable | Required | Meaning |
+|----------|----------|---------|
+| `GRIST_API_KEY` | yes | Your Grist API key |
+| `GRIST_URL` | no | The address of your Grist. The default is `https://docs.getgrist.com`, except in the Claude Desktop bundle, which has no default and asks for it. If your server gives each organisation its own subdomain, include yours. |
 
-Bun 1.3 is enough for all of this except building the macOS arm64 binary, which needs Bun 1.4.1 or newer: older versions write an invalid signature into it.
+`GRIST_URL` takes one `https://` or `http://` at the start and no other `//`. Leave out any `@`, `?` or `#`. A user name and password are dropped. The server does not start on a blank address, on one with `?` or `#`, or on any other it cannot use. `GRIST_BASE_URL` is read when `GRIST_URL` is not set.
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) and [COMPATIBILITY.md](COMPATIBILITY.md) for the wire-fact policy and the Grist versions tested.
+## Access and your API key
+
+**What the server can change.** Treat a key with write access as editor access in Grist, because the server acts as the key's user. It has no read-only mode. To limit it, use the key of a Grist user who has only the access you want to give. Clients can tell the tools apart: the three that read are marked `readOnlyHint`, and `grist_apply_spec` is marked `destructiveHint`.
+
+**Which documents it can reach.** When `GRIST_URL` names one organisation (a team subdomain, a `/o/<org>` path, or a server run with `GRIST_SINGLE_ORG`), `grist_get_workspaces` lists only that organisation's workspaces. This does not confine the other tools, which take any document id. A Grist server that opens documents itself refuses those of other organisations. Where separate workers open documents, as on Grist Cloud, `grist_get_schema` and `grist_apply_spec` can open any document that the key's user can.
+
+**Where the key goes.** It is never returned in a tool result. It is sent to `GRIST_URL` and to one other place: when `GRIST_URL` answers that a separate worker opens the document, the key also goes to the address it names for that worker. That address must use `https://`, or have the scheme, host and port of `GRIST_URL`. Any other is refused.
+
+**What can mislead the model.** Text in a document can lead it to do something that you did not ask for. [SECURITY.md](SECURITY.md) says how to limit that, and how to report a security problem.
 
 ## Troubleshooting
 
-**Server won't start:** `GRIST_API_KEY` is missing, `GRIST_URL` is blank or is an address the server cannot use (see [Configuration](#configuration)), or the process is not running under Bun. Under Bun, a `.env` file in the folder the server is started from can set the address too: set `BUN_OPTIONS=--env-file=/dev/null` in the server's environment in your MCP client to leave that file unread. Started with `node`, the server exits with a message naming the fix: launch with `bunx grist-mcp-server`, or use the release binary. Started with `npx` where Bun is not installed, it fails before that message, with an error such as `env: bun: No such file or directory`.
+**The server does not start.** Look for one of these causes:
 
-**Authentication fails:** check the key in Grist: open Profile Settings, then API.
+- Bun is not installed, or your client cannot find it. Started with `npx`, the server then fails with an error such as `env: bun: No such file or directory`. If Bun is installed, give the full path of `bunx` as `command`.
+- The server was started with `node`. Start it with `bunx grist-mcp-server`, or use a release binary.
+- `GRIST_API_KEY` is missing, or `GRIST_URL` is blank or [not an address the server can use](#configuration).
+- The folder that the server starts in holds a `.env` file, which Bun loads. The npm package refuses to start when that file could send your key to a server or proxy that your client did not set. To leave the file unread, set `BUN_OPTIONS` to `--env-file=/dev/null` in the server's environment in your client.
 
-**Empty workspace list:** `GRIST_URL` must be the origin of the instance that owns the key; on multi-org hosts include the org subdomain.
+**Grist refuses the key.** Check it in Grist: open Profile Settings, then API.
 
-**Connection errors:** the server must accept WebSocket connections, because the write and schema tools use Grist's engine channel. When a document opens on a separate worker, as on Grist Cloud, the error names the worker's address, and your machine must be able to reach that too. On a self-hosted Grist with several workers, a worker that is not at the scheme, host and port of `GRIST_URL` needs an `https://` address in its `APP_DOC_URL` setting, which is the address Grist names for it.
+**The workspace list is empty.** `GRIST_URL` must be the address of the Grist that issued the key, with your organisation's subdomain if it uses them.
 
-## Links
+**The connection fails.** `grist_get_schema` and `grist_apply_spec` need a WebSocket connection to Grist. When a separate worker opens the document, as on Grist Cloud, your computer must also reach the worker's address, which the error names. If you host Grist with several workers, each worker needs an `https://` address in its `APP_DOC_URL` setting, unless it is at the scheme, host and port of `GRIST_URL`.
 
-- [Grist Documentation](https://support.getgrist.com)
-- [Grist Community](https://community.getgrist.com)
-- [MCP Protocol](https://modelcontextprotocol.io)
-- [Changelog](CHANGELOG.md)
-- [Known limits](https://github.com/gwhthompson/grist-mcp-server/blob/v3.1.0/LIMITS.md)
-- [Report Issues](https://github.com/gwhthompson/grist-mcp-server/issues)
+## Help and contributing
+
+- [Report a problem or ask a question](https://github.com/gwhthompson/grist-mcp-server/issues)
+- [CONTRIBUTING.md](CONTRIBUTING.md): how to run the server from source, test a change and build the binaries
+- [CHANGELOG.md](https://github.com/gwhthompson/grist-mcp-server/blob/v3.1.0/CHANGELOG.md): what changed in each version
+- [Grist documentation](https://support.getgrist.com) and [Grist community](https://community.getgrist.com)
+
+## Licence
+
+[Apache-2.0](LICENSE). Copyright 2025-2026 George Thompson. [NOTICE](NOTICE) credits the code derived from grist-core. Each release and each `.mcpb` carries `THIRD_PARTY_NOTICES`, with the licences of the packages that the binary bundles.

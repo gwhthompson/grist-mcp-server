@@ -1,8 +1,8 @@
 # Known limits of 3.1.0
 
 This page lists the cases where the server reports success, but what is stored, read or restored is wrong.
-It also lists what an undo does not restore.
-Every case was run on Grist 1.7.20, except the one under [Grist Cloud](#grist-cloud).
+It also lists what an undo does not restore. Every case was run on Grist 1.7.20, except the one under [Grist Cloud](#grist-cloud).
+The last section gives [the rules for a spec](#rules-for-a-spec): what the server refuses, and how to write values and filters.
 
 **[Grist]** marks Grist's own behaviour: Grist does the same when it gets the change without this server.
 
@@ -18,7 +18,7 @@ Grist unloads a document about 30 seconds after the last client closes it, and l
 - A whole number of 9007199254740992 or more, sent as a JSON number, is changed. In a `Text` or `Choice` column it becomes `9.00719925474099e+15`. In a `ChoiceList`, 9007199254740993 becomes 9007199254740992. Send it as a string.
 - Text that Grist cannot read as the column's type is refused, except in one shape. A single record gives 0, `"0"` or false to an empty formula column with no type, and the text to a trigger column that recalculates. The text is then stored, or the cell is emptied.
 - **[Grist]** An update that gives a trigger column the value it already holds can store the formula's result instead. This happens when the same update changes a column that the formula depends on.
-- **[Grist]** Formulas read a `DateTime` column whose type names no time zone as New York time. Reads and writes through this server take it as UTC. Columns that 3.1.0 creates always name a zone.
+- **[Grist]** Formulas read a `DateTime` column whose type names no time zone as New York time. Reads and writes through this server take it as UTC.
 - **[Grist]** A blank document made with `grist_create_document` has the time zone UTC. `TODAY()` and `NOW()` follow the document's time zone, so a date can change at the wrong hour. No tool of this server sets the time zone: set it in Grist, in Document Settings.
 
 ## Changing a column's type
@@ -211,4 +211,80 @@ These cases need a document whose access rules limit the user of the API key.
 
 ## Grist Cloud
 
-- An apply that reaches a site's monthly limit of API calls part-way can stay part-applied. Grist refuses its rollback and its undo until the limit lifts. The free personal plan allows 3,000 calls a month for the whole site.
+- An apply that reaches a site's monthly limit of API calls part-way can stay part-applied. Grist refuses its rollback and its undo until the limit lifts. On 2026-12-28 the free personal plan allowed 3,000 calls a month for the whole site.
+
+## Rules for a spec
+
+A spec is the list of operations that one `grist_apply_spec` call carries.
+
+### What the server refuses
+
+Each of these is refused before the write, or rolled back:
+
+- A value that the column would store as unusable text. Examples are a name in a `Ref` column, text with no digits in a `Numeric` column, and a date that does not exist. The message says how to put it right. [Writing values](#writing-values) gives the one exception.
+- A list in a column that does not hold lists, which Grist would store as an error.
+- An id that Grist would change: one that starts with an underscore, a column named `id` or `manualSort`, a new column id that a summary table of the same table already holds, or a `reverseCol` id that the referenced table already holds.
+- An unknown column type, or a `Ref` to a table that does not exist yet. For two tables that refer to each other, add both tables first, then add each reference column with `add_column`.
+- A change between `Date` and `DateTime`, when access rules can hide any of the table from you. The server has to read the text in the column to keep it.
+- Records in one `add_records` that name different columns, when they would write to a column that has no type yet, as in a new document's `Table1`. Give the column a type first.
+- An update or delete by filter that matches more rows than `maxRows`, and a `delete_where` with an empty `where`.
+
+A new label does not change a column's id. Use `rename_column` for that.
+
+### Dates and times
+
+- Write a date as `"2026-01-31"`, and a time as `"2026-01-31T09:30"` or `"2026-01-31T09:30:00Z"`.
+- A time without `Z` or an offset is in the column's time zone, or in UTC when the column's type names none. In a filter it is always UTC.
+- A column created as `DateTime` gets the document's time zone. `DateTime:Europe/London` names another.
+- A time zone needs its exact name in Grist's list, which dates from 2021. Kyiv is `Europe/Kiev`.
+
+### Filters
+
+- `where` has one form in `grist_query`, `update_where` and `delete_where`. Each column takes a value, or a list of values that means any of them, and a row must match every column.
+- It compares with the value that the cell stores, not the text that it shows. It never looks inside a list. To find an empty list cell, use null. To find an empty reference, use 0, and to find empty text, use `""`. In an on-demand table, null finds nothing.
+- `update_where` and `delete_where` match no row that `grist_query` would leave out, although [another user can change a row before the write](#updating-and-deleting-by-filter). They refuse four filters that `grist_query` takes: a value that the column's type does not store, anything but null on a `ChoiceList`, `RefList` or `Attachments` column, any filter on an `Any` column, and any filter but `id` in an on-demand table. For those rows, list them with `grist_query`, then write by row id.
+
+### Adding records
+
+- `add_records` returns the new row ids in the order of the records. Above 1,000 records it returns them as `[first, last]` ranges.
+- A column that a record leaves out takes the default of its type, or the result of its trigger formula.
+- Records that name different columns are written one set of columns at a time, which is slower. Give every record of a large load the same columns.
+
+### Removing a summary widget
+
+When you remove a summary widget, or its page, its summary table goes too if no other widget shows it.
+The columns that you added to that table go with it. The undo token restores them all.
+
+### How a spec uses the document's history
+
+Each write is one action in the document's history, and an undo token works only while its last action is among the last 100.
+
+- A spec of 100 writes or more uses up those 100 actions, so older tokens stop working.
+- A spec of more than 1,000 writes is refused and rolled back, because Grist can drop the older history that an undo needs.
+- A write that changes nothing still takes an action number.
+- `applied` names only the first action of each step, so an `undoToken` can list more actions than `applied` shows.
+- When a document has a formula that changes by itself, such as `NOW()`, a good token can be refused after Grist has refused an undo or a rollback.
+
+These settings take writes of their own:
+
+| Part of a spec | Writes |
+|---|---|
+| Each `update_where` | 1 |
+| Records in one operation that name the same columns | 1, or 2 when they are new and give a value to a trigger column with `recalcDeps` |
+| Each `description` on a new column, in `add_table` or `add_column` | 1 more |
+| Each `visibleCol`, on a new column or in `modify_column` | 1 more |
+| A column's `recalcWhen` and `recalcDeps` | 1 more for the two together |
+| A column's `rules` | 2 more, however many rules there are |
+| A `reverseCol` | 1 or 3 more |
+| A new page | 2 or 3 |
+
+Twelve `add_table` operations with such settings took 102 writes, so a dozen operations can use up the last 100 actions.
+
+### Interrupted calls and timeouts
+
+- A cancelled read stops. A cancelled apply is rolled back. A validate, an undo and `grist_create_document` run to the end.
+- When the client closes the connection, or the process gets SIGINT or SIGTERM, the same happens to the calls that are running. The process then exits.
+- When the client did not receive the result of a write, the server writes to stderr what you need to recover. That is the operations that committed, what the rollback did and the `undoToken`, or else the error.
+- An apply and an undo have no timeout. If Grist stops answering, the process stays open until a second SIGTERM or a SIGKILL. Either one can stop a write part-way, with no rollback.
+- A validate and `grist_get_schema` have no timeout either. `grist_query` with `sql` can wait without limit for Grist to open the document, and then waits up to 30 seconds for the answer.
+- `grist_get_workspaces`, `grist_query` with `tableId` and `grist_create_document` time out after 30 seconds. After `grist_create_document` times out, the document may exist, so check with `grist_get_workspaces` before you try again.

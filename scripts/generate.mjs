@@ -6,10 +6,10 @@
  * five by hand, so this list and that one are the only two places they appear).
  *
  * This script reads the tool metadata and updates:
- * - package.json: description with tool count
- * - manifest.json: tools array, description with tool count
- * - server.json: description with tool count + runtime note, listing icon
- * - README.md: intro line with tool count, tools table between markers
+ * - package.json: description
+ * - manifest.json: tools array, description
+ * - server.json: description + runtime note, listing icon
+ * - README.md: intro line, tools table between markers
  *
  * Usage: bun scripts/generate.mjs
  */
@@ -20,6 +20,10 @@ import { fileURLToPath } from 'node:url'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const ROOT = join(__dirname, '..')
+
+const INTRO =
+  'MCP server for Grist: read your documents, and make changes that you can test first and undo.'
+const SUMMARY = 'Read your Grist documents, and make changes that you can test first and undo.'
 
 /**
  * Load the five tools' metadata straight from the source (bun runs TypeScript),
@@ -44,13 +48,13 @@ async function loadTools() {
 }
 
 /**
- * Update package.json description with tool count.
+ * Update package.json description.
  */
-function updatePackageDescription(tools) {
+function updatePackageDescription() {
   const pkgPath = join(ROOT, 'package.json')
   const pkg = JSON.parse(readFileSync(pkgPath, 'utf-8'))
 
-  pkg.description = `${tools.length} tools for managing Grist documents with AI`
+  pkg.description = INTRO
 
   writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + '\n')
   console.log(`✓ Updated package.json description`)
@@ -63,7 +67,7 @@ function updateManifest(tools) {
   const manifestPath = join(ROOT, 'manifest.json')
   const manifest = JSON.parse(readFileSync(manifestPath, 'utf-8'))
 
-  manifest.description = `${tools.length} tools for managing Grist documents with AI`
+  manifest.description = SUMMARY
 
   manifest.tools = tools.map((tool) => ({
     name: tool.name,
@@ -83,10 +87,8 @@ function updateReadme(tools) {
   const readmePath = join(ROOT, 'README.md')
   let readme = readFileSync(readmePath, 'utf-8')
 
-  // Update intro line with tool count (matches the real "MCP server for Grist." line)
   const introPattern = /^MCP server for Grist\b.*$/m
-  const newIntro = `MCP server for Grist: ${tools.length} tools for documents, schema and records.`
-  readme = readme.replace(introPattern, newIntro)
+  readme = readme.replace(introPattern, INTRO)
 
   // Update tools table
   const startMarker = '<!-- TOOLS_TABLE_START -->'
@@ -114,17 +116,17 @@ function updateReadme(tools) {
 }
 
 /**
- * Update server.json (MCP Registry surface): the description with tool count
+ * Update server.json (MCP Registry surface): the description
  * and the runtime requirement — a registry client that ignores runtimeHint
  * and defaults to npx still needs Bun on PATH, so the listing says so — plus
  * the listing icon. sync-version.mjs owns server.json's version; this owns
  * the rest so nothing can drift from the tools / package.json.
  */
-function updateServerJson(tools) {
+function updateServerJson() {
   const serverJsonPath = join(ROOT, 'server.json')
   if (!existsSync(serverJsonPath)) return
   const serverJson = JSON.parse(readFileSync(serverJsonPath, 'utf-8'))
-  const description = `${tools.length} tools for managing Grist documents with AI. Runs on Bun >= 1.3 (bunx); .mcpb needs no runtime.`
+  const description = `${SUMMARY} Needs Bun >= 1.3.`
   // The 2025-12-11 registry schema caps description at 100 characters.
   if (description.length > 100) {
     throw new Error(`server.json description is ${description.length} chars; the registry allows 100`)
@@ -152,9 +154,9 @@ async function main() {
     const tools = await loadTools()
     console.log(`Loaded ${tools.length} tools from the tool files\n`)
 
-    updatePackageDescription(tools)
+    updatePackageDescription()
     updateManifest(tools)
-    updateServerJson(tools)
+    updateServerJson()
     updateReadme(tools)
 
     console.log('\n✓ Generation complete')

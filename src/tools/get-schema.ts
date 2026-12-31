@@ -739,7 +739,7 @@ export const GET_SCHEMA_TOOL = {
     'includeColumns adds every column’s formatting, conditional ' +
     'rules and other editable settings for modify_column. Use this before generating formulas, SQL, ' +
     'or schema-changing operations.',
-  purpose: 'Typed Python schema view (engine Python + synthesized stubs)',
+  purpose: "Read a document's tables, columns, types and formulas, and its pages if asked",
   annotations: {
     readOnlyHint: true,
     destructiveHint: false,

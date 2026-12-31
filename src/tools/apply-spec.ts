@@ -3329,7 +3329,7 @@ export const APPLY_SPEC_TOOL = {
     'stops waiting leaves it running, so after a timeout read the document before sending the spec again, and ' +
     'split a load that could outlast the client’s timeout. Readable Ref displays via visibleCol are wired automatically.',
   purpose:
-    'The write/validate primitive: declarative spec → bundled applies, engine-validated, reversible',
+    'Change tables, columns, records and pages with a list of operations that can be tested first and undone',
   annotations: {
     readOnlyHint: false,
     destructiveHint: true,

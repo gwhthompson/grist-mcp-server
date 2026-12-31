@@ -69,6 +69,11 @@ It makes one workspace on the personal site of the key's user, with a name that 
 On 2026-12-29 all 11 tests passed on the code of 3.1.0: create, apply, read, SQL, schema, validate, a rollback and an undo.
 On 2026-12-28 a script cancelled an apply after three of its operations, and the server rolled it back.
 
+## MCP clients
+
+The server speaks MCP over stdio only, so the client must be able to start a program on your computer.
+It serves clients that open with the 2025 handshake (`initialize`) and clients on the 2026-07-28 revision (`server/discover`, with an envelope for each request and cache hints for `tools/list`).
+
 ## Reporting Issues
 
 If you encounter compatibility issues:

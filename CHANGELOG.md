@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 This is the first 3.x release, and it replaces the server that 2.0.34 ships. It has five tools, and writes that can be tested first, applied as one unit and taken back. Version 3.0.0 was never published, so this entry covers the breaking changes since 2.0.34.
 
-Stay on 2.0.34 if you need webhooks, Node.js or Grist Core older than 1.7.16. A client that starts the server with `npx -y grist-mcp-server` gets 3.1.0 the next time `npx` fetches the package. To stay on 2.x, name the version in that command: `npx -y grist-mcp-server@2`.
+Stay on 2.0.34 if you need webhooks, Node.js or a Grist Core 1.7 release older than 1.7.16. A client that starts the server with `npx -y grist-mcp-server` gets 3.1.0 the next time `npx` fetches the package. To stay on 2.x, name the version in that command: `npx -y grist-mcp-server@2`.
 
 ### Requirements
 
@@ -33,6 +33,7 @@ The release binaries and the `.mcpb` bundles need no runtime.
 - **An address that redirects is refused.** 2.x could answer with an empty list of workspaces. The message now names the address to use.
 - **An address that names one organisation lists only that organisation's workspaces.** 2.x listed every workspace you have.
 - **A `.env` file in the folder the server starts in can stop it.** See "Security" below.
+- **The server runs over stdio only.** The Cloudflare Worker is removed. It served MCP over HTTP from the source on `master`, and was never in a release.
 - **The package no longer exports `createGristMcpServer`** or its types and id helpers. It exports `createServer`.
 
 #### Tools

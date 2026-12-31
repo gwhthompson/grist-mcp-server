@@ -2,7 +2,7 @@
   "name": "grist-mcp-server",
   "version": "3.1.0",
   "mcpName": "io.github.gwhthompson/grist-mcp-server",
-  "description": "5 tools for managing Grist documents with AI",
+  "description": "MCP server for Grist: read your documents, and make changes that you can test first and undo.",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",

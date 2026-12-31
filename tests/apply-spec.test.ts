@@ -1,6 +1,5 @@
 /**
- * Live tests for runApplySpec — the v6 apply lane, ported from
- * tests/integration/tools/apply-spec.test.ts with every assertion preserved.
+ * Live tests for runApplySpec — the apply lane.
  *
  * Three things are locked here:
  *   1. The heterogeneous-shape blanking regression (#17). upsert_records and update_records once

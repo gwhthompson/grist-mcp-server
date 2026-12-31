@@ -45,6 +45,7 @@ coverage/
 inspector-config.json
 
 # Claude Code local settings
+.claude/settings.json
 .claude/settings.local.json
 
 # Grist files
@@ -66,15 +67,17 @@ temp/
 .mcpregistry_*
 # Agent isolation worktrees (each carries its own biome.json, which breaks root lint)
 .claude/worktrees/
-# Working trackers that hold third-party contact details and host names: never published
+# Working trackers: kept on disk, not published
 .claude/research/tasks-v3.2.md
 .claude/research/plan-v2.0.34.md
 .claude/research/plan-v3.1.0-seams.md
 .claude/research/plan-v3.1.0-pretag.md
+.claude/research/plan-*.md
 # Working papers that nothing in the repository cites: kept on disk, not published
 .claude/research/clean-slate-blueprint.md
 .claude/research/grist-api-reference.md
 .claude/research/tasks-v3.1.md
+.claude/research/v6-plan-approved.md
 .claude/research/v6-rewrite-plan.md
 .claude/research/wire-validation-results.md
 .claude/research/write-architecture.md

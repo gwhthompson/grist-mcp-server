@@ -24,7 +24,7 @@
 #     with the ApplyRecorder type threaded through pages.ts, it raises the bar from "discipline" to
 #     "you must actively obfuscate to bypass", which is the goal.
 #
-# Run by CI; also `npm run lint:apply`.
+# Run by CI; also `bun run lint:apply`.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

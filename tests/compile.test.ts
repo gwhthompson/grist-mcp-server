@@ -5,9 +5,9 @@
  *  1. Exact UserAction tuples for all 13 non-pages ops — the wire contract.
  *  2. The coerce-guard truth table — every reject is a value live Grist stores as
  *     hidden AltText, every accept is a value the engine's parser genuinely saves
- *     ("$5", "1,234"). Ported from tests/unit/schemas/cell-codecs.test.ts.
+ *     ("$5", "1,234").
  *  3. Record grouping (#17) — a heterogeneous bulk action injects fabricated nulls
- *     and silently blanks real data. Ported from tests/unit/services/record-grouping.test.ts.
+ *     and silently blanks real data.
  */
 
 import { describe, expect, spyOn, test } from 'bun:test'

@@ -46,7 +46,6 @@ jobs:
             echo "   manifest.json: $MANIFEST_VERSION"
             echo ""
             echo "💡 Fix: Update both versions to match before committing."
-            echo "   See CLAUDE.md for release checklist."
             exit 1
           fi
 

@@ -60,7 +60,7 @@ management, no teardown). Tests require `dangerouslyDisableSandbox: true` in Bas
 - `src/bin.ts` - the process shell: Bun refusal, env fail-fast, `serveStdio`, shutdown (covered by spawning; excluded from coverage)
 - `tests/mcp-surface.test.ts` - the advertised MCP surface over the in-memory transport (no Docker)
 - `scripts/package.ts` - release packaging (compile per target + mcpb pack)
-- `.claude/research/v6-plan-approved.md` + `v6-probe-results.md` - architecture plan + live wire-fact locks
+- `.claude/research/v6-probe-results.md` - live wire-fact locks
 - Grist behaviour and how to read its source: Invoke `grist-reference` skill
 
 ---
@@ -224,7 +224,6 @@ Include: what failed, why, and how to fix it.
 |------|--------|
 | MCP tools | Invoke `mcp-builder` skill |
 | Zod schemas | Fetch https://zod.dev/llms-full.txt |
-| Complex types | Invoke `typescript-pro` agent |
 
 **Zod docs:** Fetch https://zod.dev/llms-full.txt (LLM-optimized)
 

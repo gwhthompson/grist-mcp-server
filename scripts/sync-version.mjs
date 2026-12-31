@@ -33,6 +33,3 @@ if (existsSync(serverJsonPath)) {
     console.log(`✓ server.json version synced to ${pkg.version}`)
   }
 }
-
-// Note: Tool count validation happens in generate.mjs which has access to ALL_TOOLS
-// The manifest is auto-generated from ALL_TOOLS, so count should always match

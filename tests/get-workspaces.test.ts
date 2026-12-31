@@ -1,19 +1,11 @@
 /**
- * Live get-workspaces tests (step 7a) — src/tools/discovery.ts against Docker
- * Grist 1.7.14. Ports the v5 integration anchor onto the direct lane, driving
- * `getWorkspaces(env, params)` instead of the dead MCP harness.
+ * Live tests for src/tools/discovery.ts.
  *
- * The v5 anchor ran against whatever the home happened to contain, so it could
- * only assert shapes ("items is an array", "total >= 0"). Here the suite plants
- * its own run-scoped workspaces first, which lets those same assertions be made
- * against known content: the docs inlined per workspace, the org name threaded
- * down from /orgs, and which next-step hint fires.
+ * The suite plants its own run-scoped workspaces first, so that it can assert
+ * against known content.
  *
  * Anything asserting over the whole home is scoped with `nameContains` — the
  * container is shared, so global ordering and counts are not stable.
- *
- * Response-format assertions are deliberately not ported: they tested the v5
- * formatter layer, which the core does not go through and which dies at step 8.
  */
 
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
@@ -28,7 +20,7 @@ import {
 import { createTestDoc, createTestWorkspace, deleteWorkspace } from './helpers.js'
 import { ensureGrist } from './preload.js'
 
-/** Shared by both planted workspaces; no sibling agent's fixtures start with it. */
+/** Shared by both planted workspaces; no other test file's fixtures start with it. */
 const PREFIX = 'WsDisc'
 
 let env: GristEnv

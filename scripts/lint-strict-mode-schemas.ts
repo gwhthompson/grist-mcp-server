@@ -1,4 +1,4 @@
-#!/usr/bin/env tsx
+#!/usr/bin/env bun
 /**
  * CI lint for Anthropic strict-mode JSON Schema compatibility.
  *

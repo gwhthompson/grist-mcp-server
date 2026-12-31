@@ -34,7 +34,6 @@ interface ContainerInfo {
 
 interface GristContainerConfig {
   name: string
-  webhookDomains?: string[]
   singleOrg?: boolean
 }
 
@@ -43,13 +42,11 @@ interface GristContainerConfig {
  */
 export class GristContainer {
   readonly name: string
-  private readonly webhookDomains: string[]
   private readonly singleOrg: boolean
   private started = false
 
   constructor(config: GristContainerConfig) {
     this.name = config.name
-    this.webhookDomains = config.webhookDomains ?? ['webhook.site', 'example.com']
     this.singleOrg = config.singleOrg ?? true
   }
 
@@ -237,8 +234,6 @@ export class GristContainer {
       '-e',
       'GRIST_DEFAULT_EMAIL=test@example.com',
       ...(this.singleOrg ? ['-e', 'GRIST_SINGLE_ORG=example'] : []),
-      '-e',
-      `ALLOWED_WEBHOOK_DOMAINS=${this.webhookDomains.join(',')}`,
       GRIST_IMAGE
     ])
 

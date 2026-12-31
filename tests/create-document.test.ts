@@ -1,16 +1,8 @@
 /**
- * Live create-document tests (step 7a) — src/tools/documents.ts against Docker
- * Grist 1.7.14. Ports the v5 integration anchor onto the direct lane, driving
- * `createDocument(env, params)` instead of the dead MCP harness.
+ * Live tests for src/tools/documents.ts.
  *
- * Two additions the anchor could not make through `callTool`: the copy lane is
- * checked to have actually carried the source data across (the anchor only
- * compared docIds), and the two 404s now assert their message text, because the
- * whole point of catching them is that the model is told which id was bad and
- * which tool finds a good one.
- *
- * Response-format assertions are deliberately not ported: they tested the v5
- * formatter layer, which the core does not go through and which dies at step 8.
+ * The two 404s assert their message text, because the whole point of catching
+ * them is that the model is told which id was bad and which tool finds a good one.
  */
 
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'

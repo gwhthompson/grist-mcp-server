@@ -18,6 +18,7 @@ misbehaviour.
 
 | Grist Version | Test Date | Status |
 |---------------|-----------|--------|
+| 1.7.24 | 2027-01-01 | ✅ Passed (full suite against gristlabs/grist:latest, not hand-probed) |
 | Grist Cloud | 2026-12-29 | ✅ Passed by hand on a personal site: see [Grist Cloud](#grist-cloud). A team site has not been run |
 | 1.7.23 | 2026-12-29 | ✅ Passed (full suite on `gristlabs/grist:latest`) |
 | 1.7.20 | 2026-12-29 | ✅ Passed (the gate baseline: full gate; wire probes on 2026-10-06) |
